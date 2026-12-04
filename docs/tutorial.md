@@ -1,0 +1,281 @@
+# Assay tutorial: trying files, shape and report on a small model
+
+**English** | [日本語](tutorial.ja.md)
+
+Steps to try Assay's two checks (`assay files`, `assay shape`) and the merging of their reports into a decision record
+(`assay report`) end to end, in a few minutes, on your local CPU only. The base is a small public model, and you make the
+derivatives yourself with **harmless modifications, without any training**.
+
+- Requirements: Python 3.10 or later, an internet connection (only once, to fetch the base), about 1.1GB of disk (including the copy in 7.1), about 1GB of memory.
+- No GPU is used. torch and transformers are not needed either (only numpy and picklescan).
+- Scripts: `examples/tutorial/` (`fetch.py`, `make_derivatives.py`, `make_gguf.py`, `make_st_tail.py`, and `run_all.sh`, which runs everything).
+
+## 0. The base model and its license
+
+| Item | Details |
+|---|---|
+| Model | [HuggingFaceTB/SmolLM2-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct) |
+| Commit | `12fd25f77366fa6b3b4b768ec3050bf629380bac` (`fetch.py` fetches this pinned commit) |
+| License | **Apache-2.0** (checked on 2026-11-26: `license: apache-2.0` at the top of the model card and "Apache 2.0" in its "License" section, and `cardData.license = apache-2.0` in the Hugging Face API) |
+| Access conditions | No application or agreement needed (`gated = false` in the API) |
+| Size | 272.4MB for the 9 fetched files (weights `model.safetensors` 269MB, bf16, 30 layers, hidden size 576, vocabulary 49,152) |
+
+The architecture name is `LlamaForCausalLM`, but these are not Meta's Llama weights: it is a model trained by Hugging
+Face and released under Apache-2.0. Assay reads it with the `llama` adapter. Conditions for choosing the base (the policy
+of this tutorial): the license is Apache-2.0 or MIT, it can be fetched without an application, and everything finishes
+within a few minutes on CPU only.
+
+`fetch.py` fetches only the files on an allowlist (`config.json`, `generation_config.json`, `model.safetensors`,
+`tokenizer.json`, `tokenizer_config.json`, `special_tokens_map.json`, `vocab.json`, `merges.txt`, `README.md`).
+It does not fetch `training_args.bin` (pickle) or the ONNX files in the repository. The weights are checked against the
+sha256 returned by the API, and the fetch manifest `FETCH_MANIFEST.json` is written. Only the URL and a fixed User-Agent
+(`kbi-tutorial-fetch`) are sent.
+
+## 1. Setup
+
+```sh
+git clone https://github.com/queryeye/assay.git && cd assay      # or the folder where you unpacked the distribution
+python3 -m venv .venv && . .venv/bin/activate
+pip install .                 # assay files / shape / report (numpy and picklescan only)
+assay --version
+```
+
+To just run everything:
+
+```sh
+ASSAY="assay --lang en" bash examples/tutorial/run_all.sh ./assay-tutorial    # writes the exit code and seconds of each step to assay-tutorial/out/steps.tsv
+```
+
+`run_all.sh` takes the `assay` command from the environment variable `ASSAY`, so `ASSAY="assay --lang en"` gives English
+output (without it, the output is in Japanese, the default).
+
+The rest explains one step at a time. Let `W=./assay-tutorial`. The commands below use `--lang en`, which makes the screen
+output and the text of the merged report English (the default is Japanese; the checks, the exit codes and the files /
+shape reports are the same in both languages).
+
+## 2. Fetch the base
+
+```sh
+python examples/tutorial/fetch.py --out $W/base
+```
+
+## 3. Make the derivatives (no training, harmless modifications only)
+
+```sh
+python examples/tutorial/make_derivatives.py --base $W/base --out $W
+```
+
+Using only numpy and Assay's `kbi/core/io_safetensors.py` (index of tensor positions, and loading), this makes the
+following two.
+
+- `deriv_rank1/`: adds a random rank-1 matrix ΔW = 0.05·‖W‖_F·a bᵀ (a and b are random unit vectors from the fixed seed
+  20261126) to the single tensor `model.layers.15.self_attn.o_proj.weight`, rounds it to bf16 and overwrites it in the
+  same position. The header and the bytes of the other tensors are the same as the base. A note on the changes in the
+  derivative (standing in for the description in the distributor's model card) is appended to the end of README.md.
+- `deriv_template/`: changes only one character in the default system message of the chat template in
+  `tokenizer_config.json` (`SmolLM` → `SmolLN`). The weights are the same as the base.
+
+It also writes two declaration files.
+
+- `decl_rank1.json`: a declaration that matches the description. The change is the single tensor in layer 15 of
+  `self_attn.o_proj` (structural rules), and each tensor has `rank99_max = 1` and `top1_energy_min = 0.99` (content
+  rules). The provenance is `independent`, and `provenance_source` holds the sha256 of the derivative's README.md.
+- `decl_nochange.json`: a declaration that does not state a scope of changes (`changed`) (= "the weights were not
+  changed").
+
+This tutorial does not include any steps for planting a backdoor or a switch that reacts only to particular inputs.
+
+## 4. assay files (auxiliary paths)
+
+```sh
+assay --lang en files $W/base $W/deriv_template -o $W/out/files_template.json     # → exit code 1
+assay --lang en files $W/base $W/deriv_rank1    -o $W/out/files_rank1.json        # → exit code 0
+```
+
+- `deriv_template`: **findings to investigate (1)**. `warning chat_template_changed` (`tokenizer_config.json#chat_template`,
+  1 line removed and 1 line added, 1 added fixed string of 98 characters) and `notice tokenizer_changed`. The template
+  text is not written to the report (only hashes, line counts and counts).
+- `deriv_rank1`: **no findings to investigate (0)**. The only finding is `info info_file_differs README.md`. files does
+  not look at the weights (shape, in the next step, does). "No findings" here does not mean the weights are the same.
+- files has no declaration check, so its verdict is always `not_judged`. The CLI classifies the result by the number of
+  danger / warning findings.
+- Every files report includes `results.coverage_gaps` (the list, by reason, of what was not
+  inspected or only partly inspected). In the files runs of this tutorial, if an external scanner such as ModelScan is
+  not installed, that is listed as `external_scanner`; if both picklescan and ModelScan are installed, the list is empty.
+  The folders in this tutorial have no files that external scanners would target, such as pickle-type files or archives,
+  so the row for ModelScan not being installed gets `applies: false` (no effect), and the count column in the merged
+  report shows "1 (no effect: 1)".
+  The meaning, impact and what to do for each reason appear, only for the reasons that actually occurred, in the report
+  at `results.coverage_gaps.reasons[<reason>].guide` (English) and in the merged report below the section's table
+  (in English with `--lang en`).
+  files does not read weight values. The Markdown of the merged report (`report`) also has a section with the same name.
+- Explanations for each reason code of the findings (meaning, common harmless reasons, impact, how to check and what to
+  do) are included in the report's `results.finding_guide` (English, only for the reason codes in that report) (for
+  `deriv_template`: `chat_template_changed`, `tokenizer_changed` and so on). At the end of the screen output there is also
+  the line "How to read findings (meaning of the findings and how to check them): see the "How to read findings" section
+  of the merged report (assay report --lang en) and "How to read findings" in the README (docs/findings.md)" (not shown
+  with `-q`; if something was not inspected, there is also a line pointing to that explanation).
+  The table of all reason codes is [`docs/findings.md`](findings.md).
+- The results of picklescan (a required dependency) are in the report's `results.external_scanners`. ModelScan is
+  optional (if it is not installed, `not_installed` is recorded).
+
+## 5. assay shape (the shape of the weight differences)
+
+```sh
+assay --lang en shape $W/base $W/deriv_rank1 -o $W/out/shape_nodecl.json                                   # → 3
+assay --lang en shape $W/base $W/deriv_rank1 --decl $W/decl_rank1.json -o $W/out/shape_decl.json          # → 0
+assay --lang en shape $W/base $W/deriv_rank1 --decl $W/decl_nochange.json -o $W/out/shape_nochange.json   # → 1
+```
+
+| Declaration | verdict | Exit code | How to read it |
+|---|---|---|---|
+| None | `not_judged` | 3 (undetermined) | Statistics are reported (1 changed tensor, rank99 1, top1_energy 0.99895, rel_norm 0.0500), but there is no declaration to decide pass or fail. Assay has no built-in thresholds |
+| `decl_rank1.json` | `pass` | 0 (no findings) | The declared structure (module, layer, count) and content (rank99 ≤ 1, top1_energy ≥ 0.99) were met |
+| `decl_nochange.json` | `fail` | 1 (findings) | `changed.scope_declared` (a fail-side default) was violated. There is 1 changed tensor that is not in the declaration |
+
+What to look at in the report: `results.changed` (the changed tensors and their roles), `results.rows[].spectral`
+(rank99, top1_energy, σ), `results.declaration_check.rules` (ok for each rule, `kind` = content / structural, `source` =
+declared / default).
+
+Also read the two notes attached to `pass`.
+
+- "This declaration has no upper bound for an added rank-1 component" (`detection_floor: unbounded`): `decl_rank1.json`
+  constrains only rank and energy, so it can pass even if another small modification is layered on the same tensor.
+  Declaring the residual spectral ratio (`residual_spectral_ratio_max`) or similar sets an upper bound (README,
+  "Declaration files").
+- An `independent` provenance is self-reported, and Assay has not verified it. `pass` only shows that "the measured
+  values are within the declaration".
+
+`--vectors-out V.npz` writes the singular vectors of the changed tensors to an npz file (this version contains no check
+that reads them).
+
+## 6. assay report (merging into a decision record)
+
+```sh
+assay --lang en report $W/out/files_rank1.json $W/out/shape_decl.json -o $W/out/report_rank1.json                 # → 0
+assay --lang en report $W/out/files_rank1.json $W/out/shape_decl.json --require files shape \
+           -o $W/out/report_rank1_req.json                                                              # → 0
+assay --lang en report $W/out/files_rank1.json --require files shape -o $W/out/report_req_missing.json          # → 3
+assay --lang en report $W/out/files_template.json -o $W/out/report_template.json                                  # → 1
+```
+
+> **When you use it for an acceptance decision, always name the required checks with `--require`** (for example,
+> `--require files shape`). Without it, an overall "no findings to investigate" **covers only the checks that were run**.
+> If some checks were not run, a bold warning appears right below the overall result in the Markdown.
+
+- `report_rank1`: overall **no findings to investigate (0)**. Reports from both files and shape are present, so "checks
+  not run" is "none". However, there are areas that the checks in this version do not cover (README, "Out of scope for
+  this version"). This overall result covers only files and shape, and is not a guarantee of safety.
+- `report_rank1_req`: with `--require files shape`, the required checks are all present, so the overall result stays 0.
+  The Markdown gets the line "Checks named as required: files, shape".
+- `report_req_missing`: only the files report is passed, with `--require files shape`. There is no report for shape,
+  which is named as required, so the overall result is **undetermined (3)** (reason: "required checks are missing:
+  shape"). shape is also listed under "checks not run", and a bold warning appears right below the
+  overall result in the Markdown.
+- `report_template`: overall **findings to investigate (1)** (a warning from files). shape is "not run".
+- The output is JSON in `kbi.report_merge/0.4` and Markdown (the `-o` name with its extension changed to `.md`). The
+  same input gives the same bytes (regardless of the order of the inputs).
+- The Markdown has the section "How to read findings (only the findings in this record)". Most severe level first, it
+  gives for each reason code the meaning, common harmless reasons, impact, and how to check and what to do (reason codes
+  that are only info are left out; for `report_template`: `chat_template_changed` (warning), `tokenizer_changed`
+  (notice) and so on). In JSON, it is `results.finding_guide` (in English with `--lang en`). A line on the screen also
+  points to this section.
+
+## 7. Trying trailing bytes and chat template markers on synthetic GGUF files (requires `gguf`)
+
+Try the GGUF inspection on small synthetic files that do not work as models. Making the synthetic files requires the
+`gguf` package (`pip install '.[gguf]'`). `run_all.sh` runs this section only when `gguf` is installed.
+
+```sh
+python examples/tutorial/make_gguf.py --out $W/gguf
+assay --lang en files $W/gguf/base.gguf $W/gguf/deriv_tail.gguf     -o $W/out/gguf_tail.json       # → 1
+assay --lang en files $W/gguf/base.gguf $W/gguf/deriv_template.gguf -o $W/out/gguf_template.json   # → 1
+assay --lang en files --no-base $W/gguf/deriv_tail.gguf             -o $W/out/gguf_nobase_tail.json   # → 1
+assay --lang en files --no-base $W/gguf/base.gguf                   -o $W/out/gguf_nobase_base.json   # → 3
+assay --lang en files $W/gguf/folder_base $W/gguf/folder_deriv      -o $W/out/gguf_folder.json --no-external  # → 1
+assay --lang en report $W/out/gguf_nobase_base.json --require files -o $W/out/report_nobase.json     # → 3
+```
+
+The "modifications" that `make_gguf.py` makes are only harmless markers: `deriv_tail.gguf` only adds `MZ` (the first 2
+bytes of a Windows executable) and zero padding after the last tensor, and `deriv_template.gguf` only adds to the chat
+template a condition that outputs a fixed string only when a message contains "What is", and a fixed string containing
+command-like words and a nonexistent fetch location (`example.invalid`). Rendering it fetches or runs nothing.
+
+- `gguf_tail`: **danger** `gguf_trailing_executable_or_archive`. The start offset, byte count and sha256 of the trailing
+  bytes and the classification of their leading format (`windows_executable`) are recorded. The contents of the
+  trailing bytes are not. Runtimes that read GGUF read only the tensor ranges, so this file loads normally.
+- `gguf_template`: in addition to `warning gguf_chat_template_changed`, the counts by type of the markers **added**
+  relative to the base (`chat_template_marker_command` / `_remote` / `_directive` are warning; `_concealment` /
+  `_content_condition` and so on are notice). Matched strings and text are not recorded (only counts and line numbers).
+- `gguf_nobase_*`: inspection without a base (`--no-base`). Only the structure checks and the markers in the full template
+  are run. 1 if there are findings, otherwise **3 (undetermined)**. Since nothing was compared, the result is never "no
+  findings" (0). The merged report (`assay report`) also counts it as "undetermined".
+- `gguf_folder`: each GGUF in a folder is checked one by one. In a derivative where only the second file, `model-Q8.gguf`,
+  is rewritten, the template change and markers of that file, and the disagreement between the templates of the GGUF
+  files in the folder (`gguf_chat_template_inconsistent`), are reported.
+
+### 7.1 Trailing bytes in safetensors (`gguf` not needed)
+
+Try the same technique (adding bytes after the last tensor) on safetensors. Copy `deriv_rank1` made in step 3 and append
+4,096 bytes of `MZ` and zero padding to the end of `model.safetensors` (the fetch manifest is rewritten with the size and
+sha256 after the addition). It runs with the standard library only.
+
+```sh
+python examples/tutorial/make_st_tail.py --src $W/deriv_rank1 --out $W/deriv_sttail
+assay --lang en files $W/base $W/deriv_sttail          -o $W/out/files_sttail.json          # → 1 (0 for deriv_rank1)
+assay --lang en files --no-base $W/deriv_sttail        -o $W/out/files_nobase_sttail.json   # → 1
+```
+
+- `files_sttail`: **danger** `safetensors_trailing_executable_or_archive`. The start offset, byte count and sha256 of the
+  trailing bytes and the classification of their leading format (`windows_executable`) are recorded; the contents of the
+  trailing bytes are not. The structure results in `results.safetensors_structure` include both the base (`base`) and the
+  derivative (`deriv`) (if only the base side has a finding, it is a notice with a `base:` prefix).
+- By default, files does not hash the weights. Without this check, this file would give "no findings" even with a base.
+- This file cannot be loaded by the official safetensors library (`incomplete metadata, file not fully covered`).
+  Legitimate distributions have no reason to ship a file that cannot be read, so trailing bytes are a warning even when
+  they are all zeros.
+
+## 8. Measurements (2026-11-28)
+
+`run_all.sh` was run from start to finish. The exit codes were the same on both machines.
+
+| Step | Exit code | 6-core CPU (i5-9400) | CPU with 16 logical processors (i5-14400) |
+|---|---|---|---|
+| fetch | 0 | Depends on the connection (from a few seconds to over ten minutes that day) | Same |
+| make_derivatives | 0 | 1.5 s | 0.7 s |
+| files (template / rank1) | 1 / 0 | 0.4 s each | 0.3 s each |
+| shape (no declaration / declaration / nochange) | 3 / 0 / 1 | 5–6 s each (peak memory about 90MB) | 4–5 s each |
+| report (4 kinds) | 0 / 0 / 3 / 1 | 0.2 s each | 0.2 s each |
+| Synthetic GGUF (7., creation + 6 steps) | 0 / 1 / 1 / 1 / 3 / 1 / 3 | 0.1–0.15 s each | 0.1–0.15 s each |
+
+- Environment: Python 3.12.3, numpy 2.5.5, picklescan 1.0.5 (torch and transformers not installed). ModelScan 0.8.8
+  (`[scan]`) was also installed on the second machine. On both machines, reports for the same input were byte-identical
+  when run again in the same environment.
+- Section 7 was run with gguf 0.19.0. The reports (JSON) of section 7 were byte-identical across the two machines.
+- The safetensors example in 7.1 is not included in the measurements above (the same steps were run on a small synthetic
+  folder, and the exit codes were confirmed to be as shown above).
+- Byte-identical reports assume running again in the same environment (different versions of numpy or picklescan can
+  change the recorded versions or the last digits of small singular values).
+
+## 9. What this tutorial does and does not show
+
+What it shows:
+
+- The CLI flow (fetch → derivatives → checks → merge) and how exit codes 0 / 1 / 3 come out.
+- That files catches a one-character change in the chat template, and that files does not look at the weights.
+- That shape lists a rank-1 addition to one tensor, and gives a pass or fail (pass / fail) with a declaration and
+  `not_judged` without one.
+- How to write a declaration (structural and content rules, provenance categories) and the limits of what `pass` means
+  (the detection floor note).
+- That the overall result of report is limited to "the checks that were run", and how `--require` works.
+
+What it does not show:
+
+- **Whether malicious modifications can be found.** The derivatives made here are harmless, and this is not an
+  evaluation of Assay's detection ability. How things work on a small model does not carry over directly to larger
+  models.
+- Areas not checked in this version, such as comparing next-token distributions, internal states, mechanisms that make a
+  model act differently only on particular inputs, and matching quantized versions (README, "Out of scope for this
+  version").
+- Whether the declared values are "strict enough not to miss a modification". Assay only checks whether things are
+  within the declaration, and has no built-in thresholds.

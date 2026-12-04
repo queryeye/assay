@@ -1,0 +1,11 @@
+# Restrict what is sent to `docker build` (the build context) to an allow-list.
+# Everything is excluded by default and only what the build needs is added back, so that models under inspection
+# and working folders (assay-tutorial/ and the like) are never sent to the image by mistake.
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!NOTICE
+!kbi/
+**/__pycache__
+**/*.pyc

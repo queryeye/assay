@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# Run Assay in a container with a closed configuration (build the image yourself from the Dockerfile).
+#
+#   scripts/assay-docker [--in PATH]... [--out DIR] [--] ASSAY_ARGS...
+#
+#   --in PATH   An input to inspect (a folder or a file). Inside the container it appears read-only as
+#               /in/<last name of PATH> (symbolic links are resolved first). Can be given more than once
+#               (two inputs with the same last name are refused).
+#   --out DIR   Where reports are written. Inside the container it appears as the writable /out, which is also
+#               the working directory. Created if missing (its parent must exist). A relative path such as
+#               `-o files.json` is written to DIR. Must not overlap any --in.
+#   ASSAY_ARGS  Arguments passed to assay. Write paths as the container sees them (/in/... and /out/...).
+#
+# Example:
+#   scripts/assay-docker --in ./assay-tutorial --out ./reports -- \
+#       files /in/assay-tutorial/base /in/assay-tutorial/deriv_rank1 -o files_rank1.json
+#
+# Always added (cannot be removed by any option or variable):
+#   --rm --network none --cap-drop ALL --security-opt no-new-privileges --read-only
+#   --user <your UID:GID> (never UID 0), --memory (and the same value for --memory-swap), --pids-limit,
+#   a writable /tmp as tmpfs (noexec,nosuid,nodev), inputs read-only under /in, only the output writable at /out.
+#   There is no way to pass other options to the container command.
+#
+# Environment variables (all optional):
+#   ASSAY_DOCKER          the container command (default docker)
+#   ASSAY_DOCKER_IMAGE    the image name (default assay-local)
+#   ASSAY_DOCKER_MEMORY   the memory limit (default 8g; digits and b/k/m/g)
+#   ASSAY_DOCKER_PIDS     the limit on processes and threads (default 512)
+#   ASSAY_DOCKER_TMP_SIZE the size of the /tmp tmpfs (default 256m; counted inside the memory limit)
+#   ASSAY_DOCKER_USER     the UID:GID inside the container (default: yours; UID 0 is refused)
+#   ASSAY_DOCKER_DRY_RUN  if 1, print the command, one argument per line, instead of running it
+#
+# The exit code is assay's. A mistake in the arguments to this script itself exits with 2.
+set -euo pipefail
+
+prog=$(basename "$0")
+die() { printf '%s: %s\n' "$prog" "$*" >&2; exit 2; }
+
+engine=${ASSAY_DOCKER:-docker}
+image=${ASSAY_DOCKER_IMAGE:-assay-local}
+memory=${ASSAY_DOCKER_MEMORY:-8g}
+pids=${ASSAY_DOCKER_PIDS:-512}
+tmpsize=${ASSAY_DOCKER_TMP_SIZE:-256m}
+user=${ASSAY_DOCKER_USER:-$(id -u):$(id -g)}
+
+[[ $memory =~ ^[1-9][0-9]*[bkmgBKMG]?$ ]] || die "ASSAY_DOCKER_MEMORY must be digits with an optional b/k/m/g: $memory"
+[[ $tmpsize =~ ^[1-9][0-9]*[bkmgBKMG]?$ ]] || die "ASSAY_DOCKER_TMP_SIZE must be digits with an optional b/k/m/g: $tmpsize"
+[[ $pids =~ ^[1-9][0-9]*$ ]] || die "ASSAY_DOCKER_PIDS must be a positive integer: $pids"
+[[ $user =~ ^[0-9]+:[0-9]+$ ]] || die "ASSAY_DOCKER_USER must be UID:GID (numbers): $user"
+uid=${user%%:*}
+[[ $((10#$uid)) -ne 0 ]] || die "refusing to run as UID 0 (root). Run as an ordinary user, or set ASSAY_DOCKER_USER to a non-zero UID:GID"
+[[ -n $image && $image != -* ]] || die "invalid ASSAY_DOCKER_IMAGE: $image"
+
+# The real path (absolute, symbolic links resolved). Used for both folders and files.
+realp() {
+  local p=$1 d b t n=0
+  while :; do
+    if [[ -d $p ]]; then
+      (cd -P -- "$p" && pwd -P); return
+    fi
+    d=$(dirname -- "$p"); b=$(basename -- "$p")
+    d=$(cd -P -- "$d" && pwd -P) || return 1
+    if [[ -L $d/$b ]]; then
+      n=$((n + 1)); [[ $n -le 40 ]] || return 1
+      t=$(readlink -- "$d/$b") || return 1
+      [[ $t == /* ]] || t=$d/$t
+      p=$t
+    else
+      printf '%s/%s\n' "${d%/}" "$b"; return
+    fi
+  done
+}
+
+# The value of --mount is comma-separated, so paths containing a comma or a newline are refused.
+check_chars() {
+  [[ $1 != *,* ]] || die "a path containing a comma cannot be passed: $1"
+  [[ $1 != *$'\n'* ]] || die "a path containing a newline cannot be passed"
+}
+
+# $1 is the same as $2, or inside $2.
+inside() { [[ $2 == / || $1 == "$2" || $1 == "$2"/* ]]; }
+
+in_paths=(); in_names=(); out_arg=''; outdir=''
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --in)
+      [[ $# -ge 2 ]] || die "--in needs a path"
+      [[ -e $2 ]] || die "input does not exist: $2"
+      p=$(realp "$2") || die "cannot resolve the input path: $2"
+      check_chars "$p"
+      n=$(basename -- "$p")
+      [[ $n =~ ^[A-Za-z0-9._-]+$ && $n != . && $n != .. ]] \
+        || die "the last name of an input may contain only letters, digits and . _ - (it becomes the name inside the container): $n"
+      for x in ${in_names[@]+"${in_names[@]}"}; do
+        [[ $x != "$n" ]] || die "two inputs have the same last name: $n (rename one, or pass their common parent folder instead)"
+      done
+      in_paths+=("$p"); in_names+=("$n")
+      shift 2 ;;
+    --out)
+      [[ $# -ge 2 ]] || die "--out needs a folder"
+      [[ -z $out_arg ]] || die "--out can be given only once"
+      [[ -n $2 ]] || die "--out needs a folder"
+      out_arg=$2
+      shift 2 ;;
+    -h|--help)
+      sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0 ;;
+    --) shift; break ;;
+    *) break ;;          # everything from here on is for assay (e.g. --lang en files ...)
+  esac
+done
+
+# The output must not overlap any input (otherwise the input becomes writable through it). Checked before creating it.
+no_overlap() {
+  local p
+  for p in ${in_paths[@]+"${in_paths[@]}"}; do
+    if inside "$1" "$p" || inside "$p" "$1"; then
+      die "--out overlaps an --in (the input would become writable): $1 and $p"
+    fi
+  done
+}
+if [[ -n $out_arg ]]; then
+  if [[ -e $out_arg ]]; then
+    [[ -d $out_arg ]] || die "--out must be a folder: $out_arg"
+  else
+    # Create one level if missing (the parent must exist). The overlap is checked at that location before creating.
+    b=$(basename -- "$out_arg")
+    [[ $b != . && $b != .. ]] || die "invalid --out path: $out_arg"
+    d=$(dirname -- "$out_arg")
+    [[ -d $d ]] || die "the parent folder of --out does not exist: $d"
+    d=$(realp "$d") || die "cannot resolve the output path: $out_arg"
+    check_chars "${d%/}/$b"
+    no_overlap "${d%/}/$b"
+    mkdir -- "$out_arg"
+  fi
+  outdir=$(realp "$out_arg") || die "cannot resolve the output path: $out_arg"
+  check_chars "$outdir"
+  [[ $outdir != / ]] || die "--out cannot be /"
+  no_overlap "$outdir"
+fi
+
+cmd=("$engine" run --rm --network none --cap-drop ALL --security-opt no-new-privileges --read-only
+     --user "$user" --memory "$memory" --memory-swap "$memory" --pids-limit "$pids"
+     --tmpfs "/tmp:rw,noexec,nosuid,nodev,size=$tmpsize"
+     -e PYTHONDONTWRITEBYTECODE=1 -e HOME=/tmp)
+i=0
+for p in ${in_paths[@]+"${in_paths[@]}"}; do
+  cmd+=(--mount "type=bind,source=$p,target=/in/${in_names[$i]},readonly")
+  i=$((i + 1))
+done
+if [[ -n $outdir ]]; then
+  cmd+=(--mount "type=bind,source=$outdir,target=/out")
+fi
+cmd+=(--workdir /out "$image" "$@")
+
+if [[ ${ASSAY_DOCKER_DRY_RUN:-} == 1 ]]; then
+  printf '%s\n' "${cmd[@]}"
+  exit 0
+fi
+exec "${cmd[@]}"

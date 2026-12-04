@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "queryeye-assay"
+version = "0.1.0.dev0"
+description = "Assay: acceptance inspection of derived LLM weights against their declared modifications (files / shape / report)"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "picklescan>=0.0.20",          # files 検査の外部 pickle スキャナ (必須。Assay 自身の opcode 走査と併用する)
+]
+
+[project.optional-dependencies]
+gguf = ["gguf>=0.10"]              # assay files で GGUF を比べる
+torch = ["torch>=2.1"]             # assay shape --method torch (GPU の経路。既定の numpy 経路では不要)
+scan = ["modelscan>=0.8"]          # files 検査の追加の外部スキャナ
+yaml = ["PyYAML>=6"]               # YAML の宣言ファイル (既定は JSON)
+test = ["pytest>=7", "safetensors>=0.4"]
+
+[project.urls]
+Repository = "https://github.com/queryeye/assay"
+
+[project.scripts]
+assay = "kbi.cli:main"
+kbi = "kbi.cli:main"     # 旧名 (同じ入口)
+
+[tool.setuptools.packages.find]
+include = ["kbi*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "realmodel: 実モデルを読む再現テスト (既定では実行しない。--run-realmodel で有効化)",
+    "gpu: torch + CUDA が必要",
+]

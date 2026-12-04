@@ -1,0 +1,615 @@
+"""kbi のコマンドライン。各サブコマンドは検査モジュール (``kbi.checks`` ほか) の公開関数を呼ぶ薄い層。
+
+検査の中身・統計・判定の仕様はここでは変えない。既定の閾値も持たない (合否は宣言ファイルの節で決まる)。
+重い依存 (torch、gguf など) は該当するサブコマンドの中でだけ import する。
+``kbi files`` と ``kbi shape`` (method numpy) は numpy と picklescan だけで動く。
+
+サブコマンドは ``register_subcommand`` で登録する。このモジュールが登録するのは files・shape・report だけで、ほかの
+サブコマンドは拡張モジュール (``kbi.extend``) が登録する (report は常に最後に並ぶ)。
+
+終了コード (``kbi.reporting``):
+
+- 0: 完了し、要調査の所見なし (verdict pass / consistent_with_self_measurement。files は danger・warning 0 件)
+- 1: 要調査の所見あり (verdict fail。files は danger か warning が 1 件以上)
+- 2: 使い方や環境の誤り (引数、入力が無い、追加依存が無い、宣言ファイルの誤り、読むフォルダに safetensors の
+  重みが無いなど)
+- 3: 判定できない (verdict not_judged / partial。宣言なしを含む。files --no-base で所見が無い場合も)
+- 4: 検査の途中で想定外の失敗 (例外。メッセージを確認する)
+
+人が読む出力 (画面の文・ヘルプ・エラー文と、``report`` のまとめの文) の言語は ``--lang ja|en`` (既定 ja)。
+``assay --lang en files ...`` と ``assay files ... --lang en`` のどちらでもよい。既定の出力は言語を足す前と同じ
+バイト。区分・終了コード・レポートの形式名は言語によらない。files・shape の JSON レポートは言語で変えない。
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import os
+import sys
+import time
+
+from . import __version__, extend as _extend
+from . import reporting
+
+EXIT_USAGE, EXIT_ERROR = reporting.EXIT_USAGE, reporting.EXIT_ERROR
+
+# 追加依存: import 名 → (pip の名前, extras)。拡張モジュールが足す・書き換える
+_DEPS = {"torch": ("torch", "torch"), "gguf": ("gguf", "gguf")}
+SUBCOMMAND_HELP = {
+    "files": "補助経路検査 (tokenizer・chat template・設定・同梱コード・pickle)",
+    "shape": "重みの差分の形の検査 (変更テンソルの列挙・スペクトル・方向整合・宣言照合)",
+    "report": "各検査のレポート (kbi.report/0.3) を 1 つの判定資料 (JSON と Markdown) にまとめる",
+}
+# サブコマンドごとに要る kbi のモジュール (パッケージからの相対名)。配布物にこのモジュールのファイルが 1 つでも
+# 無いサブコマンドは登録しない (検査の一部だけを含む配布物で、使えないサブコマンドを見せないため)。
+# 追加依存 (torch など) の有無とは別 (そちらは実行時に _need が終了コード 2 で知らせる)。
+SUBCOMMAND_MODULES = {
+    "files": ("checks.files",),
+    "shape": ("checks.shape",),
+    "report": ("reporting",),
+}
+# サブコマンド → 引数を定義する関数 (解析器を受け取り、引数と set_defaults(fn=...) を足す)。下で定義する
+SUBCOMMAND_SETUP: dict = {}
+SUBCOMMAND_HELP_EN = {
+    "files": "auxiliary path check (tokenizer, chat template, config, bundled code, pickle)",
+    "shape": "check of the shape of the weight differences (changed tensors, spectrum, direction alignment, "
+             "declaration check)",
+    "report": "merge the reports of the checks (kbi.report/0.3) into one decision record (JSON and Markdown)",
+}
+# 表示の文言のうち、拡張モジュールが書き換えるもの
+TEXTS = {
+    "shape.vectors_out": "u/v ベクトルの npz の書き出し先",      # shape --vectors-out のヘルプ
+    "shape.vectors_line": "ベクトル",                             # shape の画面の「ベクトル: <パス>」の見出し
+}
+TEXTS_EN = {"shape.vectors_out": "where to write the u/v vectors (npz)", "shape.vectors_line": "Vectors"}
+LANGS = reporting.LANGS
+DEFAULT_LANG = reporting.DEFAULT_LANG
+# --lang en の画面で、下の層 (宣言の読み込みなど) が出す日本語のエラー文を英語に置き換える表 (完全一致)
+LIB_MESSAGES_EN = {
+    "per_tensor.components_max は廃止 (K を rank99 から決めなくなったため)。当てはめる成分数は per_tensor.fit_components "
+    "で宣言する": "per_tensor.components_max is no longer supported (K is no longer derived from rank99); declare the "
+                 "number of components to fit with per_tensor.fit_components",
+    "YAML の宣言には PyYAML が必要 (JSON なら不要)": "a YAML declaration needs PyYAML (not needed for JSON)",
+    "GGUF の読み込みには gguf パッケージが必要 (pip install gguf)": "reading GGUF needs the gguf package (pip install gguf)",
+}
+WHAT_EN = {"原盤": "base", "派生": "derivative", "宣言": "declaration"}
+_HELP_LANG = DEFAULT_LANG             # build_parser の間だけ、ヘルプの文の言語
+
+
+def _tr(lang: str, ja: str, en: str) -> str:
+    return en if lang == "en" else ja
+
+
+def _h(ja: str, en: str) -> str:
+    """ヘルプの文 (build_parser に渡した言語)。"""
+    return _tr(_HELP_LANG, ja, en)
+
+
+def _lib_msg(msg: str, lang: str) -> str:
+    return LIB_MESSAGES_EN.get(msg, msg) if lang == "en" else msg
+# 終了コード 2 (使い方や環境の誤り) で終える例外の型を返す関数 (型か None を返す。例外が起きたときに呼ぶ)
+USAGE_ERROR_TYPES: list = []
+_PKG_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _module_file_exists(rel: str) -> bool:
+    """``rel`` (例 "checks.files") のファイルがこのパッケージにあるか。import はしない。"""
+    base = os.path.join(_PKG_DIR, *rel.split("."))
+    return os.path.isfile(base + ".py") or os.path.isfile(os.path.join(base, "__init__.py"))
+
+
+def available_subcommands() -> tuple:
+    """このパッケージで使えるサブコマンド (SUBCOMMAND_HELP の順)。"""
+    return tuple(s for s in SUBCOMMAND_HELP if all(_module_file_exists(m) for m in SUBCOMMAND_MODULES[s]))
+
+
+def register_subcommand(name: str, help: str, modules: tuple, setup) -> None:
+    """サブコマンド ``name`` を足す (report の前に並ぶ)。modules: 要る kbi のモジュール (パッケージからの相対名。
+    ファイルが無ければ登録しない)。setup: 解析器を受け取り、引数と ``set_defaults(fn=...)`` を足す関数
+    (fn は ``fn(引数, argv) -> 終了コード``)。"""
+    global SUBCOMMAND_HELP, SUBCOMMAND_MODULES
+    if name in SUBCOMMAND_HELP:
+        raise ValueError(f"subcommand {name!r} is already registered")
+
+    def before_report(d, value):
+        out = {k: v for k, v in d.items() if k != "report"}
+        out[name] = value
+        if "report" in d:
+            out["report"] = d["report"]
+        return out
+    SUBCOMMAND_HELP = before_report(SUBCOMMAND_HELP, help)
+    SUBCOMMAND_MODULES = before_report(SUBCOMMAND_MODULES, tuple(modules))
+    SUBCOMMAND_SETUP[name] = setup
+
+
+class UsageError(Exception):
+    """CLI の終了コード 2 で終える誤り (メッセージは 1 行。既定は日本語、--lang en で英語)。"""
+
+
+def _need(sub: str, mods, lang: str = DEFAULT_LANG) -> None:
+    """import 名の一覧のうち無いものがあれば、要る追加依存を 1 行で示して終了コード 2。"""
+    missing = [m for m in mods if importlib.util.find_spec(m) is None]
+    if missing:
+        pkgs = [_DEPS.get(m, (m, None))[0] for m in missing]
+        extras = sorted({_DEPS[m][1] for m in missing if m in _DEPS and _DEPS[m][1]})
+        if lang == "en":
+            hint = f" (e.g. pip install 'queryeye-assay[{','.join(extras)}]')" if extras else ""
+            raise UsageError(f"kbi {sub} needs additional dependencies: {', '.join(pkgs)}{hint}")
+        hint = f" (例: pip install 'queryeye-assay[{','.join(extras)}]')" if extras else ""
+        raise UsageError(f"kbi {sub} には追加の依存が要ります: {', '.join(pkgs)}{hint}")
+
+
+def _exists(path: str, what: str, kind: str = "any", lang: str = DEFAULT_LANG) -> None:
+    if lang == "en":
+        w = WHAT_EN.get(what, what)
+        if kind == "dir" and not os.path.isdir(path):
+            raise UsageError(f"{w} folder not found: {path}")
+        if kind == "file" and not os.path.isfile(path):
+            raise UsageError(f"{w} file not found: {path}")
+        if kind == "any" and not os.path.exists(path):
+            raise UsageError(f"{w} not found: {path}")
+        return
+    if kind == "dir" and not os.path.isdir(path):
+        raise UsageError(f"{what} のフォルダが無い: {path}")
+    if kind == "file" and not os.path.isfile(path):
+        raise UsageError(f"{what} のファイルが無い: {path}")
+    if kind == "any" and not os.path.exists(path):
+        raise UsageError(f"{what} が無い: {path}")
+
+
+def _decl(path, lang: str = DEFAULT_LANG):
+    """宣言ファイルを先に読んで型を検証する (誤りは終了コード 2)。検査には読み込んだ dict を渡す。"""
+    if path is None:
+        return None
+    from .core import declare
+    _exists(path, "宣言", "file", lang)
+    try:
+        return declare.load(path)
+    except declare.DeclarationError as e:
+        raise UsageError(_tr(lang, f"宣言ファイルの誤り: {e}",
+                             f"error in the declaration file: {_lib_msg(str(e), lang)}")) from None
+    except ValueError as e:
+        raise UsageError(_tr(lang, f"宣言ファイルを読めない: {e}",
+                             f"cannot read the declaration file: {_lib_msg(str(e), lang)}")) from None
+
+
+def _write(path: str, rep: dict, runinfo: dict) -> None:
+    from .core import determinism
+    sig = int((rep.get("determinism") or {}).get("float_sig_digits", determinism.FLOAT_SIG_DIGITS))
+    determinism.write_report(path, rep, runinfo=runinfo, sig=sig)
+
+
+def _summary(sub: str, out: str, rep: dict, extra_lines=(), lang: str = DEFAULT_LANG) -> int:
+    if lang == "en":
+        return _summary_en(sub, out, rep, extra_lines)
+    cl = reporting.classify(rep)
+    print(f"kbi {sub}: {reporting.OUTCOME_JA[cl['outcome']]} (終了コード {cl['exit_code']})")
+    print(f"  check: {rep.get('check')}  verdict: {cl['verdict']}")
+    print(f"  理由: {cl['reason']}")
+    res = rep.get("results") or {}
+    notes = res.get("verdict_notes") or (res.get("declaration_check") or {}).get("verdict_notes") or []
+    for n in notes[:5]:
+        print(f"  注記: {n}")
+    for ln in extra_lines:
+        print("  " + ln)
+    print(f"  レポート: {out}  (実行環境と所要時間は {os.path.splitext(out)[0]}.runinfo.json)")
+    return cl["exit_code"]
+
+
+def _summary_en(sub: str, out: str, rep: dict, extra_lines=()) -> int:
+    cl = reporting.classify(rep, "en")
+    print(f"kbi {sub}: {reporting.OUTCOME_EN[cl['outcome']]} (exit code {cl['exit_code']})")
+    print(f"  check: {rep.get('check')}  verdict: {cl['verdict']}")
+    print(f"  Reason: {cl['reason']}")
+    res = rep.get("results") or {}
+    notes = res.get("verdict_notes") or (res.get("declaration_check") or {}).get("verdict_notes") or []
+    for n in notes[:5]:
+        print(f"  Note: {n}")
+    for ln in extra_lines:
+        print("  " + ln)
+    print(f"  Report: {out}  (environment and run time in {os.path.splitext(out)[0]}.runinfo.json)")
+    return cl["exit_code"]
+
+
+def _guide_hints(rep: dict, quiet: bool, lang: str = DEFAULT_LANG) -> list:
+    """所見・読まなかったものの解説の在りかの案内 (files / shape の画面の 1〜2 行。-q では出さない)。"""
+    if quiet:
+        return []
+    if lang == "en":
+        return _guide_hints_en(rep)
+    res = rep.get("results") or {}
+    prog = _prog_name()
+    has_f = bool(res.get("finding_guide")) or any((res.get("counts") or {}).values())
+    has_g = bool((res.get("coverage_gaps") or {}).get("reasons"))
+    what = "満たさなかった規則の意味・確かめ方" if rep.get("check") == "shape" else "所見の意味・確かめ方"
+    out = []
+    if has_f:
+        out.append(f"所見の読み方 ({what}): まとめ ({prog} report) の「所見の読み方」の節と、README の"
+                   f"「所見の読み方」(docs/findings.md) を参照")
+    if has_g:
+        out.append("読まなかった・読み切れなかったものの解説も同じ (まとめの同名の節と README)" if has_f else
+                   f"読まなかった・読み切れなかったものの解説: まとめ ({prog} report) の同名の節と README を参照")
+    return out
+
+
+def _guide_hints_en(rep: dict) -> list:
+    res = rep.get("results") or {}
+    prog = _prog_name()
+    has_f = bool(res.get("finding_guide")) or any((res.get("counts") or {}).values())
+    has_g = bool((res.get("coverage_gaps") or {}).get("reasons"))
+    what = ("meaning of the rules not met and how to check them" if rep.get("check") == "shape" else
+            "meaning of the findings and how to check them")
+    out = []
+    if has_f:
+        out.append(f"How to read findings ({what}): see the \"How to read findings\" section of the merged report "
+                   f"({prog} report --lang en) and \"How to read findings\" in the README (docs/findings.md)")
+    if has_g:
+        out.append("Explanations of what was not inspected or only partly inspected: the same places (the section of "
+                   "the same name in the merged report, and the README)" if has_f else
+                   "Explanations of what was not inspected or only partly inspected: see the section of the same name "
+                   f"in the merged report ({prog} report --lang en) and the README")
+    return out
+
+
+def _runinfo(t0: float, argv, **kw) -> dict:
+    ri = {"cli": {"argv": list(argv), "kbi_version": __version__},
+          "elapsed_s": round(time.monotonic() - t0, 3)}
+    ri.update(kw)
+    return ri
+
+
+def _progress(quiet: bool):
+    if quiet:
+        return None
+
+    def p(*a):
+        print("  … " + " ".join(str(x) for x in a), file=sys.stderr, flush=True)
+    return p
+
+
+# --------------------------------------------------------------------------- サブコマンド
+
+def cmd_files(a, argv) -> int:
+    from .checks import files as fc
+    lang = getattr(a, "lang", DEFAULT_LANG)
+    if a.no_base:
+        if len(a.paths) != 1:
+            raise UsageError(_tr(lang, "--no-base のときは派生 (フォルダか .gguf) を 1 つだけ渡す",
+                                 "with --no-base, pass only one derivative (a folder or a .gguf)"))
+        a.base, a.deriv = None, a.paths[0]
+    else:
+        if len(a.paths) != 2:
+            raise UsageError(_tr(lang, "原盤と派生を渡す (原盤なしで点検するなら --no-base と派生だけ)",
+                                 "pass the base and the derivative (to inspect without a base, pass --no-base and "
+                                 "the derivative only)"))
+        a.base, a.deriv = a.paths
+        _exists(a.base, "原盤", lang=lang)
+    _exists(a.deriv, "派生", lang=lang)
+    t0 = time.monotonic()
+    if os.path.isfile(a.deriv) and a.deriv.lower().endswith(".gguf"):
+        if a.base is not None:             # 原盤との比較 (tokenizer・メタデータ) には gguf が要る
+            _need("files (GGUF)", ["gguf"], lang)
+        rep = fc.run_files_gguf(a.base, a.deriv)
+    else:
+        if a.base is None:
+            if not os.path.isdir(a.deriv):
+                raise UsageError(_tr(lang, "kbi files --no-base の派生はフォルダか .gguf",
+                                     "the derivative for kbi files --no-base must be a folder or a .gguf"))
+        elif not os.path.isdir(a.base) or not os.path.isdir(a.deriv):
+            raise UsageError(_tr(lang, "kbi files の原盤と派生はフォルダ (派生が .gguf なら原盤は .gguf かフォルダ)",
+                                 "the base and the derivative for kbi files must be folders (if the derivative is a "
+                                 ".gguf, the base is a .gguf or a folder)"))
+        rep = fc.run_files(a.base, a.deriv, manifest_name=None if a.no_manifest else a.manifest,
+                           hash_weights=a.hash_weights, external=not a.no_external,
+                           max_pickle_bytes=a.max_pickle_bytes)
+    _write(a.out, rep, _runinfo(t0, argv))
+    c = rep["results"]["counts"]
+    if lang == "en":
+        lines = [f"Findings: danger {c.get('danger', 0)} / warning {c.get('warning', 0)} / notice "
+                 f"{c.get('notice', 0)} / info {c.get('info', 0)}  (status {rep['results'].get('status')})"]
+        if rep["results"].get("mode") == "deriv_only":
+            lines.append("Not compared with the base (--no-base): only the checks that need no base were run")
+    else:
+        lines = [f"所見の件数: danger {c.get('danger', 0)} / warning {c.get('warning', 0)} / notice "
+                 f"{c.get('notice', 0)} / info {c.get('info', 0)}  (status {rep['results'].get('status')})"]
+        if rep["results"].get("mode") == "deriv_only":
+            lines.append("原盤との比較は未実施 (--no-base): 原盤が要らない検査だけを行った")
+    ext = rep["results"].get("external_scanners")
+    if isinstance(ext, dict):                 # files.gguf には無い。レポートの値を表示するだけ
+        lines.append(reporting._external_scanners_md(
+            {"enabled": (rep.get("params") or {}).get("external_scanners"),
+             **{t: (ext.get(t) or {}).get("status") for t in reporting.EXTERNAL_SCANNERS}}, lang).replace("**", ""))
+    lines += _guide_hints(rep, a.quiet, lang)
+    return _summary("files", a.out, rep, lines, lang)
+
+
+def cmd_shape(a, argv) -> int:
+    from .checks import shape as sh
+    lang = getattr(a, "lang", DEFAULT_LANG)
+    _exists(a.base, "原盤", "dir", lang)
+    _exists(a.deriv, "派生", "dir", lang)
+    if a.method == "torch":
+        _need("shape --method torch", ["torch"], lang)
+    decl = _decl(a.decl, lang)
+    t0 = time.monotonic()
+    prog = _progress(a.quiet)
+    rep = sh.run_shape(a.base, a.deriv, declaration=decl, method=a.method, device=a.device,
+                       fit_components=a.fit_components, workers=a.workers, adapter=a.adapter,
+                       only=a.only or None, vectors_out=a.vectors_out,
+                       progress=(lambda s: prog(s)) if prog else None)
+    _write(a.out, rep, _runinfo(t0, argv, declaration_path=os.path.abspath(a.decl) if a.decl else None,
+                                vectors_out=os.path.abspath(a.vectors_out) if a.vectors_out else None))
+    r = rep["results"]
+    lines = [_tr(lang, f"変更テンソル: {len(r.get('changed') or [])} 件", f"Changed tensors: {len(r.get('changed') or [])}")]
+    if a.vectors_out:
+        lines.append(f"{(TEXTS_EN if lang == 'en' else TEXTS)['shape.vectors_line']}: {a.vectors_out}")
+    lines += _guide_hints(rep, a.quiet, lang)
+    return _summary("shape", a.out, rep, lines, lang)
+
+
+def cmd_report(a, argv) -> int:
+    lang = getattr(a, "lang", DEFAULT_LANG)
+    try:
+        if lang == DEFAULT_LANG:          # 既定は今までと同じ呼び方 (差し替えた関数でも動くように)
+            loaded = reporting.load_reports(a.reports)
+            merged = reporting.merge_reports(loaded, require=a.require)
+        else:
+            loaded = reporting.load_reports(a.reports, lang)
+            merged = reporting.merge_reports(loaded, require=a.require, lang=lang)
+    except reporting.MergeInputError as e:
+        raise UsageError(str(e)) from None
+    md = a.md or (os.path.splitext(a.out)[0] + ".md")
+    reporting.write_merged(a.out, md, merged)
+    if lang == "en":
+        return _report_screen_en(a, merged, md)
+    ov = merged["results"]["overall"]
+    print(f"kbi report: 総合 {reporting.OUTCOME_JA[ov['outcome']]} (終了コード {ov['exit_code']})")
+    for e in merged["results"]["checks"]:
+        print(f"  {e['check']:<14} {reporting.OUTCOME_JA[e['outcome']]:<10} verdict {e['verdict']}  "
+              f"({e['file']})")
+    for x in merged["results"].get("reference") or []:
+        print(f"  [参考・総合に数えない] {x['check']:<14} verdict {x['verdict']}  ({x['file']})  {x['note']}")
+    nr = merged["results"]["not_run"]
+    print("  実施していない検査: " + (", ".join(x["check"] for x in nr) if nr else "なし"))
+    if nr and not a.require:
+        print("  注意: この総合は実施した検査の範囲に限る。受入の判断には --require で必要な検査を指定する")
+    for r in ov.get("reasons") or []:
+        print(f"  理由: {r}")
+    print(f"  判定資料: {a.out} / {md}")
+    if merged["results"].get("finding_guide"):
+        print(f"  所見の読み方: 判定資料 {os.path.basename(md)} の「所見の読み方」の節 (この資料に出た所見だけ) と、"
+              f"README の「所見の読み方」(docs/findings.md) を参照")
+    if merged["results"].get("coverage_gaps"):
+        print("  読まなかった・読み切れなかったものの解説: 同じ資料の「読まなかった・読み切れなかったもの」の節")
+    return ov["exit_code"]
+
+
+def _report_screen_en(a, merged: dict, md: str) -> int:
+    ov = merged["results"]["overall"]
+    print(f"kbi report: overall {reporting.OUTCOME_EN[ov['outcome']]} (exit code {ov['exit_code']})")
+    for e in merged["results"]["checks"]:
+        print(f"  {e['check']:<14} {reporting.OUTCOME_EN[e['outcome']]:<27} verdict {e['verdict']}  "
+              f"({e['file']})")
+    for x in merged["results"].get("reference") or []:
+        print(f"  [reference, not counted] {x['check']:<14} verdict {x['verdict']}  ({x['file']})  {x['note']}")
+    nr = merged["results"]["not_run"]
+    print("  Checks not run: " + (", ".join(x["check"] for x in nr) if nr else "none"))
+    if nr and not a.require:
+        print("  Note: this overall result covers only the checks that were run. For an acceptance decision, name the "
+              "required checks with --require")
+    for r in ov.get("reasons") or []:
+        print(f"  Reason: {r}")
+    print(f"  Decision record: {a.out} / {md}")
+    if merged["results"].get("finding_guide"):
+        print(f"  How to read findings: the \"How to read findings\" section of the decision record "
+              f"{os.path.basename(md)} (only the findings in this record) and \"How to read findings\" in the "
+              f"README (docs/findings.md)")
+    if merged["results"].get("coverage_gaps"):
+        print("  Explanations of what was not inspected or only partly inspected: the \"Not inspected or only partly "
+              "inspected\" section of the same record")
+    return ov["exit_code"]
+
+
+# --------------------------------------------------------------------------- 引数
+
+EPILOG = """終了コード:
+  0  完了し、要調査の所見なし (verdict pass / consistent_with_self_measurement。files は danger・warning 0 件)
+  1  要調査の所見あり (verdict fail。files は danger か warning が 1 件以上)
+  2  使い方や環境の誤り (引数、入力が無い、追加依存が無い、宣言ファイルの誤り、safetensors の重みが無い)
+  3  判定できない (verdict not_judged / partial。宣言なしを含む。files --no-base で所見が無い場合も)
+  4  検査の途中で想定外の失敗
+合否は宣言ファイル (--decl) の節で決まる。kbi は既定の閾値を持たない。"""
+EPILOG_EN = """Exit codes:
+  0  completed, no findings to investigate (verdict pass / consistent_with_self_measurement; for files, zero danger
+     and zero warning)
+  1  findings to investigate (verdict fail; for files, at least one danger or warning)
+  2  usage or environment error (arguments, missing input, missing optional dependency, error in the declaration
+     file, no safetensors weights)
+  3  undetermined (verdict not_judged / partial, including no declaration; also files --no-base with no findings)
+  4  unexpected failure during a check
+Pass or fail is decided by the sections of the declaration file (--decl). kbi has no built-in thresholds."""
+LANG_HELP = ("人が読む出力 (画面の文とまとめの文) の言語: ja (既定) か en",
+             "language of the human-readable output (screen and merged report): ja (default) or en")
+
+
+def _common(p, decl=True):
+    p.add_argument("-o", "--out", required=True, help=_h("レポート (JSON) の書き出し先", "where to write the report (JSON)"))
+    if decl:
+        p.add_argument("--decl", help=_h("宣言ファイル (JSON)。無ければ verdict は not_judged",
+                                         "declaration file (JSON); without it the verdict is not_judged"))
+    p.add_argument("-q", "--quiet", action="store_true", help=_h("途中経過を出さない", "do not show progress"))
+
+
+def _prog_name() -> str:
+    """表示に使うコマンド名。商品名は Assay (コマンド assay)。旧名 kbi で呼ばれたときだけ kbi と表示する。"""
+    return "kbi" if os.path.basename(sys.argv[0] or "") == "kbi" else "assay"
+
+
+def _setup_files(p) -> None:
+    p.add_argument("paths", nargs="+", metavar="BASE DERIV",
+                   help=_h("原盤 (フォルダ。派生が .gguf なら .gguf も可) と派生 (フォルダか .gguf)。"
+                           "--no-base なら派生だけ",
+                           "the base (a folder, or a .gguf if the derivative is a .gguf) and the derivative (a folder "
+                           "or a .gguf); only the derivative with --no-base"))
+    p.add_argument("--no-base", action="store_true",
+                   help=_h("原盤なしで派生だけを点検する (原盤が要らない検査だけ。所見が無くても終了コード 3)",
+                           "inspect only the derivative without a base (only the checks that need no base; exit "
+                           "code 3 even with no findings)"))
+    _common(p, decl=False)
+    p.add_argument("--manifest", default="FETCH_MANIFEST.json",
+                   help=_h("取得記録のファイル名", "file name of the fetch manifest"))
+    p.add_argument("--no-manifest", action="store_true", help=_h("取得記録を使わない", "do not use the fetch manifest"))
+    p.add_argument("--hash-weights", action="store_true",
+                   help=_h("重みファイルも sha256 を取る", "also compute the sha256 of weight files"))
+    p.add_argument("--no-external", action="store_true",
+                   help=_h("picklescan / ModelScan を使わない", "do not use picklescan / ModelScan"))
+    p.add_argument("--max-pickle-bytes", type=int, default=1 << 30)
+    p.set_defaults(fn=cmd_files)
+
+
+def _setup_shape(p) -> None:
+    p.add_argument("base", help=_h("原盤のフォルダ (safetensors)", "base folder (safetensors)"))
+    p.add_argument("deriv", help=_h("派生のフォルダ (safetensors)", "derivative folder (safetensors)"))
+    _common(p)
+    p.add_argument("--method", choices=("numpy", "torch"), default="numpy",
+                   help=_h("SVD の経路 (既定 numpy。torch は GPU 用)", "SVD path (default numpy; torch is for GPUs)"))
+    p.add_argument("--device", default="cuda:0", help=_h("--method torch のデバイス", "device for --method torch"))
+    p.add_argument("--fit-components", type=int,
+                   help=_h("当てはめる成分数 K (既定は宣言、無ければ 1)",
+                           "number of components K to fit (default from the declaration, otherwise 1)"))
+    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--adapter", help=_h("アダプタ名 (既定は config から自動)",
+                                        "adapter name (default: chosen automatically from config)"))
+    p.add_argument("--only", nargs="*", help=_h("解析するテンソル名を限定 (部分実行 → partial)",
+                                                "limit the tensor names to analyze (partial run → partial)"))
+    p.add_argument("--vectors-out", help=_h(TEXTS["shape.vectors_out"], TEXTS_EN["shape.vectors_out"]))
+    p.set_defaults(fn=cmd_shape)
+
+
+def _setup_report(p) -> None:
+    p.add_argument("reports", nargs="+", help=_h("各検査のレポート (kbi.report/0.3 の JSON)",
+                                                 "reports of the checks (kbi.report/0.3 JSON)"))
+    p.add_argument("-o", "--out", required=True,
+                   help=_h("判定資料 (JSON) の書き出し先", "where to write the decision record (JSON)"))
+    p.add_argument("--md", help=_h("Markdown の書き出し先 (既定は --out の拡張子を .md にしたもの)",
+                                   "where to write the Markdown (default: --out with the extension changed to .md)"))
+    if _HELP_LANG == "en":
+        ref = (f" {', '.join(sorted(reporting.REFERENCE_CHECKS))} cannot be given (reference only)."
+               if reporting.REFERENCE_CHECKS else "")
+        p.add_argument("--require", nargs="*", default=[], metavar="CHECK",
+                       help="required checks (" + ", ".join(sorted(reporting.CHECK_GROUPS)) + "); if one is missing, "
+                            "the overall result is \"undetermined\". Always give this when you use the result for an "
+                            "acceptance decision." + ref)
+    else:
+        ref = (f"{', '.join(sorted(reporting.REFERENCE_CHECKS))} は指定できない (参考扱い)"
+               if reporting.REFERENCE_CHECKS else "")
+        p.add_argument("--require", nargs="*", default=[], metavar="検査名",
+                       help="必須の検査 (" + ", ".join(sorted(reporting.CHECK_GROUPS)) + ")。無ければ総合は"
+                            "「判定できない」。受入の判断に使うときは必ず指定する。" + ref)
+    p.set_defaults(fn=cmd_report)
+
+
+SUBCOMMAND_SETUP.update({"files": _setup_files, "shape": _setup_shape, "report": _setup_report})
+# --lang を受け付けるサブコマンド (画面とまとめの文を英語にできるもの)。拡張モジュールのサブコマンドは足さない
+LANG_SUBCOMMANDS = ("files", "shape", "report")
+
+
+def _subcommand_help(name: str) -> str:
+    if _HELP_LANG == "en" and name in SUBCOMMAND_HELP_EN:
+        h = SUBCOMMAND_HELP_EN[name]
+        if name == "report" and reporting.REFERENCE_CHECKS:
+            h += f" ({', '.join(reporting.REFERENCE_CHECKS)} only in the reference section)"
+        return h
+    h = SUBCOMMAND_HELP[name]
+    if name == "report" and reporting.REFERENCE_CHECKS:
+        h += f" ({', '.join(reporting.REFERENCE_CHECKS)} は参考欄のみ)"
+    return h
+
+
+def build_parser(available=None, lang: str = DEFAULT_LANG) -> argparse.ArgumentParser:
+    """引数の解析器。``available`` (サブコマンド名の集まり) に無いサブコマンドは登録しない
+    (既定は ``available_subcommands()``。登録したサブコマンドのモジュールがすべてある版では全サブコマンド)。
+    ``lang`` はヘルプの文の言語 (解析の結果には関わらない)。"""
+    global _HELP_LANG
+    avail = set(available_subcommands() if available is None else available)
+    _HELP_LANG = reporting.check_lang(lang)
+    try:
+        epilog = EPILOG_EN if lang == "en" else EPILOG
+        ap = argparse.ArgumentParser(
+            prog=_prog_name(), description=_h("Assay — 派生 LLM 重みの受入検査 (申告された改変と中身の照合)",
+                                              "Assay — acceptance inspection of derived LLM weights (checking the "
+                                              "contents against the declared modifications)"),
+            epilog=epilog, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
+        ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+        ap.add_argument("--lang", choices=LANGS, default=DEFAULT_LANG, help=_h(*LANG_HELP))
+        sp = ap.add_subparsers(dest="cmd", metavar=_h("<サブコマンド>", "<subcommand>"))
+        sp.required = True
+        for name in SUBCOMMAND_HELP:
+            if name not in avail:            # 登録しない
+                continue
+            h = _subcommand_help(name)
+            p = sp.add_parser(name, help=h, description=h, epilog=epilog,
+                              formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
+            SUBCOMMAND_SETUP[name](p)
+            if name in LANG_SUBCOMMANDS:
+                # 既定は付けない (最上位の --lang の値を上書きしないため)
+                p.add_argument("--lang", choices=LANGS, default=argparse.SUPPRESS, help=_h(*LANG_HELP))
+    finally:
+        _HELP_LANG = DEFAULT_LANG
+    return ap
+
+
+def _argv_lang(argv) -> str:
+    """解析の前に、ヘルプとエラー文の言語を argv から拾う (--lang en / --lang=en。不正な値なら既定)。"""
+    lang = DEFAULT_LANG
+    for i, x in enumerate(argv):
+        if x == "--":
+            break
+        v = argv[i + 1] if x == "--lang" and i + 1 < len(argv) else x[7:] if x.startswith("--lang=") else None
+        if v in LANGS:
+            lang = v
+    return lang
+
+
+def _usage_error_types() -> tuple:
+    """終了コード 2 で終える例外の型 (登録したもののうち、この配布物にあるもの)。"""
+    return tuple(t for t in (f() for f in USAGE_ERROR_TYPES) if t is not None)
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    hl = _argv_lang(argv)
+    ap = build_parser(lang=hl) if hl != DEFAULT_LANG else build_parser()
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as e:              # argparse: --help / --version は 0、使い方の誤りは 2
+        return int(e.code or 0) if isinstance(e.code, int) else EXIT_USAGE
+    lang = getattr(a, "lang", DEFAULT_LANG)
+    try:
+        return int(a.fn(a, argv))
+    except UsageError as e:
+        print(f"kbi: {e}", file=sys.stderr)
+        return EXIT_USAGE
+    except KeyboardInterrupt:
+        print(_tr(lang, "kbi: 中断しました", "kbi: interrupted"), file=sys.stderr)
+        return EXIT_ERROR
+    except Exception as e:               # noqa: BLE001 - 想定外の失敗は 4 で終える
+        types = _usage_error_types()
+        if types and isinstance(e, types):          # 検査に進む前の入力の事前確認の失敗は 2
+            print(f"kbi: {_lib_msg(str(e), lang)}", file=sys.stderr)
+            return EXIT_USAGE
+        if lang == "en":
+            print(f"kbi {a.cmd}: failed during the check: {type(e).__name__}: {_lib_msg(str(e), lang)}",
+                  file=sys.stderr)
+        else:
+            print(f"kbi {a.cmd}: 検査の途中で失敗しました: {type(e).__name__}: {e}", file=sys.stderr)
+        if os.environ.get("KBI_TRACEBACK"):
+            raise
+        return EXIT_ERROR
+
+
+_extend(sys.modules[__name__])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

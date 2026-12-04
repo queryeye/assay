@@ -1,0 +1,70 @@
+Assay (distribution name queryeye-assay; Python package kbi)
+Copyright 2026 QueryEye Inc.
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes code derived from, or written to match, third-party software
+licensed under the MIT License. The part concerned and its origin:
+
+1. kbi/core/gguf_layout.py — GGML_TYPES
+   The table of block sizes and type sizes of the ggml tensor types (constants of the GGUF
+   format) has the same values as GGML_QUANT_SIZES in gguf-py (gguf/constants.py); a unit
+   test checks that they agree. The header parser itself was written from the GGUF format
+   description; no gguf-py code was copied.
+   The shape of the metadata values it returns (numbers, strings, flattened
+   arrays) was chosen to match what gguf-py's ReaderField.contents() returns, so that the
+   two readers can be compared; this is compatibility of results, not shared code.
+   gguf-py: https://github.com/ggml-org/llama.cpp/tree/master/gguf-py
+   Copyright (c) 2023 Georgi Gerganov, MIT License
+
+The MIT License text (applies to the work named above):
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+Runtime dependencies (not bundled). License values as recorded in the installed package
+metadata (importlib.metadata: License-Expression, or License / the "License ::" classifier when
+there is no License-Expression), read on 2026-11-28 for the versions shown:
+
+Required:
+  numpy 2.5.5        License-Expression: BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0
+  picklescan 1.0.5   Classifier: License :: OSI Approved :: MIT License
+
+Optional (extras):
+  gguf 0.19.0        [gguf]  Classifier: License :: OSI Approved :: MIT License
+  torch 2.14.1       [torch] License-Expression: Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND
+                             BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND MIT
+  modelscan 0.8.8    [scan]  License: Apache-2.0; Classifier: License :: OSI Approved :: Apache Software License
+  PyYAML 6.0.3       [yaml]  License: MIT; Classifier: License :: OSI Approved :: MIT License
+
+Tests only:
+  pytest 9.2.0       [test]  License-Expression: MIT
+  safetensors 0.8.0  [test]  Classifier: License :: OSI Approved :: Apache Software License
+
+The tutorial downloads HuggingFaceTB/SmolLM2-135M-Instruct (Apache-2.0) at a fixed commit; the
+model is not bundled.
+
+Report determinism and the declare-then-verify approach are concepts taken from Kestrom
+(CAPH TECH Inc., https://github.com/CAPHTECH/kestrom); no Kestrom code is included or was
+consulted. See
+"License and origins" in README.md.
+
+The GGUF structure check (kbi/core/gguf_layout.py) and the chat template markers
+(kbi/checks/template_markers.py) were motivated by Malspark's report on malicious GGUF models on
+Hugging Face (2026-11, https://malspark.com/blog/malicious-gguf-models-hugging-face/) and by the
+gguf-radar tool published with it (MIT, https://github.com/Root0ne/gguf-radar). Concept only: no
+gguf-radar code was read or included; the checks were implemented independently.

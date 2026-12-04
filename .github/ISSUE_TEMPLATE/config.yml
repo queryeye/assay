@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a vulnerability (private)
+    url: https://github.com/queryeye/assay/security/advisories/new
+    about: Vulnerabilities in Assay itself go through private vulnerability reporting, not a public issue. See SECURITY.md.
+  - name: Questions about adoption or use at work
+    url: https://queryeye.jp/en/contact.html
+    about: For anything that is not a bug or a detection report, use the contact form on the QueryEye website (English or Japanese).
