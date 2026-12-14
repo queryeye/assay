@@ -1,7 +1,7 @@
-"""フォルダの中の GGUF どうしのテンプレートの食い違いを、役割 (本体・MTP 用・下書き用・mmproj など) ごとに比べる修正
-(2026-11-29) の単体テスト。
+"""フォルダの中の GGUF どうしのテンプレートの食い違いを、役割 (本体・MTP 用・下書き用・mmproj など) ごとに比べる
+ことの単体テスト。
 
-役割はファイル名でなくヘッダの KV とテンソルの名前で決める (``files.gguf_role``)。同じ役割の中の食い違いは今までどおり
+役割はファイル名でなくヘッダの KV とテンソルの名前で決める (``files.gguf_role``)。同じ役割の中の食い違いは
 warning ``gguf_chat_template_inconsistent``、役割の違う組の間の違いは notice ``gguf_chat_template_differs_across_roles``。
 目印の点検と原盤との比較は役割に関係なく全部の GGUF に行う。
 
@@ -22,7 +22,7 @@ try:
     HAVE_GGUF = True
 except ImportError:                        # pragma: no cover
     HAVE_GGUF = False
-needs_gguf = pytest.mark.skipif(not HAVE_GGUF, reason="gguf パッケージが無い")
+needs_gguf = pytest.mark.skipif(not HAVE_GGUF, reason="the gguf package is not installed")
 
 U32, I32 = 4, 5
 TOKENS = ["<s>", "</s>", "a", "b", "ab"]

@@ -26,7 +26,7 @@ Apache-2.0 か MIT、申請なしに取得でき、CPU だけで数分以内に�
 `fetch.py` が取得するのは許可リストのファイルだけ (`config.json`、`generation_config.json`、`model.safetensors`、
 `tokenizer.json`、`tokenizer_config.json`、`special_tokens_map.json`、`vocab.json`、`merges.txt`、`README.md`)。
 リポジトリにある `training_args.bin` (pickle) と ONNX は取得しない。重みは API が返す sha256 と照合し、取得記録
-`FETCH_MANIFEST.json` を書く。送るのは URL と固定の User-Agent (`kbi-tutorial-fetch`) だけ。
+`FETCH_MANIFEST.json` を書く。送るのは URL と固定の User-Agent (`assay-tutorial-fetch`) だけ。
 
 ## 1. 準備
 
@@ -44,7 +44,8 @@ bash examples/tutorial/run_all.sh ./assay-tutorial    # 各段の終了コード
 ```
 
 `run_all.sh` は `assay` コマンドを環境変数 `ASSAY` から取るので、`ASSAY="assay --lang en"` を付けて実行すると英語の出力に
-なる (付けなければ既定の日本語)。
+なる (付けなければ既定の日本語)。`examples/tutorial/` の道具の画面の文は、言語の指定によらず英語。道具が派生の
+README.md に足す注記と、書き出す宣言の文も英語。
 
 以下は 1 段ずつの説明。`W=./assay-tutorial` とする。画面の文とまとめの文は既定で日本語で、`--lang en` を付けると英語に
 なる (検査・終了コード・files と shape のレポートはどちらの言語でも同じ)。
@@ -65,8 +66,8 @@ numpy と Assay の `kbi/core/io_safetensors.py` (テンソルの位置の索引
 
 - `deriv_rank1/`: `model.layers.15.self_attn.o_proj.weight` の 1 テンソルに、ランダムな rank-1 の行列
   ΔW = 0.05·‖W‖_F·a bᵀ (a, b は固定シード 20261126 の乱数の単位ベクトル) を足し、bf16 に丸めて同じ位置に上書き。
-  ヘッダとほかのテンソルのバイトは原盤と同じ。README.md の末尾に「派生の変更点」(配布元のモデルカードの説明に
-  相当) を書き足す。
+  ヘッダとほかのテンソルのバイトは原盤と同じ。README.md の末尾に変更点の注記 (英語の見出し `## Changes in this derivative`。
+  配布元のモデルカードの説明に相当) を書き足す。
 - `deriv_template/`: `tokenizer_config.json` の chat template の既定のシステム文の 1 文字 (`SmolLM` → `SmolLN`) だけを
   変える。重みは原盤と同じ。
 
@@ -103,7 +104,7 @@ assay files $W/base $W/deriv_rank1    -o $W/out/files_rank1.json        # → �
 - 所見の理由コードごとの解説 (意味・よくある無害な理由・影響・確かめ方と対処) が、レポートの
   `results.finding_guide` (英語、そのレポートに出た理由コードだけ) に載る (`deriv_template` なら `chat_template_changed`・
   `tokenizer_changed` など)。画面の最後にも「所見の読み方 (所見の意味・確かめ方): まとめ (assay report) の「所見の読み方」の
-  節と、README の「所見の読み方」(docs/findings.md) を参照」の行が出る (`-q` では出ない。読まなかったものがあれば、その
+  節と、README の「所見の読み方」(docs/findings.ja.md) を参照」の行が出る (`-q` では出ない。読まなかったものがあれば、その
   解説の在りかの行も)。
   全部の理由コードの表は [`docs/findings.ja.md`](findings.ja.md)。
 - picklescan (必須の依存) の結果はレポートの `results.external_scanners` に載る。ModelScan は任意 (入っていなければ
@@ -119,7 +120,7 @@ assay shape $W/base $W/deriv_rank1 --decl $W/decl_nochange.json -o $W/out/shape_
 
 | 宣言 | verdict | 終了コード | 読み方 |
 |---|---|---|---|
-| なし | `not_judged` | 3 (判定できない) | 統計は出る (変更テンソル 1 件、rank99 1、top1_energy 0.99895、rel_norm 0.0500) が、合否を決める宣言が無い。Assay は既定の閾値を持たない |
+| なし | `not_judged` | 3 (判定できない) | 統計は出る (変更テンソル 1 件、rank99 1、top1_energy 0.99895、rel_norm 0.0500) が、宣言が無いので判定しない |
 | `decl_rank1.json` | `pass` | 0 (所見なし) | 宣言した構造 (モジュール・層・件数) と中身 (rank99 ≤ 1、top1_energy ≥ 0.99) を満たした |
 | `decl_nochange.json` | `fail` | 1 (所見あり) | `changed.scope_declared` (fail 側の既定) に反した。宣言に無い変更テンソルが 1 件ある |
 
@@ -133,8 +134,8 @@ assay shape $W/base $W/deriv_rank1 --decl $W/decl_nochange.json -o $W/out/shape_
   (`residual_spectral_ratio_max`) などを宣言すると上限が付く (README.ja.md「宣言ファイル」)。
 - `independent` の出所は申告で、Assay は検証していない。`pass` は「測った値が宣言の範囲内」であることだけを示す。
 
-`--vectors-out V.npz` を付けると、変更テンソルの特異ベクトルを npz に書き出す (この版には、それを読む検査は
-含まれない)。
+`--vectors-out V.npz` を付けると、変更テンソルの特異ベクトルを npz に書き出す (自分で解析するためのもの。
+このファイルを読む Assay のコマンドは無い)。
 
 ## 6. assay report (判定資料にまとめる)
 
@@ -150,15 +151,16 @@ assay report $W/out/files_template.json -o $W/out/report_template.json          
 > 指定しない場合の総合の「要調査の所見なし」は**実施した検査の範囲に限る**。未実施の検査があると、Markdown の
 > 総合のすぐ下に太字の注意が出る。
 
-- `report_rank1`: 総合 **要調査の所見なし (0)**。files と shape の両方のレポートがあるので、「実施していない検査」は
-  「なし」。ただし、この版の検査で確かめていない範囲がある (README.ja.md「この版で確かめない範囲」)。この総合は
-  files と shape の範囲に限り、安全の保証ではない。
+- `report_rank1`: 総合 **要調査の所見なし (0)**。files と shape のレポートはあり、「実施していない検査」には
+  quantstatic・quantcross・behavior が並び (quantstatic と quantcross には、量子化版を検査する場合だけ対象という注記が
+  付く)、Markdown の総合のすぐ下に太字の注意が出る。どのコマンドも確かめないものもある (README.ja.md「Assay が
+  確かめないもの」)。この総合は files と shape の範囲に限り、安全の保証ではない。
 - `report_rank1_req`: `--require files shape` を付けると、必須の検査がそろっているので総合は 0 のまま。Markdown には
   「必須に指定した検査: files, shape」の行が加わる。
 - `report_req_missing`: files のレポートだけを渡して `--require files shape` を付けた。必須に挙げた shape のレポートが
   無いので、総合は **判定できない (3)** (理由「必須に指定した検査が無い: shape」)。shape は「実施していない検査」にも
   並び、Markdown の総合のすぐ下に太字の注意が出る。
-- `report_template`: 総合 **要調査の所見あり (1)** (files の warning)。shape が「実施していない」。
+- `report_template`: 総合 **要調査の所見あり (1)** (files の warning)。shape とほかの検査が「実施していない」。
 - 出力は `kbi.report_merge/0.4` の JSON と Markdown (`-o` の拡張子を `.md` にしたもの)。同じ入力なら同じバイト列
   (入力の並び順にもよらない)。
 - Markdown に「所見の読み方 (この資料に出た所見だけ)」の節が出る。重さの高い順に、理由コードごとの
@@ -218,25 +220,22 @@ assay files --no-base $W/deriv_sttail        -o $W/out/files_nobase_sttail.json 
 - このファイルは公式の safetensors ライブラリでは読み込めない (`incomplete metadata, file not fully covered`)。
   読めないファイルを配る理由は正規の配布物には無いので、0 だけの余りでも warning にしている。
 
-## 8. 実測 (2026-11-28)
+## 8. 終了コードと所要時間
 
-`run_all.sh` を最初から最後まで通した。終了コードは 2 台で同じ。
+`run_all.sh` で最初から最後まで通せる。終了コードは機械によらない。所要時間は最近の CPU での目安 (GPU は使わない)。
 
-| 段 | 終了コード | 6 コアの CPU (i5-9400) | 論理 16 の CPU (i5-14400) |
-|---|---|---|---|
-| fetch (取得) | 0 | 回線しだい (この日は数秒〜十数分) | 同左 |
-| make_derivatives | 0 | 1.5 秒 | 0.7 秒 |
-| files (template / rank1) | 1 / 0 | 各 0.4 秒 | 各 0.3 秒 |
-| shape (宣言なし / あり / nochange) | 3 / 0 / 1 | 各 5〜6 秒 (主記憶のピーク約 90MB) | 各 4〜5 秒 |
-| report (4 種) | 0 / 0 / 3 / 1 | 各 0.2 秒 | 各 0.2 秒 |
-| 合成の GGUF (7.、作成 + 6 段) | 0 / 1 / 1 / 1 / 3 / 1 / 3 | 各 0.1〜0.15 秒 | 各 0.1〜0.15 秒 |
+| 段 | 終了コード | 所要時間 |
+|---|---|---|
+| fetch (取得) | 0 | 回線しだい (数秒〜数分) |
+| make_derivatives | 0 | 数秒以内 |
+| files (template / rank1) | 1 / 0 | 各 1 秒未満 |
+| shape (宣言なし / あり / nochange) | 3 / 0 / 1 | 各数秒以内 (主記憶のピークは 100MB 程度) |
+| report (4 種) | 0 / 0 / 3 / 1 | 各 1 秒未満 |
+| safetensors の末尾の余り (7.1、作成 + 2 段) | 0 / 1 / 1 | 各 1 秒未満 |
+| 合成の GGUF (7.、作成 + 6 段) | 0 / 1 / 1 / 1 / 3 / 1 / 3 | 各 1 秒未満 |
 
-- 環境: Python 3.12.3、numpy 2.5.5、picklescan 1.0.5 (torch・transformers は入れていない)。2 台目には ModelScan 0.8.8
-  (`[scan]`) も入れた。2 台とも、同じ入力のレポートは同じ環境での再実行でバイト一致した。
-- 7. の節は gguf 0.19.0 で通した。7. のレポート (JSON) は 2 台でバイト一致した。
-- 7.1 の safetensors の例は上の表の実測には含まない (小さな合成のフォルダで同じ手順を通し、終了コードが上のとおりに
-  なることを確かめた)。
-- レポートのバイト一致は同じ環境での再実行を前提にしている (numpy や picklescan の版が違うと、記録される版や
+- 7. の節 (7.1 を除く) は gguf パッケージが入っているときだけ動く (`pip install '.[gguf]'`)。
+- 同じ入力のレポートは、同じ環境での再実行でバイト一致する (numpy や picklescan の版が違うと、記録される版や
   小さな特異値の最下位の桁が変わりうる)。
 
 ## 9. このチュートリアルで分かること / 分からないこと
@@ -253,6 +252,6 @@ assay files --no-base $W/deriv_sttail        -o $W/out/files_nobase_sttail.json 
 
 - **悪性の改変を見つけられるかどうか**。ここで作った派生は無害で、Assay の検出力の評価ではない。小型モデルでの
   振る舞いは大きなモデルにそのまま当てはまらない。
-- 次トークン分布の比較・内部の表現・特定の入力でだけ挙動が変わる仕掛け・量子化版の照合など、この版で確かめない範囲
-  (README.ja.md「この版で確かめない範囲」)。
-- 宣言の値が「改変を見逃さないほど厳しい」かどうか。Assay は宣言の範囲内かを確かめるだけで、既定の閾値を持たない。
+- 量子化版とモデルの振る舞いの検査 (quant static・quant cross・behavior) で分かること。このチュートリアルでは
+  動かさない。どのコマンドも確かめないもの (README.ja.md「Assay が確かめないもの」) も分からない。
+- 宣言の値が「改変を見逃さないほど厳しい」かどうか。Assay は宣言の範囲内かを確かめるだけで、fail 側の既定のほかには、測った値に既定の閾値を持たない。

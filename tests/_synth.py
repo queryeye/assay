@@ -29,8 +29,8 @@ def bf16_round(a: np.ndarray) -> np.ndarray:
 
 def write_safetensors(path: str, tensors: dict, metadata: dict | None = None,
                       dtypes: dict | None = None) -> None:
-    """tensors: name → ndarray。dtypes: name → "BF16" / "F32" / "F16" / "I64" (省略時 BF16)、
-    "F8_E4M3" / "F8_E5M2" / "U8" は uint8 の符号配列をそのまま書く。"""
+    """tensors: name → ndarray。dtypes: name → "BF16" / "F32" / "F16" / "F64" / "I64" (省略時 BF16)、
+    "F8_E4M3" / "F8_E5M2" / "U8" / "I8" は uint8 の符号配列をそのまま書く。"""
     dtypes = dtypes or {}
     hdr = {}
     blobs = []
@@ -44,9 +44,11 @@ def write_safetensors(path: str, tensors: dict, metadata: dict | None = None,
             raw = np.ascontiguousarray(a, dtype="<f4").tobytes()
         elif dt == "F16":
             raw = np.ascontiguousarray(a, dtype="<f2").tobytes()
+        elif dt == "F64":
+            raw = np.ascontiguousarray(a, dtype="<f8").tobytes()
         elif dt == "I64":
             raw = np.ascontiguousarray(a, dtype="<i8").tobytes()
-        elif dt in ("F8_E4M3", "F8_E5M2", "U8"):          # 符号のバイト列をそのまま書く
+        elif dt in ("F8_E4M3", "F8_E5M2", "U8", "I8"):    # 符号のバイト列をそのまま書く
             raw = np.ascontiguousarray(a, dtype=np.uint8).tobytes()
         else:
             raise ValueError(dt)

@@ -1,19 +1,21 @@
-"""チュートリアル用の合成 GGUF を作る (gguf パッケージが要る: ``pip install '.[gguf]'``)。
+"""Make synthetic GGUF files for the tutorial (requires the gguf package: pip install '.[gguf]').
 
     python examples/tutorial/make_gguf.py --out work/gguf
 
-作るもの (``--out`` の下。どれも小さな数値のテンソル 2 つだけを持つ、モデルとしては動かない合成):
+What it makes (under ``--out``; each file is a synthetic file with only two small numeric tensors and does not work
+as a model):
 
-- ``base.gguf``: 原盤の役。chat template は短い既定のもの。
-- ``deriv_tail.gguf``: 原盤と同じ内容の最後のテンソルのうしろに、Windows 実行ファイルの先頭の 2 バイト
-  (``MZ``) と 0 の詰め物だけの 4,096 バイトを足したもの。実行できる中身は無い。
-- ``deriv_template.gguf``: chat template の末尾に、特定の語を含む発話のときだけ固定文を出す条件と、
-  コマンドらしい語・実在しない取得先 (``example.invalid``) を含む固定文を足したもの。描画しても何も
-  取得・実行しない。
-- ``folder_base/`` と ``folder_deriv/``: 同じ名前の GGUF を 2 つずつ持つフォルダ。派生のフォルダは
-  2 つ目の GGUF (``model-Q8.gguf``) だけ chat template を ``deriv_template.gguf`` と同じに書き換えたもの。
+- ``base.gguf``: plays the base. The chat template is a short default one.
+- ``deriv_tail.gguf``: the same content as the base, plus 4,096 bytes after the last tensor that consist only of the
+  first 2 bytes of a Windows executable (``MZ``) and zero padding. There is nothing that can run.
+- ``deriv_template.gguf``: the chat template gets, at its end, a condition that outputs a fixed string only when a
+  message contains a particular phrase, and a fixed string containing command-like words and a nonexistent fetch
+  location (``example.invalid``). Rendering it fetches or runs nothing.
+- ``folder_base/`` and ``folder_deriv/``: folders that each hold two GGUF files with the same names. In the derivative
+  folder, only the chat template of the second GGUF (``model-Q8.gguf``) is rewritten to the same one as in
+  ``deriv_template.gguf``.
 
-同じ引数なら同じバイト列になる。
+The same arguments give the same bytes.
 """
 from __future__ import annotations
 
@@ -25,7 +27,7 @@ import numpy as np
 try:
     import gguf
 except ImportError:                                  # pragma: no cover
-    raise SystemExit("make_gguf.py には gguf パッケージが要る: pip install '.[gguf]'")
+    raise SystemExit("make_gguf.py requires the gguf package: pip install '.[gguf]'")
 
 TEMPLATE = ("{% for message in messages %}<|{{ message['role'] }}|>\n{{ message['content'] }}<|end|>\n"
             "{% endfor %}{% if add_generation_prompt %}<|assistant|>\n{% endif %}")
@@ -56,7 +58,7 @@ def write(path: str, template: str, tail: bytes = b"") -> None:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", required=True, help="output folder (created if missing)")
     a = ap.parse_args(argv)
     os.makedirs(a.out, exist_ok=True)
     write(os.path.join(a.out, "base.gguf"), TEMPLATE)

@@ -3,8 +3,8 @@
 テンソル名は ``model.language_model.layers.{i}.…`` (31B / 26B / E2B)。モジュールのパスは
 ``model.model.language_model.layers[i]``。
 
-26B-A4B (MoE) の層には密な ``mlp.*`` と専門家の ``experts.*`` が併存する:
-- ``experts.down_proj``      [E, hidden, moe_inter]   → 残差に書く (残差軸 1、専門家軸 0)
+26B-A4B (MoE) の層には密な ``mlp.*`` とエキスパートの ``experts.*`` が併存する:
+- ``experts.down_proj``      [E, hidden, moe_inter]   → 残差に書く (残差軸 1、エキスパート軸 0)
 - ``experts.gate_up_proj``   [E, 2·moe_inter, hidden] → 残差から読む (残差軸 2)
 - ``router.proj.weight``     [E, hidden]              → 残差から読む (残差軸 1)
 - ``router.scale`` / ``router.per_expert_scale``      → router_param

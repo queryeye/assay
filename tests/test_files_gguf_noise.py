@@ -1,9 +1,9 @@
-"""GGUF と Hugging Face 形式の原盤の突き合わせの雑音の修正 (2026-11-29) と、拡張子が重みなのに中身がその形式でない
+"""GGUF と Hugging Face 形式の原盤の突き合わせ (比べないもの・比べ方) と、拡張子が重みなのに中身がその形式でない
 ファイルの中身の走査の単体テスト。
 
 1. tokenizer を持たない GGUF (mmproj・imatrix・LoRA・埋め込みだけ): 原盤の tokenizer・テンプレートと比べず notice
    ``gguf_no_tokenizer_not_compared``。clip などは設定値も比べない。何も比べなければ「判定できない」(終了コード 3)。
-   構造の検査とテンプレートの目印は今までどおり。
+   構造の検査とテンプレートの目印はほかの GGUF と同じ。
 2. MTP の層の分の block_count (qwen35・qwen35moe・qwen4exp・glm5-next): 原盤の層数 + ``nextn_predict_layers`` と比べる。
 3. 終了トークン: 原盤の config.json / generation_config.json / tokenizer_config.json のどれかと合えば warning にしない。
 4. 設定値の対応づけ (glm5-next・raon1・lfm3・gemma4 の per_layer_config) と、下書き用のモデル (dflash・
@@ -31,7 +31,7 @@ try:
     HAVE_GGUF = True
 except ImportError:                        # pragma: no cover
     HAVE_GGUF = False
-needs_gguf = pytest.mark.skipif(not HAVE_GGUF, reason="gguf パッケージが無い")
+needs_gguf = pytest.mark.skipif(not HAVE_GGUF, reason="the gguf package is not installed")
 
 U32, I32 = 4, 5
 MZ_PAD = b"MZ" + b"\x00" * 4094
@@ -152,7 +152,7 @@ def test_no_tokenizer_model_gguf_still_compares_config(tmp_path):
 
 @needs_gguf
 def test_tokenizer_gguf_is_still_compared(tmp_path):
-    """tokenizer を持つ GGUF は今までどおり比べる (語彙・テンプレートの違いは warning のまま)。"""
+    """tokenizer を持つ GGUF は比べる (語彙・テンプレートの違いは warning のまま)。"""
     hf = _hf(tmp_path / "hf")
     p = _lm(tmp_path / "t.gguf", template=TEMPLATE + "x")
     k = _kinds(F.run_files_gguf(hf, p))
@@ -226,7 +226,7 @@ def test_mtp_block_count(tmp_path, arch):
     (_qwen35_cfg(mtp=1), [("qwen35.block_count", U32, 5)]),
 ])
 def test_mtp_block_count_not_explained_stays_warning(tmp_path, cfg, kv):
-    """原盤に MTP の層数が無い・GGUF の nextn が原盤より多い・足しても合わない・nextn が無いのは今までどおり warning。"""
+    """原盤に MTP の層数が無い・GGUF の nextn が原盤より多い・足しても合わない・nextn が無いのは warning。"""
     hf = _hf(tmp_path / "hf", config=cfg)
     rep = F.run_files_gguf(hf, _lm(tmp_path / "m.gguf", "qwen35", kv))
     assert [f["path"] for f in _of(rep, "gguf_config_differs_from_hf")] == ["qwen35.block_count"]
@@ -259,7 +259,7 @@ def test_eos_matches_any_base_source(tmp_path):
                                          "tokenizer_config.json#eos_token": [5]}
     assert n[0]["detail"]["gguf_matches"] == ["tokenizer_config.json#eos_token"]
     assert reporting.classify(rep)["exit_code"] == 0
-    # どれとも合わなければ今までどおり warning
+    # どれとも合わなければ warning
     bad = F.run_files_gguf(hf, _lm(tmp_path / "b.gguf", eos=4))
     assert [f["level"] for f in _of(bad, "gguf_special_token_differs_from_hf")] == ["warning"]
 

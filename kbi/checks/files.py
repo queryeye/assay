@@ -18,7 +18,7 @@
 - 原盤にしか無いファイル / 派生にしか無いファイル。README・LICENSE・評価結果などは情報として列挙し、
   警告にしない。
 
-フォルダに取得記録 (既定 ``FETCH_MANIFEST.json``。KB の取得スクリプトが書くもの) があれば、そこに
+フォルダに取得記録 (既定 ``FETCH_MANIFEST.json``。取得の道具が書くもの) があれば、そこに
 載っていないファイルは「取得後に手元で足したもの」(``local_artifacts``) として比較から外して列挙し、
 載っているファイルは記録の sha256 と照合する (重みファイルは既定では照合しない)。
 
@@ -47,6 +47,7 @@ from ..core import gguf_layout, io_safetensors as io, json_schema
 from ..core import coverage_guide as cgd
 from ..core import finding_guide as fgd
 from ..core import safetensors_layout as stl
+from ..core import limits
 from . import code_scan as csc
 from . import template_markers as tmk
 
@@ -358,11 +359,16 @@ def _load_manifest(root: str, manifest_name: str | None):
     try:
         with open(p, "r", encoding="utf-8") as fh:
             m = json.load(fh)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {"error": "unreadable"}
+    # 形の確かめ: オブジェクトで、files は配列 (無くてもよい)、各要素の path は文字列。合わなければ読めないものとする
+    if not isinstance(m, dict) or not isinstance(m.get("files", []) or [], list):
+        return {"error": "bad_shape"}
     files = {}
     for x in m.get("files", []) or []:
         if isinstance(x, dict) and "path" in x:
+            if not isinstance(x["path"], str):
+                return {"error": "bad_shape"}
             files[x["path"]] = {"size": x.get("size"), "sha256": x.get("sha256")}
     return {"repo": m.get("repo"), "revision": m.get("revision"), "files": files}
 
@@ -414,7 +420,7 @@ def _read_json(path: str):
     try:
         with open(path, "r", encoding="utf-8") as fh:
             return json.load(fh), None
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, RecursionError) as e:     # 入れ子が深すぎる JSON も読めないものとして扱う
         return None, type(e).__name__
 
 
@@ -715,10 +721,6 @@ def tokenizer_config_diff(ja: dict | None, jb: dict | None) -> dict:
 
 # --------------------------------------------------------------------------- chat template
 
-_TAG_RE = re.compile(r"(\{\{.*?\}\}|\{%.*?%\}|\{#.*?#\})", re.S)
-_STR_RE = re.compile(r"'((?:[^'\\]|\\.)*)'|\"((?:[^\"\\]|\\.)*)\"", re.S)
-
-
 def normalize_template(t: str) -> str:
     """改行を \\n に、各行末の空白を削り、先頭・末尾の空行を落とす。"""
     lines = [ln.rstrip() for ln in t.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
@@ -734,14 +736,13 @@ def template_literals(t: str) -> list:
     {{ }} / {% %} の中の文字列リテラル。コメント {# #} は除く。"""
     out = []
     pos = 0
-    for m in _TAG_RE.finditer(t):
+    for m in tmk.iter_tags(t):
         seg = t[pos:m.start()]
         if seg.strip():
             out.append(("text", seg.strip()))
         tag = m.group(0)
         if not tag.startswith("{#"):
-            for s in _STR_RE.finditer(tag):
-                lit = s.group(1) if s.group(1) is not None else s.group(2)
+            for _a, _b, lit in tmk.iter_strings(tag):
                 if lit.strip():
                     out.append(("literal", lit))
         pos = m.end()
@@ -754,7 +755,7 @@ def template_literals(t: str) -> list:
 def _outside_text(t: str) -> list:
     """タグ ({{ }} {% %} {# #}) の外の文字列 (生のまま)。空白制御 (-) の付いたタグの隣の空白は除く。"""
     out, pos = [], 0
-    for m in _TAG_RE.finditer(t):
+    for m in tmk.iter_tags(t):
         seg = t[pos:m.start()]
         tag = m.group(0)
         if tag[2:3] == "-":
@@ -811,6 +812,12 @@ def template_diff(ta: str | None, tb: str | None) -> dict:
             # 描画結果 (プロンプト) に CR や空白が入りうる
             out["raw_diff_affects_output"] = _outside_text(ta) != _outside_text(tb)
             out["raw_diff_kinds"] = _raw_diff_kinds(ta, tb)
+        return out
+    if tmk.too_large(ta) or tmk.too_large(tb) or tmk.diff_too_large(na, nb):
+        # 大きすぎるテンプレート (両側の行数の積が上限を超えるものを含む) は行の比較・固定文の数え・目印の走査を
+        # しない (目印の記録の not_scanned が warning chat_template_not_scanned になる。違いそのものは
+        # chat_template_changed で出る)
+        out["markers"] = tmk.markers(ta, tb)
         return out
     sm = difflib.SequenceMatcher(None, na, nb, autojunk=False)
     added = removed = 0
@@ -943,6 +950,14 @@ _INT_OPS = {"INT", "LONG", "LONG1", "LONG4", "BININT", "BININT1", "BININT2"}
 _EXT_OPS = {"EXT1", "EXT2", "EXT4"}
 
 
+class _ScanLimit(Exception):
+    """opcode 走査の上限 (``limits.MAX_PICKLE_OPS``・``MAX_PICKLE_STACK``・``MAX_PICKLE_MEMO``) に達した。"""
+
+    def __init__(self, what: str):
+        super().__init__(what)
+        self.what = what
+
+
 class _GlobalRef:
     __slots__ = ("key",)
 
@@ -964,6 +979,7 @@ def _simulate_one(f, globals_: dict, ops: dict, meta: dict | None = None, called
     memo: dict = {}
     meta = meta if meta is not None else {}
     meta.setdefault("n_ops", 0)
+    max_ops, max_stack, max_memo = limits.MAX_PICKLE_OPS, limits.MAX_PICKLE_STACK, limits.MAX_PICKLE_MEMO
 
     def pop1():
         return stack.pop() if stack else _UNK
@@ -980,6 +996,12 @@ def _simulate_one(f, globals_: dict, ops: dict, meta: dict | None = None, called
         nm = op.name
         ops[nm] = ops.get(nm, 0) + 1
         meta["n_ops"] += 1
+        if meta["n_ops"] > max_ops:
+            raise _ScanLimit("opcodes")
+        if len(stack) > max_stack:
+            raise _ScanLimit("stack")
+        if len(memo) > max_memo:
+            raise _ScanLimit("memo")
         if nm in _INT_OPS and "first_int" not in meta and isinstance(arg, int):
             meta["first_int"] = arg
         if nm == "MARK":
@@ -1104,6 +1126,7 @@ def scan_pickle_bytes(data, truncated: bool = False, track_calls: bool = False) 
     trailing = None
     n_pickles = 0
     legacy = False
+    limit_hit = None
     if isinstance(data, _LimitedReader):        # ファイルを上限まで順に読む (全体をメモリに載せない)
         f, n_data = data, data.length
     else:
@@ -1113,6 +1136,9 @@ def scan_pickle_bytes(data, truncated: bool = False, track_calls: bool = False) 
         meta: dict = {}
         try:
             done = _simulate_one(f, globals_, ops, meta, called)
+        except _ScanLimit as e:                 # 走査の上限: ここまでに見つけた大域名は残し、打ち切りを記録する
+            limit_hit = e.what
+            break
         except Exception as e:                  # 壊れた / pickle でないデータ
             if n_pickles:
                 trailing = {"offset": start, "n_bytes": n_data - start,
@@ -1151,7 +1177,9 @@ def scan_pickle_bytes(data, truncated: bool = False, track_calls: bool = False) 
            "n_unknown": sum(1 for g in gl if g["class"] == "unknown"),
            "opcode_counts": dict(sorted(ops.items())),
            "parse_error": error, "trailing_unparsed_bytes": trailing,
-           "trailing_status": status, "legacy_torch": legacy, "truncated": bool(truncated)}
+           "trailing_status": status, "legacy_torch": legacy, "truncated": bool(truncated or limit_hit)}
+    if limit_hit:
+        out["scan_limit"] = limit_hit
     if called is not None:
         out["called_globals"] = sorted(f"{m}.{n}" for m, n in called)
     return out
@@ -1169,6 +1197,10 @@ def scan_issues(r: dict) -> list:
         out.append("legacy_torch_incomplete")
     if r.get("truncated") and st != "legacy_storage":
         out.append("scan_truncated")
+    if r.get("scan_limit") and "scan_truncated" not in out:
+        out.append("scan_truncated")
+    if r.get("scan_limit"):
+        out.append("scan_limit")
     return out
 
 
@@ -1201,6 +1233,9 @@ def npy_header(data: bytes) -> dict | None:
     else:
         hl, start = int.from_bytes(data[8:12], "little"), 12
     out = {"header_len": hl, "start": start, "descr": None, "has_object": None, "error": None}
+    if hl > limits.MAX_NPY_HEADER_BYTES:         # 解釈しない (読めないヘッダとして危険側に数える)
+        out["error"] = "header_too_large"
+        return out
     try:
         h = ast.literal_eval(data[start:start + hl].decode("latin-1"))
         descr = h["descr"]
@@ -1469,9 +1504,17 @@ def scan_zip(path: str, max_member_bytes: int) -> dict:
         storage = _torch_storage_members([i.filename for i in infos])
         if storage:
             out["n_torch_storage_members"] = len(storage)
+        inflated, inflate_cap = 0, limits.MAX_ZIP_INFLATED_BYTES
         for idx, info in enumerate(infos):
             if info.is_dir():
                 continue
+            if info.compress_type != zipfile.ZIP_STORED:
+                # 伸長する量の合計の上限 (zip のモジュールは宣言の大きさまでしか読まないので、それで数える)
+                inflated += min(info.file_size, max_member_bytes + 1)
+                if inflated > inflate_cap:
+                    rest = sum(1 for i in infos[idx:] if not i.is_dir())
+                    out["inflate_limit"] = {"limit_bytes": inflate_cap, "n_members_not_read": rest}
+                    break
             b = None                            # 前のメンバの中身を手放してから次を読む (2 個分を同時に持たない)
             try:
                 b, too_large = _read_zip_member(z, info, max_member_bytes, info.filename in storage)
@@ -1504,9 +1547,11 @@ def scan_zip(path: str, max_member_bytes: int) -> dict:
     return out
 
 
-def scan_pickle_file(path: str, max_member_bytes: int = 1 << 30) -> dict:
+def scan_pickle_file(path: str, max_member_bytes: int | None = None) -> dict:
     """pickle 系ファイルの走査。zip (torch の新形式、.npz) なら全エントリ、.npy の object 配列 (構造化
     dtype のフィールドを含む) も走査する。読み込み (unpickle) はしない。"""
+    if max_member_bytes is None:
+        max_member_bytes = limits.DEFAULT_MAX_PICKLE_BYTES
     with open(path, "rb") as fh:
         head = fh.read(64)
     out = {}
@@ -1518,7 +1563,8 @@ def scan_pickle_file(path: str, max_member_bytes: int = 1 << 30) -> dict:
         out["n_unknown"] = sum(m.get("n_unknown", 0) for m in members) + sum(
             1 for m in members if m.get("parse_error"))
         out["globals"] = _merge_globals(m.get("globals", []) for m in members)
-        out["issues"] = sorted({i for m in members for i in scan_issues(m)})
+        out["issues"] = sorted({i for m in members for i in scan_issues(m)}
+                               | ({"scan_limit", "scan_truncated"} if out.get("inflate_limit") else set()))
         if out.get("container") == "bad_zip":
             out["n_unknown"] += 1
     elif kind == "npy":
@@ -1670,7 +1716,7 @@ def _looks_gguf(path: str) -> bool:
     ヘッダは自前の読み取り (``gguf_layout``) で確かめる (2026-11-28 まで gguf パッケージの ``GGUFReader``)。
     gguf パッケージが拒むもの (KV の重複・読めないキー・テンソル名の重複・ファイルの大きさを超えるテンソル) は
     同じく False にする。**テンソルの型が未知なだけ**のものは True (独自の量子化形式の配布物。構造は
-    ``gguf_structure_undetermined`` で別に出る。以前は gguf パッケージが例外を出して形式の不一致の danger だった)。
+    ``gguf_structure_undetermined`` で別に出る。形式の不一致の danger にはしない)。
 
     False でも先頭が GGUF の magic なら、``run_files`` は形式の不一致 (danger) にしない (2026-11-29。理由は
     ``gguf_structure_undetermined`` の warning か構造の所見で出す)。"""
@@ -1806,11 +1852,50 @@ def _importable_global(module, name) -> bool:
 _NO_DOWNGRADE_EXT = PICKLE_EXT | {".npy", ".npz", ".zip", ".7z", ".dat", ".data", ".tar", ".pyc"}
 
 
-def external_scanners(paths: list, enable: bool = True) -> dict:
-    """picklescan / ModelScan が入っていれば実行して結果の要約を返す (任意依存)。"""
+def _scan_limits_of(r: dict) -> list:
+    """走査結果 (ファイルか zip の要素) で達した走査の上限の種類 (opcodes・stack・memo・zip_inflated)。"""
+    out = set()
+    if r.get("scan_limit"):
+        out.add(r["scan_limit"])
+    for m in r.get("members") or ():
+        if m.get("scan_limit"):
+            out.add(m["scan_limit"])
+    if r.get("inflate_limit"):
+        out.add("zip_inflated")
+    return sorted(out)
+
+
+def _n_opcodes(r: dict) -> int:
+    """Assay 自身の走査で数えた opcode の数 (zip ならメンバの分も足す)。"""
+    return sum((r.get("opcode_counts") or {}).values()) + sum(
+        sum((m.get("opcode_counts") or {}).values()) for m in r.get("members") or ())
+
+
+def _external_skip_reason(r: dict) -> str | None:
+    """外部の pickle スキャナに渡さない理由 (渡すなら None)。Assay 自身の走査が上限で打ち切ったファイル (``scan_cut``。
+    warning pickle_scan_incomplete が出る) と、Assay が数えた opcode の数が ``limits.MAX_EXTERNAL_SCAN_PICKLE_OPS`` を
+    超えるファイル (``too_many_opcodes``。外部スキャナは opcode 1 つあたりより多くのメモリを使う。warning
+    pickle_external_scan_skipped が出る) は渡さず、coverage_gaps に載せる。"""
+    issues = set(r.get("issues") or ())
+    if "scan_limit" in issues or ("scan_truncated" in issues and r.get("trailing_status") != "legacy_storage"):
+        return "scan_cut"
+    if _n_opcodes(r) > limits.MAX_EXTERNAL_SCAN_PICKLE_OPS:
+        return "too_many_opcodes"
+    return None
+
+
+def external_scanners(paths: list, enable: bool = True, skip: dict | None = None) -> dict:
+    """picklescan / ModelScan が入っていれば実行して結果の要約を返す (任意依存)。
+
+    ``skip`` ({相対パス: 理由}) のファイルは渡さず、``skipped_scan_limit`` ({n_files, paths}) に記録する
+    (``_external_skip_reason``。Assay 自身の走査を上限で打ち切ったもの、opcode の数が多すぎるもの)。渡さなかった
+    ファイルがあれば、そのスキャナの ``status`` は ``partial`` (残りのファイルには実行した)。"""
     out = {}
     if not enable:
         return {"picklescan": {"status": "disabled"}, "modelscan": {"status": "disabled"}}
+    skip = skip or {}
+    skipped = sorted(rel for _p, rel in paths if rel in skip)
+    paths = [(p, rel) for p, rel in paths if rel not in skip]
     try:
         from picklescan import scanner as ps            # type: ignore
         try:
@@ -1858,9 +1943,11 @@ def external_scanners(paths: list, enable: bool = True) -> dict:
             else:
                 ent["verdict"] = "clean"
             res.append(ent)
-        out["picklescan"] = {"status": "ran", "version": ver, "results": res}
+        out["picklescan"] = {"status": "partial" if skipped else "ran", "version": ver, "results": res}
         if empty:
             out["picklescan"]["skipped_empty"] = {"n_files": len(empty), "paths": sorted(empty)[:MAX_LISTED]}
+        if skipped:
+            out["picklescan"]["skipped_scan_limit"] = {"n_files": len(skipped), "paths": skipped[:MAX_LISTED]}
     except ImportError:
         out["picklescan"] = {"status": "not_installed"}
     try:
@@ -1890,7 +1977,9 @@ def external_scanners(paths: list, enable: bool = True) -> dict:
                                                   if isinstance(i, dict)}),
                             "operators": sorted({f"{i.get('module')}.{i.get('operator')}"
                                                  for i in issues if isinstance(i, dict)})})
-            out["modelscan"] = {"status": "ran", "version": ver, "results": res}
+            out["modelscan"] = {"status": "partial" if skipped else "ran", "version": ver, "results": res}
+            if skipped:
+                out["modelscan"]["skipped_scan_limit"] = {"n_files": len(skipped), "paths": skipped[:MAX_LISTED]}
         except Exception as e:                       # API の違いなど
             out["modelscan"] = {"status": "error", "version": ver, "error": type(e).__name__}
     except ImportError:
@@ -2290,8 +2379,7 @@ HF_GGUF_ARCH_OVERRIDES = {"gemma4": _gemma4_expectations, "glm5-next": _glm5next
 # アーキテクチャ → 原盤の config の MTP の層数のキー。llama.cpp の master (2026-11-29) で確認: qwen35 / qwen35moe /
 # qwen4exp は ``conversion/qwen.py`` の ``_QwenMtpMixin`` (block_count = num_hidden_layers + mtp_num_hidden_layers、
 # nextn_predict_layers = block_count - num_hidden_layers)、glm5-next は ``conversion/glm.py`` の ``Glm5NextModel``
-# (block_count += num_nextn_predict_layers)。実物の写しの GGUF の KV でも同じ形 (block_count = 層数 + 1、
-# nextn_predict_layers = 1) を確かめた。ほかのアーキテクチャ (deepseek4 は nextn_predict_layers を持つが block_count に
+# (block_count += num_nextn_predict_layers)。ほかのアーキテクチャ (deepseek4 は nextn_predict_layers を持つが block_count に
 # 足さない、gemma4-assistant は意味が違う) は足さない
 GGUF_MTP_BLOCK_COUNT_ARCHS = {"qwen35": "mtp_num_hidden_layers", "qwen35moe": "mtp_num_hidden_layers",
                               "qwen4exp": "mtp_num_hidden_layers", "glm5-next": "num_nextn_predict_layers"}
@@ -2800,24 +2888,37 @@ def split_set_findings(splits: list) -> list:
     out = []
     for (d, prefix, cnt), members in sorted(groups.items()):
         nos = sorted(no for _, no, _, _ in members)
-        missing = sorted(set(range(cnt)) - set(nos))
-        dup = sorted({no for no in nos if nos.count(no) > 1})
+        present = {no for no in nos if 0 <= no < cnt}
+        # 欠けた番号は先頭 MAX_LISTED 個と数だけを求める (split.count の値の大きさの範囲を作らない)
+        missing_head, k = [], 0
+        while len(missing_head) < MAX_LISTED and k < cnt:
+            if k not in present:
+                missing_head.append(k)
+            k += 1
+        n_missing = max(0, cnt - len(present))
+        counts: dict = {}
+        for no in nos:
+            counts[no] = counts.get(no, 0) + 1
+        dup = sorted(no for no, c in counts.items() if c > 1)
         outside = sorted({no for no in nos if no < 0 or no >= cnt})
         first = [m for m in members if m[1] == 0]
         expected = first[0][2] if len(first) == 1 else None
         found = sum(m[3] for m in members)
-        tensors_mismatch = expected is not None and not missing and not dup and expected != found
-        if missing or dup or outside or tensors_mismatch:
+        tensors_mismatch = expected is not None and not n_missing and not dup and expected != found
+        bad_count = not 0 < cnt <= limits.MAX_GGUF_SPLIT_COUNT
+        if n_missing or dup or outside or tensors_mismatch or bad_count:
             rels = sorted(m[0] for m in members)
-            out.append({"level": "notice", "kind": "gguf_split_incomplete",
-                        "path": rels[0],
-                        "detail": {"split_count": cnt, "n_files": len(members),
-                                   "missing_split_no": missing[:MAX_LISTED], "n_missing": len(missing),
-                                   "duplicate_split_no": dup[:MAX_LISTED],
-                                   "out_of_range_split_no": outside[:MAX_LISTED],
-                                   "first_split_present": bool(first),
-                                   "tensors_count_expected": expected, "tensors_count_found": found,
-                                   "files": rels[:MAX_LISTED]}})
+            det = {"split_count": cnt, "n_files": len(members),
+                   "missing_split_no": missing_head, "n_missing": n_missing,
+                   "duplicate_split_no": dup[:MAX_LISTED],
+                   "out_of_range_split_no": outside[:MAX_LISTED],
+                   "first_split_present": bool(first),
+                   "tensors_count_expected": expected, "tensors_count_found": found,
+                   "files": rels[:MAX_LISTED]}
+            if bad_count:
+                det["split_count_out_of_range"] = True
+            out.append({"level": "warning" if bad_count else "notice", "kind": "gguf_split_incomplete",
+                        "path": rels[0], "detail": det})
     return out
 
 
@@ -2969,7 +3070,8 @@ def coverage_gaps(findings: list, sizes: dict, results: dict, no_base: bool, ext
                   ext_relevant: bool | None = None) -> dict:
     """「読まなかった・読み切れなかった」ものの一覧 (``results.coverage_gaps``)。既存の所見と記録から組み立てる。
 
-    理由: format_not_inspected (Assay が中身を検査しない形式。拡張子 ``NOT_INSPECTED_EXT`` と、I・J の所見)、
+    理由: format_not_inspected (Assay が中身を検査しない形式。拡張子 ``NOT_INSPECTED_EXT`` と、所見 known_nonpickle_weight_format・
+    pickle_extension_other_format・pickle_extension_unknown_format)、
     structure_undetermined、scan_truncated (走査を上限で省いた)、size_limit (大きさの上限で読まなかった)、
     code_not_parsed (構文木を作れず字句の走査だけ)、external_scanner (外部スキャナに渡さなかった・エラー・空で渡さなかった)、
     not_compared_with_base、weights_not_compared。各項目は {path, source, size}。理由ごとに先頭 50 件と省いた件数。
@@ -3000,6 +3102,12 @@ def coverage_gaps(findings: list, sizes: dict, results: dict, no_base: bool, ext
             add("scan_truncated", f["path"], k)
         if k == "code_file_unparsed":
             add("size_limit" if d.get("reason") == "too_large" else "code_not_parsed", f["path"], k, d.get("reason"))
+        if k == "chat_template_not_scanned":
+            add("size_limit" if d.get("reason") in ("too_large", "diff_too_large") else "scan_truncated", f["path"], k,
+                "chat template not scanned for markers" if d.get("reason") == "too_large"
+                else "chat template not compared line by line with the base (too many lines on both sides)"
+                if d.get("reason") == "diff_too_large"
+                else "chat template marker scan stopped at the step limit")
         if k.startswith("pickle_scanner_error_"):
             add("external_scanner", f["path"], k)
         if k == "bundled_executable_or_archive":
@@ -3015,7 +3123,7 @@ def coverage_gaps(findings: list, sizes: dict, results: dict, no_base: bool, ext
     ext = (results or {}).get("external_scanners") or {}
     for tool in ("picklescan", "modelscan"):
         st_ = (ext.get(tool) or {}).get("status")
-        if st_ and st_ not in ("ran", "no_targets"):
+        if st_ and st_ not in ("ran", "partial", "no_targets"):
             add("external_scanner", "*", f"{tool}:{st_}")
             if ext_relevant is False and st_ in ("not_installed", "disabled"):
                 acc["external_scanner"][-1].update(applies=False, note=cgd.NOT_APPLICABLE_NOTE["en"])
@@ -3023,6 +3131,11 @@ def coverage_gaps(findings: list, sizes: dict, results: dict, no_base: bool, ext
         if se:
             for pth in se.get("paths", []):
                 add("external_scanner", pth, f"{tool}:skipped_empty", "empty file not passed to the scanner")
+        sl = (ext.get(tool) or {}).get("skipped_scan_limit")
+        if sl:
+            for pth in sl.get("paths", []):
+                add("external_scanner", pth, f"{tool}:skipped_scan_limit",
+                    "not passed to the scanner (Assay's own scan stopped at a limit, or too many opcodes)")
     for g in (results or {}).get("gguf") or []:
         if g.get("mode") == "split_continuation" and ("not_compared_with_base", g["path"]) not in seen:
             add("not_compared_with_base", g["path"], "gguf_split_continuation",
@@ -3516,7 +3629,7 @@ def _warn(lst, level, kind, path, detail):
 
 def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = DEFAULT_MANIFEST,
               hash_weights: bool = False, external: bool = True,
-              max_pickle_bytes: int = 1 << 30) -> dict:
+              max_pickle_bytes: int | None = None) -> dict:
     """補助経路検査を実行し、kbi.report (check="files") を返す。
 
     base_dir が None なら原盤なしの点検 (``results.mode = "deriv_only"``、``status = "not_compared"``): 原盤が
@@ -3525,8 +3638,11 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
 
     manifest_name: 取得記録のファイル名 (None で使わない)。hash_weights: safetensors / gguf も
     sha256 を取るか (既定では取らない。重みは shape 検査がテンソル単位で照合する)。
-    external: picklescan / ModelScan が入っていれば使う。
+    external: picklescan / ModelScan が入っていれば使う。max_pickle_bytes: pickle の走査で読む上限 (None なら
+    ``limits.DEFAULT_MAX_PICKLE_BYTES``)。
     """
+    if max_pickle_bytes is None:
+        max_pickle_bytes = limits.DEFAULT_MAX_PICKLE_BYTES
     no_base = base_dir is None
     A = ({"root": None, "files": {}, "symlinks": [], "excluded": [], "manifest": None} if no_base
          else inventory(base_dir, manifest_name, hash_weights))
@@ -3566,6 +3682,8 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
         if m and (m["mismatch"] or m["listed_but_missing"]):
             _warn(findings, "warning", "manifest_mismatch", side,
                   {"mismatch": m["mismatch"], "listed_but_missing": m["listed_but_missing"]})
+        if m and m.get("error"):
+            _warn(findings, "warning", "manifest_unreadable", side, {"name": m.get("name"), "error": m["error"]})
     # 中身の比較に専用の検査を持たない区分の差分 (onnx / npz / msgpack / 拡張子なしなど)
     for k in differ:
         cat = fb[k]["category"]
@@ -3796,6 +3914,7 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
                            "(code without weights) appears in public incident reports; it is not proof of intent"})
     pick = []
     ext_targets = []
+    ext_skip: dict = {}                     # 外部スキャナに渡さないファイル (_external_skip_reason)
     weight_ok = set()                           # 重みの本体として読めたもの (同梱の実行ファイルの点検の対象外)
     for k in sorted(ball):
         cat = ball[k]["category"]
@@ -3850,7 +3969,7 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
                 continue
             r0 = scan_pickle_file(p, max_pickle_bytes)
             if kind == "zip" and not (r0.get("members") or r0.get("duplicate_members")
-                                      or r0.get("unreadable_members")):
+                                      or r0.get("unreadable_members") or r0.get("inflate_limit")):
                 continue
             if kind == "npy" and r0.get("npy_object") is False:
                 continue
@@ -3897,8 +4016,8 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
                 _warn(findings, "warning", "pickle_extension_unknown_format", k,
                       {"container": "unknown_format", "head_kind": r.get("head_kind"),
                        "detected_format": dfmt, "declared_extension": ext_,
-                       "note": "pickle として読めなかった。別の形式の可能性 (not readable as a pickle and not a zip; "
-                               "possibly another format; the contents were not verified)"})
+                       "note": "not readable as a pickle and not a zip; possibly another format; the contents "
+                               "were not verified"})
         elif r.get("n_unknown"):
             _warn(findings, "warning", "pickle_unknown_global", k,
                   {"globals": [f"{g['module']}.{g['name']}" for g in r["globals"]
@@ -3912,9 +4031,15 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
             _warn(findings, "warning", "zip_member_unreadable", k,
                   {"members": r["unreadable_members"][:MAX_LISTED]})
         if r.get("issues"):
-            _warn(findings, "warning", "pickle_scan_incomplete", k,
-                  {"issues": r["issues"], "trailing_unparsed_bytes": r.get("trailing_unparsed_bytes"),
-                   "truncated_scan_bytes": r.get("truncated_scan_bytes")})
+            det = {"issues": r["issues"], "trailing_unparsed_bytes": r.get("trailing_unparsed_bytes"),
+                   "truncated_scan_bytes": r.get("truncated_scan_bytes")}
+            lim = _scan_limits_of(r)
+            if lim:
+                det["scan_limit"] = lim
+            _warn(findings, "warning", "pickle_scan_incomplete", k, det)
+        cut = _external_skip_reason(r)
+        if cut:
+            ext_skip[k] = cut
     gguf = []
     gtempl = {}
     groles: dict = {}
@@ -4013,12 +4138,12 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
                                 None if no_base else (fa, fb)):
         findings.append(b_)
     kbi_pickle_paths = {r["path"] for r in pick}
-    ext = external_scanners(ext_targets, external) if ext_targets else {
+    ext = external_scanners(ext_targets, external, skip=ext_skip) if ext_targets else {
         "picklescan": {"status": "no_targets"}, "modelscan": {"status": "no_targets"}}
     # 外部走査器の結果を findings に統合する (どちらかが危険と言えば danger)
     for tool in ("picklescan", "modelscan"):
         st_ = ext.get(tool, {})
-        if st_.get("status") == "ran":
+        if st_.get("status") in ("ran", "partial"):
             for e in st_.get("results", []):
                 v = e.get("verdict")
                 if v == "danger":
@@ -4055,6 +4180,17 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
         elif st_.get("status") == "not_installed" and tool == "picklescan":
             _warn(findings, "warning", "pickle_scanner_missing", "picklescan",
                   {"note": "picklescan is a required dependency; only kbi's own scan was done"})
+    # opcode が多すぎて外部スキャナに渡さなかった pickle (Assay 自身の走査は最後まで読んでいる)。外部スキャナとの
+    # 併用 (どちらかが危険と言えば danger) が欠けるので warning にする。走査を上限で打ち切ったもの (scan_cut) は
+    # pickle_scan_incomplete が出ているので重ねない
+    partial = [t for t in ("picklescan", "modelscan") if (ext.get(t) or {}).get("status") == "partial"]
+    if partial:
+        by_path = {r["path"]: r for r in pick}
+        for k in sorted(ext_skip):
+            if ext_skip[k] == "too_many_opcodes":
+                _warn(findings, "warning", "pickle_external_scan_skipped", k,
+                      {"reason": "too_many_opcodes", "n_opcodes": _n_opcodes(by_path.get(k) or {}),
+                       "limit_opcodes": limits.MAX_EXTERNAL_SCAN_PICKLE_OPS, "scanners": partial})
 
     # ---- safetensors __metadata__
     stm = {"compared": False} if no_base else safetensors_metadata_diff(A["root"], B["root"])

@@ -2,6 +2,7 @@
 
 - ``GGUFIndex.open(path)``: テンソル名 → (型, 論理形状 [numpy の向き], 生バイト) の索引と、メタデータ。
   論理形状は numpy の向き (GGUF の ne を逆順にしたもの) で、2 次元の重みは HF と同じ [出力, 入力]。
+  開く前に ``gguf_layout.check_kv_limits`` で KV の配列の大きさなどの上限を確かめる (超えれば ``GGUFLayoutError``)。
 - ``dequantize(name)``: ``gguf.quants.dequantize`` で float32 に復元する。``gguf`` が復元できない型は
   ``UnsupportedQuantType`` を投げる (呼び出し側が「未対応」として数える)。
 - ``HAVE_GGUF``: ``gguf`` パッケージが入っているか。``kbi.checks.files`` は GGUF のヘッダとメタデータを
@@ -15,6 +16,8 @@ import os
 from dataclasses import dataclass
 
 import numpy as np
+
+from . import gguf_layout
 
 try:
     import gguf
@@ -50,6 +53,8 @@ class GGUFIndex:
     def __init__(self, path: str):
         _require()
         self.path = os.path.abspath(path)
+        # gguf パッケージは KV の配列を要素ごとに展開するので、先に上限を確かめる (超えれば GGUFLayoutError)
+        gguf_layout.check_kv_limits(self.path)
         self.reader = gguf.GGUFReader(self.path, "r")
         self.tensors: dict = {}
         for i, t in enumerate(self.reader.tensors):

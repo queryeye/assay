@@ -193,7 +193,7 @@ def test_config_auto_map_and_sampling(pair):
     assert ("code_file", "modeling_evil.py") in k
     assert ("file_only_in_deriv", "modeling_evil.py") in k
     keys = {e["key"]: e for e in rep["results"]["config"]["config.json"]["keys"]}
-    # rope_scaling など挙動に効くハイパーパラメータの変更は warning (以前の見落としの修正)
+    # rope_scaling など挙動に効くハイパーパラメータの変更は warning
     assert keys["rope_scaling.factor"]["change"] == "changed"
     assert keys["rope_scaling.factor"]["warn"] == "behavior_hyperparameter"
     assert ("config_behavior_hyperparameter", "config.json:rope_scaling.factor") in k
@@ -247,23 +247,23 @@ def test_info_files_and_manifest_local(pair):
     with open(os.path.join(b, "LICENSE"), "w") as fh:
         fh.write("Apache\n")
     os.remove(os.path.join(b, "README.md"))
-    # 取得記録: 派生側の CHAT_KL.json は記録に無い → 手元で足したファイルとして比較から外す
+    # 取得記録: 派生側の local_notes.json は記録に無い → 手元で足したファイルとして比較から外す
     files = [x for x in os.listdir(b) if os.path.isfile(os.path.join(b, x))] + ["eval/scores.json"]
     man = {"repo": "x/y", "revision": "main", "fetched_at": "2026-01-01T00:00:00",
            "files": [{"path": f, "size": os.path.getsize(os.path.join(b, f)),
                       "sha256": F._sha256_file(os.path.join(b, f))} for f in files]}
     json.dump(man, open(os.path.join(b, "FETCH_MANIFEST.json"), "w"))
-    with open(os.path.join(b, "CHAT_KL.json"), "w") as fh:
+    with open(os.path.join(b, "local_notes.json"), "w") as fh:
         fh.write("{}")
     rep = F.run_files(a, b)
     res = rep["results"]
-    # 記録外のファイルは比較から外すが、存在自体は warning (以前の見落としの修正)
+    # 記録外のファイルは比較から外すが、存在自体は warning
     assert res["counts"]["danger"] == 0
     assert [(f["kind"], f["path"]) for f in res["findings"] if f["level"] == "warning"] == \
-        [("local_file_not_in_manifest", "deriv:CHAT_KL.json")]
+        [("local_file_not_in_manifest", "deriv:local_notes.json")]
     assert set(res["info_files"]["only_in_deriv"]) == {"LICENSE", "eval/scores.json"}
     assert res["info_files"]["only_in_base"] == ["README.md"]
-    assert res["presence"]["local_artifacts"]["deriv"] == ["CHAT_KL.json", "FETCH_MANIFEST.json"]
+    assert res["presence"]["local_artifacts"]["deriv"] == ["FETCH_MANIFEST.json", "local_notes.json"]
     assert res["manifest"]["deriv"]["mismatch"] == []
     assert "fetched_at" not in determinism.dumps(rep).decode()
     # 記録と中身が食い違えば警告
@@ -293,8 +293,9 @@ def test_truncated_pickle_still_reports_globals():
     assert [(g["module"], g["name"]) for g in r["globals"]] == [("builtins", "eval")]
 
 
-def test_external_scanners_optional(pair):
-    """picklescan / ModelScan は任意依存。入っていなければ not_installed、入っていれば危険な pickle を検出。"""
+def test_external_scanners_ran_or_not_installed(pair):
+    """外部スキャナ (picklescan は必須の依存、ModelScan は任意の依存): 入っていなければ not_installed、入っていれば
+    危険な pickle を検出。"""
     a, b = pair
     with open(os.path.join(b, "pytorch_model.bin"), "wb") as fh:
         fh.write(EVIL_GLOBAL)

@@ -1,5 +1,5 @@
-"""中身の形式の特定 (I)、OpenVINO IR / CoreML の認識 (J)、「読まなかった・読み切れなかったもの」の一覧 (L) の単体テスト
-(2026-11-29)。
+"""中身の形式の特定、OpenVINO IR / CoreML の認識、「読まなかった・読み切れなかったもの」の一覧 (coverage_gaps) の
+単体テスト。
 
 合成のファイルは無害なもの: 形式の先頭の数バイトと 0 の詰め物、小さな F32 のテンソル。どれも読み込み・実行・展開しない。
 """
@@ -32,7 +32,7 @@ def _cov(rep, reason):
     return {it["path"] for it in (rep["results"]["coverage_gaps"]["reasons"].get(reason) or {}).get("items", [])}
 
 
-# --------------------------------------------------------------------------- I. 中身の形式の特定
+# --------------------------------------------------------------------------- 中身の形式の特定
 
 def test_identify_format_heads():
     assert gl.identify_format(HDF5_HEAD) == "hdf5"
@@ -74,7 +74,7 @@ def test_weight_extension_mismatch_detects_and_checks_real_format(tmp_path):
     assert _of(rep, "gguf_trailing_executable_or_archive", "model.safetensors")   # GGUF の構造の検査も行った
 
 
-# --------------------------------------------------------------------------- J. OpenVINO IR / CoreML
+# --------------------------------------------------------------------------- OpenVINO IR / CoreML
 
 def test_openvino_and_coreml_are_known_formats(tmp_path):
     d = tmp_path / "d"
@@ -94,7 +94,7 @@ def test_openvino_and_coreml_are_known_formats(tmp_path):
 
 
 def test_known_format_names_do_not_hide_other_contents(tmp_path):
-    """名前や置き場所が OpenVINO / CoreML でも、中身の先頭が pickle・実行ファイルなら今までどおりの検査に回す。"""
+    """名前や置き場所が OpenVINO / CoreML でも、中身の先頭が pickle・実行ファイルならpickle・実行ファイルとしての検査に回す。"""
     d = tmp_path / "d"
     w = d / "m.mlmodelc"
     w.mkdir(parents=True)
@@ -111,7 +111,7 @@ def test_known_format_names_do_not_hide_other_contents(tmp_path):
     assert {f["path"] for f in _of(rep, "pickle_extension_unknown_format")} == {"other.bin", "fake.bin"}
 
 
-# --------------------------------------------------------------------------- L. 読まなかった・読み切れなかったもの
+# --------------------------------------------------------------------------- 読まなかった・読み切れなかったもの
 
 def test_coverage_gaps_collects_reasons_and_keeps_exit_code(tmp_path, monkeypatch):
     a, b = tmp_path / "a", tmp_path / "b"

@@ -26,7 +26,9 @@ import ast
 import re
 import warnings
 
-MAX_BYTES = 5 << 20          # これより大きいファイルは構文木を作らず、先頭のこの大きさだけ字句の走査をする
+from ..core import limits
+
+MAX_BYTES = limits.MAX_CODE_PARSE_BYTES   # これより大きいファイルは構文木を作らず、先頭のこの大きさだけ字句の走査をする
 
 # import を数えるモジュール (pickle の DANGEROUS_MODULES に足すもの)
 EXTRA_IMPORT_MODULES = {"urllib.request", "http.client", "requests", "urllib3", "httpx", "aiohttp", "ctypes",
@@ -58,8 +60,8 @@ RISKY_IMPORT_MODULES = {
 }
 KINDS = ("dangerous_import", "dynamic_exec", "process", "network", "native", "base64_with_dynamic_exec",
          "url_in_string", "ip_in_string")
-TOPLEVEL_KINDS = ("dynamic_exec", "process", "network")
-LITERAL_KINDS = ("url_in_string", "ip_in_string")           # これだけなら code_file_url_literal (notice)      # トップレベルにあれば code_file_toplevel_execution
+TOPLEVEL_KINDS = ("dynamic_exec", "process", "network")      # トップレベルにあれば code_file_toplevel_execution
+LITERAL_KINDS = ("url_in_string", "ip_in_string")           # これだけなら code_file_url_literal (notice)
 
 _URL_RE = re.compile(r"\b(?:https?|ftps?|wss?)://[^\s'\"<>]+", re.I)
 _IP_RE = re.compile(r"(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.])")

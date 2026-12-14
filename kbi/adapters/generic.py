@@ -6,7 +6,7 @@
 - ``embedding`` / ``lm_head`` / ``norm`` / ``scalar`` / ``router_param`` / ``other`` / ``unknown``
 
 ``residual_axis`` は形状のうち残差次元にあたる軸 (2 次元 [出力, 入力] なら書く = 0、読む = 1)。
-``expert_axis`` は MoE の専門家の軸 (3 次元のとき)。
+``expert_axis`` は MoE のエキスパートの軸 (3 次元のとき)。
 """
 from __future__ import annotations
 

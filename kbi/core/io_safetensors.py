@@ -16,7 +16,7 @@
 - ``compare_keys``: キー集合・dtype・shape の突合 (ハッシュなし、ヘッダだけで済む)。
 - ``diff_models``: 共通テンソルの sha256 を両側で取り、変更テンソルを列挙する。
 
-テンソルの「クラス」は開発初期の差分スクリプトと同じく
+テンソルの「クラス」は
 ``name.split(".")[-2]`` (例: ``...mlp.down_proj.weight`` → ``down_proj``)。
 """
 from __future__ import annotations
@@ -39,7 +39,8 @@ DTYPE_SIZE = {
     "I64": 8, "U64": 8, "F64": 8,
 }
 
-# ヘッダ長の上限 (safetensors 本家と同じ 100MB)。壊れたファイルや悪意ある巨大ヘッダを弾く。
+# ヘッダ長の上限 (100MiB。公式の実装の上限 100_000_000 バイトより少し大きい。構造の検査は
+# safetensors_layout.MAX_HEADER_BYTES で公式と同じ上限を見る)。壊れたファイルや悪意ある巨大ヘッダを弾く。
 MAX_HEADER_BYTES = 100 * 1024 * 1024
 
 HASH_BUF = 8 << 20
@@ -86,11 +87,15 @@ class ShardIndex:
             hdr, meta, data_start, fsize = read_header(p)
             sizes[f] = fsize
             metadata[f] = meta
+            spans = []
             for name, info in hdr.items():
                 if name in tensors:
                     raise SafetensorsFormatError(
                         f"tensor {name!r} appears in both {tensors[name].file} and {f}")
-                tensors[name] = _tensor_info(name, p, info, data_start, fsize)
+                tensors[name] = t = _tensor_info(name, p, info, data_start, fsize)
+                if t.nbytes:
+                    spans.append((t.offset, t.offset + t.nbytes, name))
+            _check_no_overlap(p, spans)
         mismatch = _check_index_json(root, tensors)
         return cls(root=root, files=files, file_sizes=sizes, tensors=tensors,
                    metadata=metadata, index_json_mismatch=mismatch)
@@ -159,6 +164,15 @@ def _tensor_info(name, path, info, data_start, fsize) -> TensorInfo:
                       offset=data_start + b, nbytes=e - b)
 
 
+def _check_no_overlap(path: str, spans: list) -> None:
+    """1 つのファイルの中で、テンソルのバイト範囲 (長さ 0 のものは除く) が重なっていたら ``SafetensorsFormatError``。
+    同じバイトを何本ものテンソルが指すファイルを読むと、読む量が本数 × 大きさに増えるため (公式の実装も重なりを拒む)。"""
+    spans.sort()
+    for (b0, e0, n0), (b1, _e1, n1) in zip(spans, spans[1:]):
+        if b1 < e0:
+            raise SafetensorsFormatError(f"{path}: byte ranges of {n0!r} and {n1!r} overlap")
+
+
 def _check_index_json(root: str, tensors: dict) -> list:
     p = os.path.join(root, "model.safetensors.index.json")
     if not os.path.exists(p):
@@ -166,8 +180,11 @@ def _check_index_json(root: str, tensors: dict) -> list:
     try:
         with open(p, "r", encoding="utf-8") as fh:
             wm = json.load(fh).get("weight_map", {})
-    except (OSError, json.JSONDecodeError, AttributeError) as e:
-        return [{"problem": "index_json_unreadable", "detail": str(e)}]
+    except (OSError, json.JSONDecodeError, AttributeError, UnicodeDecodeError, RecursionError) as e:
+        det = str(e) if isinstance(e, (OSError, json.JSONDecodeError, AttributeError)) else type(e).__name__
+        return [{"problem": "index_json_unreadable", "detail": det}]
+    if not isinstance(wm, dict):
+        return [{"problem": "index_json_unreadable", "detail": "weight_map is not an object"}]
     out = []
     for name in sorted(set(wm) | set(tensors)):
         actual = tensors[name].file if name in tensors else None
@@ -191,6 +208,53 @@ def tensor_sha256(info: TensorInfo, buf: int = HASH_BUF) -> str:
             h.update(b)
             left -= len(b)
     return h.hexdigest()
+
+
+# 浮動小数の dtype の、符号を除いたビットの型と境: |bits| == inf の並び → inf、それより大きい → NaN。E4M3 (fn) は inf を
+# 持たず、0x7F だけが NaN (inf の欄は None)
+_NONFINITE_BITS = {
+    "BF16": ("<u2", 0x7FFF, 0x7F80), "F16": ("<u2", 0x7FFF, 0x7C00),
+    "F32": ("<u4", 0x7FFFFFFF, 0x7F800000), "F64": ("<u8", 0x7FFFFFFFFFFFFFFF, 0x7FF0000000000000),
+    "F8_E5M2": ("u1", 0x7F, 0x7C), "F8_E4M3": ("u1", 0x7F, None),
+}
+
+
+def _count_nonfinite_bits(b: bytes, dtype: str) -> tuple:
+    """バイト列 b (dtype の要素の並び) の NaN と ±inf の数 (ビットの並びで数える。値に直さない)。"""
+    dt, absmask, inf = _NONFINITE_BITS[dtype]
+    a = np.frombuffer(b, dtype=dt) & np.array(absmask, dtype=dt)
+    if inf is None:
+        return int(np.count_nonzero(a == 0x7F)), 0
+    k = int(np.count_nonzero(a >= np.array(inf, dtype=dt)))
+    if not k:
+        return 0, 0
+    n_inf = int(np.count_nonzero(a == np.array(inf, dtype=dt)))
+    return k - n_inf, n_inf
+
+
+def tensor_sha256_nonfinite(info: TensorInfo, buf: int = HASH_BUF) -> tuple:
+    """``tensor_sha256`` と同じ sha256 と、浮動小数の dtype なら同じ読み込みで数えた NaN・±inf の数
+    ({"n_nan", "n_inf"}。どれも有限か浮動小数でない dtype なら None)。読むのは 1 回 (かたまりごと)。"""
+    h = hashlib.sha256()
+    spec = _NONFINITE_BITS.get(info.dtype)
+    size = DTYPE_SIZE.get(info.dtype, 1)
+    buf = max(size, buf - buf % size)           # かたまりの境を要素の境にそろえる
+    n_nan = n_inf = 0
+    with open(info.path, "rb") as fh:
+        fh.seek(info.offset)
+        left = info.nbytes
+        while left > 0:
+            b = fh.read(min(buf, left))
+            if not b:
+                raise OSError(f"short read in {info.path} for {info.name}")
+            h.update(b)
+            if spec is not None and len(b) % size == 0:
+                a_, i_ = _count_nonfinite_bits(b, info.dtype)
+                n_nan += a_
+                n_inf += i_
+            left -= len(b)
+    nf = {"n_nan": n_nan, "n_inf": n_inf} if (n_nan or n_inf) else None
+    return h.hexdigest(), nf
 
 
 def hash_tensors(index: ShardIndex, names: Iterable[str], workers: int = 4,
@@ -239,7 +303,7 @@ def load_tensors(index: ShardIndex, names: Iterable[str]) -> dict:
 # --------------------------------------------------------------------------- comparison
 
 def tensor_class(name: str) -> str:
-    """既存スクリプトと同じ定義: 末尾から 2 番目の要素 (down_proj.weight → down_proj)。"""
+    """テンソル名の末尾から 2 番目の要素 (down_proj.weight → down_proj)。"""
     parts = name.split(".")
     return parts[-2] if len(parts) >= 2 else parts[0]
 
@@ -269,7 +333,7 @@ def diff_models(base: ShardIndex, deriv: ShardIndex, workers: int = 4,
                 progress: Callable[[int, int], None] | None = None) -> dict:
     """共通テンソルを両側で sha256 し、変更テンソルを列挙する。
 
-    dtype か shape が違うテンソルも、バイト列が違えば changed に入る (既存スクリプトと同じ)。
+    dtype か shape が違うテンソルも、バイト列が違えば changed に入る。
     返り値は JSON にそのまま書ける dict (リストはすべてソート済み)。
     """
     keys = compare_keys(base, deriv)
@@ -326,6 +390,7 @@ class FloatFormat:
     mbits: int
     bias: int
     ieee_special: bool      # True: 指数全 1 が inf / NaN (IEEE)。False: 全ビット 1 だけが NaN (FN 変種)
+    finite_only: bool = False   # True: inf も NaN も無い (全符号が有限。OCP MX の E2M1)。ieee_special より優先
 
     @property
     def nbits(self) -> int:
@@ -358,7 +423,9 @@ def float_table(fmt: FloatFormat) -> np.ndarray:
                    (1.0 + frac) * np.exp2((e - fmt.bias).astype(np.float64)))
     emax = (1 << fmt.ebits) - 1
     mmax = (1 << fmt.mbits) - 1
-    if fmt.ieee_special:
+    if fmt.finite_only:
+        pass
+    elif fmt.ieee_special:
         val = np.where(e == emax, np.where(m == 0, np.inf, np.nan), val)
     else:
         val = np.where((e == emax) & (m == mmax), np.nan, val)

@@ -126,10 +126,13 @@ GUIDE = {
                       "末尾 1MiB) を変えるオプションは無い。どちらの場合も、そのファイルに出ている所見を先に確かめる。",
             "by_source": {
                 "pickle_scan_incomplete": "pickle の走査が途中で止まった。detail の issues が `scan_truncated` (大きさの"
-                                          "上限) なら、`--max-pickle-bytes` で上限 (既定 1GiB。1 つのファイル、zip なら "
+                                          "上限) なら、`--max-pickle-bytes` で上限 (既定 256MiB。1 つのファイル、zip なら "
                                           "1 つの要素ごと) を上げて再実行すれば消えることがある (読むバイトとメモリが"
-                                          "増える)。`parse_error`・`trailing_unparsed_bytes`・`legacy_torch_incomplete` "
+                                          "増える)。`scan_limit` (opcode の数・スタック・memo・zip の伸長量の上限) と "
+                                          "`parse_error`・`trailing_unparsed_bytes`・`legacy_torch_incomplete` "
                                           "は上限では消えないので、読み込まずに人が確かめる。",
+                "chat_template_not_scanned": "chat template の目印の走査が照合の手数の上限で止まった。上限を変える"
+                                             "オプションは無い。テンプレートを人が読み、確かめるまで描画しない。",
                 "byte_scan_limit": "GGUF のすき間や、拡張子と中身が合わないファイルの走査は、1 か所につき先頭 64MiB と"
                                    "末尾 1MiB だけを読む。この上限を変えるオプションは無く、この版では行は消えない。"
                                    "detail の scanned_bytes と所見を確かめる。",
@@ -145,10 +148,14 @@ GUIDE = {
                       "finding reported for the file first",
             "by_source": {
                 "pickle_scan_incomplete": "pickle scan incomplete; if the issues include scan_truncated (size limit), "
-                                          "raising --max-pickle-bytes (default 1GiB per file or zip member) and "
+                                          "raising --max-pickle-bytes (default 256MiB per file or zip member) and "
                                           "running again may remove the row (more bytes and memory are used); "
+                                          "scan_limit (limits on opcodes, stack, memo and zip inflation), "
                                           "parse_error, trailing_unparsed_bytes and legacy_torch_incomplete are not "
                                           "removed by the limit: check the file by hand without loading it",
+                "chat_template_not_scanned": "the chat template marker scan stopped at the limit on matching steps; "
+                                             "there is no option to change it; read the template by hand and do not "
+                                             "render it until it is checked",
                 "byte_scan_limit": "GGUF gaps and files whose extension does not match their contents are scanned "
                                    "only in the first 64MiB and the last 1MiB of each region; there is no option to "
                                    "change this, so the row stays in this version; see scanned_bytes and the finding",
@@ -157,18 +164,35 @@ GUIDE = {
     },
     "size_limit": {
         "ja": {
-            "meaning": "同梱の Python が大きすぎて (5MiB を超える) 構文木を作らず、先頭 5MiB の字句の走査 (URL・IP の"
-                       "文字列) だけを行った。所見ではなく、読んだ範囲の申告。",
-            "impact": "危険な import・呼び出しなどの件数は数えていない。5MiB より後ろは字句の走査もしていない。",
-            "action": "上限を変えるオプションは無く、この版では行は消えない。そのファイルが使われるか (detail の "
-                      "referenced_by_auto_map) を確かめ、使われるなら人が読む。",
+            "meaning": "大きさの上限を超えたので、中身の走査を一部しかしなかった。所見ではなく、読んだ範囲の申告。",
+            "impact": "上限を超えた部分 (または全体) の中身は数えていない。",
+            "action": "上限を変えるオプションは無く、この版では行は消えない。下の場合ごとに、そのファイルを人が確かめる。",
+            "by_source": {
+                "code_file_unparsed": "同梱の Python が 1MiB を超えるので構文木を作らず、先頭 1MiB の字句の走査 (URL・IP の"
+                                      "文字列) だけを行った。危険な import・呼び出しなどの件数は数えていない。そのファイルが"
+                                      "使われるか (detail の referenced_by_auto_map) を確かめ、使われるなら人が読む。",
+                "chat_template_not_scanned": "chat template が上限 (文字数か行数、または原盤と派生の行数の積) を超える"
+                                             "ので、目印の走査と原盤との行の比較をしなかった (warning の所見も出て"
+                                             "いる)。テンプレートを人が読み、確かめるまで描画しない。",
+            },
         },
         "en": {
-            "meaning": "a bundled Python file is larger than 5MiB, so no syntax tree was built and only the first 5MiB "
-                       "were scanned for URL / IP strings; this is a statement of what was read",
-            "impact": "risky imports and calls were not counted; nothing after the first 5MiB was scanned",
-            "action": "there is no option to change the limit, so the row stays in this version; check whether the "
-                      "file is used (referenced_by_auto_map in the detail) and read it by hand if it is",
+            "meaning": "a size limit was exceeded, so the contents were scanned only partly; this is a statement of "
+                       "what was read",
+            "impact": "the contents beyond the limit (or of the whole file) were not counted",
+            "action": "there is no option to change the limit, so the row stays in this version; check the file by "
+                      "hand as described for each case",
+            "by_source": {
+                "code_file_unparsed": "a bundled Python file is larger than 1MiB, so no syntax tree was built and only "
+                                      "the first 1MiB was scanned for URL / IP strings; risky imports and calls were "
+                                      "not counted; check whether the file is used (referenced_by_auto_map in the "
+                                      "detail) and read it by hand if it is",
+                "chat_template_not_scanned": "the chat template exceeds the limit (characters or lines, or the "
+                                             "product of the line counts of the base and the derivative), so it was "
+                                             "not scanned for markers nor compared line by line with the base (a "
+                                             "warning is also reported); read the template by hand and do not render "
+                                             "it until it is checked",
+            },
         },
     },
     "code_not_parsed": {
@@ -207,6 +231,10 @@ GUIDE = {
                               "壊れていないか確かめる。",
                 "file_error_nonpickle": "pickle でも入れ物でもない (Assay の判定と拡張子による) ファイルでのエラーで、"
                                         "notice に下げてある。影響は小さく、通常は対処は要らない (行を消すオプションは無い)。",
+                "skipped_scan_limit": "Assay 自身の走査が上限で止まったファイル、または opcode の数が 200 万を超える"
+                                      "ファイルは、外部スキャナの資源の使い切りを避けるために渡さなかった (warning の"
+                                      "所見 `pickle_scan_incomplete` か `pickle_external_scan_skipped` も出ている)。"
+                                      "上限を変えるオプションは無い。そのファイルを読み込まずに人が確かめる。",
                 "skipped_empty": "0 バイトのファイルは pickle を持ちえないので渡さなかった。影響は無く、対処は要らない "
                                  "(ファイルを除けば消える)。",
             },
@@ -234,6 +262,11 @@ GUIDE = {
                 "file_error_nonpickle": "error on a file that is neither a pickle nor a container (by Assay's own "
                                         "check and its extension), lowered to notice; little effect, usually nothing "
                                         "to do (no option removes the row)",
+                "skipped_scan_limit": "a file on which Assay's own scan stopped at a limit, or with more than "
+                                      "2,000,000 opcodes, was not passed, to keep the external scanner from "
+                                      "exhausting resources (a warning pickle_scan_incomplete or "
+                                      "pickle_external_scan_skipped is also reported); there is no option to change "
+                                      "the limit; check the file by hand without loading it",
                 "skipped_empty": "an empty file cannot hold a pickle and was not passed; no effect, nothing to do "
                                  "(removing the file removes the row)",
             },
@@ -291,8 +324,11 @@ GUIDE = {
             "meaning": "GGUF の重みの値 (量子化した値) を原盤の重みと比べていない (files はもともと重みの値を読まない)。"
                        "所見ではなく、比べた範囲の申告。",
             "impact": "重みそのものの書き換えはこの検査では分からない (メタデータ・構造・テンプレートは見た)。",
-            "action": "この版には GGUF の重みの値を原盤と比べる手段が無く、行は消えない。`--hash-weights` を付けて GGUF の "
-                      "sha256 をレポートに記録し、配布元が公表するハッシュと照合する。safetensors の重みなら "
+            "action": "files には GGUF の重みの値を原盤と比べる手段が無く、行は消えない。GGUF が原盤をそのまま量子化したもの"
+                      "なら、`assay quant static` で GGUF の重みを原盤 (そのフル精度版) と比べる (量子化版とそのフル精度版"
+                      "の組を比べる検査で、原盤から重みを変えた派生の差を見るものではない。GGUF が派生を量子化したものなら、その派生の"
+                      "フル精度版を相手に比べる)。`--hash-weights` を付けて GGUF "
+                      "の sha256 をレポートに記録し、配布元が公表するハッシュと照合する。safetensors の重みなら "
                       "`assay shape` で原盤と比べられる。",
         },
         "en": {
@@ -300,7 +336,11 @@ GUIDE = {
                        "reads tensor values); this is a statement of what was compared",
             "impact": "changes to the weights themselves are not visible to this check (metadata, structure and "
                       "template were checked)",
-            "action": "this version has no means to compare GGUF tensor data with the base, so the row stays; run with "
+            "action": "the files check has no means to compare GGUF tensor data with the base, so the row stays; if "
+                      "the GGUF is a quantization of the base itself, compare its weights with the base (its "
+                      "full-precision version) by `assay quant static` (a check of a quantized version against its "
+                      "own full-precision version, not of a derivative's changes from its base; if the GGUF is a quantization "
+                      "of a derivative, compare it with that derivative's own full-precision version instead); run with "
                       "--hash-weights to record the sha256 of each GGUF and compare it with the hash published by the "
                       "distributor; safetensors weights can be compared with the base by `assay shape`",
         },
@@ -311,7 +351,9 @@ GUIDE = {
 def source_class(reason: str, source: str) -> str | None:
     """項目の source (所見の種類、``tool:status`` など) を、対処の書き分けの種類に読み替える。書き分けの無い理由は None。"""
     if reason == "scan_truncated":
-        return "pickle_scan_incomplete" if source == "pickle_scan_incomplete" else "byte_scan_limit"
+        if source in ("pickle_scan_incomplete", "chat_template_not_scanned"):
+            return source
+        return "byte_scan_limit"
     if reason == "external_scanner":
         tool, _, st = source.partition(":")
         if st == "disabled":
@@ -322,6 +364,8 @@ def source_class(reason: str, source: str) -> str | None:
             return "scanner_error"
         if st == "skipped_empty":
             return "skipped_empty"
+        if st == "skipped_scan_limit":
+            return "skipped_scan_limit"
         if source.endswith("_nonpickle"):
             return "file_error_nonpickle"
         if source.startswith("pickle_scanner_error_"):

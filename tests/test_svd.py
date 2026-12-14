@@ -118,8 +118,8 @@ def test_torch_path_matches_numpy_path():
 
 @pytest.mark.parametrize("method", ["numpy", "torch", "torch_svd_f32"])
 def test_norms_accumulate_in_float64(method):
-    """単精度入力でもノルム・エネルギーは倍精度で積算する (開発の初期に、単精度の二乗和の桁落ちで
-    rel_norm が環境依存になった件)。値が厳密に分かる定数行列で、倍精度の結果と 1e-10 まで一致 (単精度の積算なら 1e-4 以上ずれる)すること。"""
+    """単精度入力でもノルム・エネルギーは倍精度で積算する (この大きさでは単精度の二乗和は桁落ちし、rel_norm が
+    環境によって変わる)。値が厳密に分かる定数行列で、倍精度の結果と 1e-10 まで一致 (単精度の積算なら 1e-4 以上ずれる)すること。"""
     if method.startswith("torch"):
         pytest.importorskip("torch")
     m, n = 4, 1 << 22                              # 1,677 万要素 (単精度の和なら桁落ちが出る規模)
@@ -144,10 +144,10 @@ def test_norms_accumulate_in_float64(method):
         assert st64[k] == pytest.approx(st[k], rel=1e-10)
 
 
-# --------------------------------------------------------------------------- 2026-11-24: GPU の容量不足
+# --------------------------------------------------------------------------- GPU の容量が足りないときの代わりの経路
 
 def test_spectral_torch_falls_back_to_numpy_on_cuda_oom(monkeypatch):
-    """method="torch" で GPU に載らないテンソル (例: Llama の埋め込み 128256×3072 が OOM) は、同じ算法の
+    """method="torch" で GPU に載らないテンソル (例: 大きな埋め込みの表で OOM) は、同じ算法の
     numpy 経路で計算して fallback を記録する。OOM 以外の例外はそのまま上げる。"""
     torch = pytest.importorskip("torch")
     from kbi.core import svd as S

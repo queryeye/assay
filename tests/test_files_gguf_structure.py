@@ -24,7 +24,7 @@ try:
     HAVE_GGUF = True
 except ImportError:                        # pragma: no cover
     HAVE_GGUF = False
-needs_gguf = pytest.mark.skipif(not HAVE_GGUF, reason="gguf パッケージが無い")
+needs_gguf = pytest.mark.skipif(not HAVE_GGUF, reason="the gguf package is not installed")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # 無害な合成の目印 (形式の先頭の数バイトだけ。中身は 0)
@@ -275,7 +275,7 @@ def test_folder_nobase_second_gguf(tmp_path):
     assert reporting.classify(rc)["exit_code"] == 3
 
 
-def test_folder_nobase_hf_template_and_pickle(tmp_path):
+def test_folder_nobase_hf_template_markers(tmp_path):
     d = tmp_path / "hf"
     d.mkdir()
     (d / "tokenizer_config.json").write_text(json.dumps({"chat_template": EVIL_TMPL}))

@@ -1,4 +1,4 @@
-"""「読まなかった・読み切れなかったもの」の理由ごとの解説 (``kbi.core.coverage_guide``) の単体テスト (2026-11-29)。
+"""「読まなかった・読み切れなかったもの」の理由ごとの解説 (``kbi.core.coverage_guide``) の単体テスト。
 
 合成の入力は無害なもの: 小さな JSON と、整数 1 だけの pickle の命令列 (読み込み・実行はしない。Assay 自身は opcode を
 走査するだけ)。外部スキャナの有無に依らないよう、外部スキャナは ``--no-external`` 相当か差し替えで扱う。
@@ -25,7 +25,7 @@ def _dir(tmp_path, name, pickle_file=False):
 
 
 def _stub_scanners(status_m):
-    def f(paths, enable=True):
+    def f(paths, enable=True, skip=None):
         return {"picklescan": {"status": "ran", "version": None, "results": []}, "modelscan": {"status": status_m}}
     return f
 
@@ -176,7 +176,7 @@ def test_merge_guide_only_for_reasons_that_appear(tmp_path):
 
 
 def test_merge_of_report_without_guide_uses_item_sources(tmp_path):
-    """guide の無い (2026-11-29 夜より前の) レポートでも、項目の source から書き分けを選ぶ。"""
+    """guide の欄の無いレポートでも、項目の source から書き分けを選ぶ。"""
     rep = F.run_files(None, str(_dir(tmp_path, "d")), external=False, manifest_name=None)
     for v in rep["results"]["coverage_gaps"]["reasons"].values():
         v.pop("guide")
@@ -188,29 +188,51 @@ def test_no_guide_when_no_gaps():
     assert reporting._coverage_guide([{"file": "x.json", "check": "files", "coverage_gaps": {}}]) == {}
 
 
+def readme_paths(d) -> list:
+    """フォルダ d の README.md (英語版) と README.ja.md (日本語版)。日本語版が無ければ何も返さない。"""
+    import os
+    if not os.path.exists(os.path.join(d, "README.ja.md")):
+        return []
+    return [p for p in (os.path.join(d, "README.md"), os.path.join(d, "README.ja.md")) if os.path.exists(p)]
+
+
+def check_readme_table(p):
+    """日本語の README (「| 理由 | 意味 | 影響 | 対処 |」の表がある) は日本語の文のまま、英語の README は
+    ``readme_table_en`` (英語の文。文書用に先頭を大文字・末尾に句点、日本語の文で囲んだ理由コードを囲む)。"""
+    with open(p, encoding="utf-8") as fh:
+        txt = fh.read()
+    if "| 理由 | 意味 | 影響 | 対処 |" in txt:
+        for r in G.REASONS:
+            g = G.GUIDE[r]["ja"]
+            assert f"| {G.LABEL_JA[r]} (`{r}`) | {g['meaning']} | {g['impact']} | {g['action']}" in txt, (p, r)
+            for s, t in g.get("by_source", {}).items():
+                assert f"・`{s}`: {t}" in txt, (p, r, s)
+    else:
+        assert G.readme_table_en() in txt, (p, "regenerate the English table of the README with coverage_guide.readme_table_en()")
+
+
 def test_readme_table_matches_guide():
-    """README の「意味・影響・対処」の表は、この表と同じ文。日本語の README (開発用のリポジトリの README.md、公開用の README.ja.md) は
-    日本語の文のまま、英語の README (公開用の README.md) は ``readme_table_en`` (英語の文。文書用に先頭を大文字・末尾に
-    句点、日本語の文で囲んだ理由コードを囲む)。
-    原稿が public/ にある開発用のリポジトリでも、切り出した公開側でも、ある README をすべて確かめる。"""
+    """README の「意味・影響・対処」の表は、この表と同じ文。README はリポジトリの根の README.md と README.ja.md。"""
     import os
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    paths = [os.path.join(d, n) for d in (root, os.path.join(root, "public")) for n in ("README.md", "README.ja.md")]
-    paths = [p for p in paths if os.path.exists(p)]
+    paths = readme_paths(root)
     if not paths:
-        pytest.skip("README.md が無い")
+        pytest.skip("README.md and README.ja.md are not at the repository root")
     for p in paths:
-        with open(p, encoding="utf-8") as fh:
-            txt = fh.read()
-        if "| 理由 | 意味 | 影響 | 対処 |" in txt:
-            for r in G.REASONS:
-                g = G.GUIDE[r]["ja"]
-                assert f"| {G.LABEL_JA[r]} (`{r}`) | {g['meaning']} | {g['impact']} | {g['action']}" in txt, (p, r)
-                for s, t in g.get("by_source", {}).items():
-                    assert f"・`{s}`: {t}" in txt, (p, r, s)
-        else:
-            assert G.readme_table_en() in txt, (p, "README の英語の表を coverage_guide.readme_table_en() で作り直す")
+        check_readme_table(p)
 
 
 def test_labels_in_both_languages():
     assert set(G.LABEL_JA) == set(G.LABEL_EN) == set(G.REASONS)
+
+
+def test_weights_not_compared_points_to_quant_static_for_quantizations_only():
+    """weights_not_compared の対処: files には比べる手段が無いこと、GGUF が原盤の量子化版なら assay quant static で比べる
+    こと、それが量子化版とそのフル精度版の組の検査で、派生と原盤の差を見るものではないこと (日本語・英語)。"""
+    ja = G.GUIDE["weights_not_compared"]["ja"]["action"]
+    en = G.GUIDE["weights_not_compared"]["en"]["action"]
+    assert ja.startswith("files には GGUF の重みの値を原盤と比べる手段が無く、行は消えない。")
+    assert "`assay quant static`" in ja and "派生の差を見るものではない" in ja and "この版には" not in ja
+    assert en.startswith("the files check has no means to compare GGUF tensor data with the base, so the row stays")
+    assert "`assay quant static`" in en and "not of a derivative's changes from its base" in en
+    assert "this version has no means" not in en

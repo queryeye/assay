@@ -1,18 +1,19 @@
-"""チュートリアルの原盤 (小型モデル) を Hugging Face から取得する (Python 標準ライブラリだけで動く)。
+"""Fetch the base (a small model) for the tutorial from Hugging Face (uses only the Python standard library).
 
-既定は HuggingFaceTB/SmolLM2-135M-Instruct (Apache-2.0、申請不要) を**コミットを固定して**取得する。
-取得するのは次の許可リストのファイルだけ (safetensors の重み、JSON の設定、tokenizer、モデルカード)。
-``training_args.bin`` などの pickle や ONNX は取得しない。
+By default this fetches HuggingFaceTB/SmolLM2-135M-Instruct (Apache-2.0, no application needed) **at a pinned commit**.
+Only the files on the allowlist below are fetched (safetensors weights, JSON configs, tokenizer, model card).
+Pickle files such as ``training_args.bin`` and ONNX files are not fetched.
 
     python examples/tutorial/fetch.py --out work/base
 
-- 重み (LFS のファイル) は Hugging Face の API が返す sha256 と照合し、違えば中断する。
-- 取得記録 ``FETCH_MANIFEST.json`` (repo、revision、各ファイルの大きさと sha256) を書く。kbi files は
-  これを「取得したファイルの一覧」として使う。
-- 送る情報は URL と固定の User-Agent (``kbi-tutorial-fetch``) だけ。トークンや利用者の情報は送らない。
-- 取得したファイルは**データとして書き込むだけ**で、読み込んで実行することはない。
-- 接続は IPv4 のアドレスを先に試す (IPv6 の経路が通らない回線では、IPv6 を先に試すと接続のたびに十数秒待つ)。
-  IPv6 のアドレスも候補に残るので、IPv6 だけの環境でも動く。OS の順のままにするなら ``--ip-order system``。
+- The weights (LFS files) are checked against the sha256 returned by the Hugging Face API; on a mismatch it stops.
+- It writes the fetch manifest ``FETCH_MANIFEST.json`` (repo, revision, size and sha256 of each file). assay files
+  uses it as "the list of fetched files".
+- Only the URL and a fixed User-Agent (``assay-tutorial-fetch``) are sent. No token or user information is sent.
+- Fetched files are **only written as data**; they are never loaded or run.
+- IPv4 addresses are tried first (on connections where IPv6 routing does not work, trying IPv6 first can add a long
+  wait to every connection). IPv6 addresses stay in the candidates, so it also works in IPv6-only environments.
+  To keep the OS order, use ``--ip-order system``.
 """
 from __future__ import annotations
 
@@ -31,12 +32,12 @@ DEFAULT_REVISION = "12fd25f77366fa6b3b4b768ec3050bf629380bac"     # 2026-11-26 �
 ALLOWED = ("config.json", "generation_config.json", "model.safetensors", "tokenizer.json",
            "tokenizer_config.json", "special_tokens_map.json", "vocab.json", "merges.txt",
            "README.md")
-UA = "kbi-tutorial-fetch"
+UA = "assay-tutorial-fetch"
 ENDPOINT = "https://huggingface.co"
 
 
 def _prefer_ipv4() -> None:
-    """名前解決の結果を IPv4 が先になるよう並べ替える (候補は減らさない。IPv4 が無ければ IPv6 を使う)。"""
+    """Sort name resolution results so that IPv4 comes first (no candidate is dropped; IPv6 is used if there is no IPv4)."""
     orig = socket.getaddrinfo
 
     def getaddrinfo(*args, **kw):
@@ -71,11 +72,11 @@ def _download(url: str, dst: str) -> None:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--out", required=True, help="保存先フォルダ (無ければ作る)")
-    ap.add_argument("--repo", default=DEFAULT_REPO)
-    ap.add_argument("--revision", default=DEFAULT_REVISION, help="コミット ID (既定は固定値)")
+    ap.add_argument("--out", required=True, help="output folder (created if missing)")
+    ap.add_argument("--repo", default=DEFAULT_REPO, help="Hugging Face repository (default: %(default)s)")
+    ap.add_argument("--revision", default=DEFAULT_REVISION, help="commit ID (default: the pinned commit)")
     ap.add_argument("--ip-order", choices=("ipv4-first", "system"), default="ipv4-first",
-                    help="接続を試すアドレスの順 (既定は IPv4 を先に。system は OS の順のまま)")
+                    help="order in which addresses are tried (default: IPv4 first; system keeps the OS order)")
     a = ap.parse_args(argv)
     if a.ip_order == "ipv4-first":
         _prefer_ipv4()
@@ -86,7 +87,7 @@ def main(argv=None) -> int:
         info = json.load(r)
     lic = (info.get("cardData") or {}).get("license")
     if info.get("gated"):
-        print(f"{a.repo} は申請が要るモデルです (gated)。チュートリアルには使えません。", file=sys.stderr)
+        print(f"{a.repo} is a gated model (access must be requested). It cannot be used for the tutorial.", file=sys.stderr)
         return 2
     sib = {s["rfilename"]: s for s in info.get("siblings", [])}
     files = []
@@ -97,15 +98,15 @@ def main(argv=None) -> int:
         url = f"{ENDPOINT}/{repo_q}/resolve/{a.revision}/{urllib.parse.quote(name)}"
         lfs = sib[name].get("lfs") or {}
         if not (os.path.exists(dst) and lfs.get("sha256") and _sha256(dst) == lfs["sha256"]):
-            print(f"取得: {name}", file=sys.stderr, flush=True)
+            print(f"fetching: {name}", file=sys.stderr, flush=True)
             _download(url, dst)
         sha = _sha256(dst)
         if lfs.get("sha256") and sha != lfs["sha256"]:
-            print(f"{name}: sha256 が API の値と違います ({sha} != {lfs['sha256']})", file=sys.stderr)
+            print(f"{name}: sha256 does not match the value from the API ({sha} != {lfs['sha256']})", file=sys.stderr)
             return 1
         files.append({"path": name, "size": os.path.getsize(dst), "sha256": sha})
     if not any(f["path"].endswith(".safetensors") for f in files):
-        print("safetensors の重みがありません", file=sys.stderr)
+        print("no safetensors weights were fetched", file=sys.stderr)
         return 1
     man = {"repo": a.repo, "revision": a.revision, "license_in_model_card": lic,
            "fetched_by": "examples/tutorial/fetch.py", "files": files}
@@ -113,8 +114,8 @@ def main(argv=None) -> int:
         json.dump(man, fh, ensure_ascii=False, indent=1, sort_keys=True)
         fh.write("\n")
     total = sum(f["size"] for f in files)
-    print(f"完了: {len(files)} ファイル、{total / 1e6:.1f} MB、モデルカードのライセンス表記 {lic}、"
-          f"{time.monotonic() - t0:.1f} 秒")
+    print(f"done: {len(files)} files, {total / 1e6:.1f} MB, license in the model card: {lic}, "
+          f"{time.monotonic() - t0:.1f} s")
     return 0
 
 

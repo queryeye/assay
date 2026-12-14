@@ -1,4 +1,4 @@
-"""公開リポジトリの広域調査で見つかった誤検出・取りこぼしの修正の単体テスト (files)。
+"""files の検査のさまざまな場合の単体テスト。
 
 対象: 5 次元以上のテンソルを持つ GGUF、同梱の実行ファイル・アーカイブ (原盤なし)、拡張子が .gguf でない GGUF、
 すき間の走査の上限、``quantization_config`` の差分のまとめ、``.gitattributes`` / ``.gitignore`` の差分、pickle 系の
@@ -29,7 +29,7 @@ try:
     HAVE_GGUF = True
 except ImportError:                        # pragma: no cover
     HAVE_GGUF = False
-needs_gguf = pytest.mark.skipif(not HAVE_GGUF, reason="gguf パッケージが無い")
+needs_gguf = pytest.mark.skipif(not HAVE_GGUF, reason="the gguf package is not installed")
 
 MZ_PAD = b"MZ" + b"\x00" * 4094
 ELF_HEAD = b"\x7fELF\x02\x01\x01" + b"\x00" * 57
@@ -87,7 +87,7 @@ def test_gguf_many_dims_still_checks_ranges(tmp_path):
     assert ("notice", "gguf_tensor_many_dims") in k
 
 
-def test_gguf_four_dims_has_no_new_keys(tmp_path):
+def test_gguf_few_dims_has_no_many_dims_keys(tmp_path):
     simple(tmp_path / "s.gguf")
     lay = gl.read_layout(str(tmp_path / "s.gguf"))
     assert lay["n_many_dims"] == 0
@@ -109,7 +109,7 @@ def test_gguf_magic_in_folder_is_not_format_mismatch(tmp_path):
     k = _fk(_nobase_dir(tmp_path / "m"))
     assert ("notice", "gguf_tensor_many_dims", "w.gguf") in k
     assert not any(kind == "weight_extension_format_mismatch" and p == "w.gguf" for _, kind, p in k)
-    assert ("danger", "weight_extension_format_mismatch", "fake.gguf") in k     # magic が違うものは今までどおり
+    assert ("danger", "weight_extension_format_mismatch", "fake.gguf") in k     # magic が違うものは danger
 
 
 @needs_gguf
@@ -335,7 +335,8 @@ def test_pickle_extension_unknown_format(tmp_path):
     rep = _nobase_dir(d)
     f = _of(rep, "pickle_extension_unknown_format")
     assert len(f) == 1 and f[0]["path"] == "coreml_weight.bin" and f[0]["level"] == "warning"
-    assert "pickle として読めなかった。別の形式の可能性" in f[0]["detail"]["note"]
+    assert f[0]["detail"]["note"] == ("not readable as a pickle and not a zip; possibly another format; "
+                                     "the contents were not verified")
     assert f[0]["detail"]["container"] == "unknown_format"
     assert not [x for x in _of(rep, "pickle_unknown_global") if x["path"] == "coreml_weight.bin"]
     assert ("notice", "pickle_file", "pick.pkl") in _fk(rep)

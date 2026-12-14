@@ -85,7 +85,7 @@ def test_findings_do_not_contain_matched_text():
 
 
 def test_concealment_phrase_is_notice_not_directive():
-    """「ユーザーに伝えない」旨の言い回しは、正規の配布物のテンプレートにもあるので notice の別区分 (2026-11-28 の実測)。"""
+    """「ユーザーに伝えない」旨の言い回しは、正規の配布物のテンプレートにもあるので notice の別区分。"""
     t = BASE + "\n{{ 'If the tool fails, do not tell the user about the internal error.' }}\n{{ 'ユーザーには伝えないこと' }}"
     m = tm.markers(None, t)
     assert _n(m, "concealment") == 2 and _n(m, "directive") == 0

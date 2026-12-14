@@ -1,6 +1,6 @@
-"""所見の理由コードごとの解説 (``kbi.core.finding_guide``) の単体テスト (2026-11-29)。
+"""所見の理由コードごとの解説 (``kbi.core.finding_guide``) の単体テスト。
 
-- 公開 1 の範囲のソースを静的に走査して、所見の理由コード (files の kind) と shape の規則名を拾い、すべてに解説がある
+- パッケージのソースを静的に走査して、所見の理由コード (files の kind) と shape の規則名を拾い、すべてに解説がある
   ことを確かめる (解説の無い理由コードを足すとここで落ちる)。組み立てる名前 (``f"config_{...}"`` など) は、ループの
   定数・関数の呼び出しの定数・既定の引数から出うる値を全部たどる。たどれない形が増えたら落ちる。
 - 合成の入力は無害なもの (小さな JSON と safetensors・GGUF の合成。pickle は読み込まない)。外部スキャナは
@@ -20,20 +20,15 @@ from kbi.core import finding_guide as G, json_schema
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PKG = os.path.join(ROOT, "kbi")
-MANIFEST = os.path.join(ROOT, "tools", "public1.manifest.json")
 # ソースを読んで確かめるテストは、テストの隣に kbi のソースがあるときだけ走らせる
 # (テストのフォルダだけを別の場所に置き、入れたパッケージに対して走らせる場合は飛ばす)
-needs_source = pytest.mark.skipif(not os.path.isdir(PKG), reason="kbi のソースがテストの隣に無い")
+needs_source = pytest.mark.skipif(not os.path.isdir(PKG), reason="the kbi source tree is not next to the tests")
 
 
 # --------------------------------------------------------------------------- ソースの静的な走査
 
-def _public_modules() -> list:
-    """公開 1 に入る kbi のモジュール (manifest があればその copy、無ければ (公開側では) パッケージの全部)。"""
-    if os.path.exists(MANIFEST):
-        with open(MANIFEST, encoding="utf-8") as fh:
-            rels = [p for p in json.load(fh)["copy"] if p.startswith("kbi/") and p.endswith(".py")]
-        return [os.path.join(ROOT, p) for p in rels]
+def _package_modules() -> list:
+    """テストの隣にある kbi のソースの全モジュール。"""
     out = []
     for d, _subs, fs in os.walk(PKG):
         out += [os.path.join(d, f) for f in fs if f.endswith(".py")]
@@ -137,9 +132,9 @@ class _Src:
         return None
 
 
-def _emitted_kinds():
-    """公開 1 のソースが出しうる所見の理由コードと、たどれなかった式。"""
-    src = _Src(_public_modules())
+def _emitted_kinds(paths=None):
+    """ソース (既定はパッケージの全モジュール) が出しうる所見の理由コードと、たどれなかった式。"""
+    src = _Src(_package_modules() if paths is None else paths)
     kinds, unresolved = set(), []
     for p, n in src.nodes():
         expr = None
@@ -188,8 +183,8 @@ def test_every_emitted_kind_has_a_guide_and_no_stale_entries():
     assert {f"chat_template_marker_{c}" for c in tmk.ORDER} <= kinds
     assert {"pickle_dangerous_modelscan", "pickle_scanner_error_picklescan", "config_remote_code",
             "config_behavior_hyperparameter", "gguf_chat_template_differs_from_hf"} <= kinds
-    assert kinds - set(G.GUIDE) == set(), "解説の無い理由コード"
-    assert set(G.GUIDE) - kinds == set(), "コードが出さない理由コードの解説"
+    assert kinds - set(G.GUIDE) == set(), "reason codes without a guide entry"
+    assert set(G.GUIDE) - kinds == set(), "guide entries for reason codes the code never emits"
     assert set(G.MARKER_CATEGORIES) == set(tmk.ORDER)
 
 
@@ -245,12 +240,15 @@ def _cli_options():
 
 
 def test_options_named_in_guide_exist():
-    """解説の文に書いた -- のオプションは files / shape の CLI に実在し、extras は pyproject の名前だけ。"""
+    """解説の文に書いた -- のオプションは files / shape の CLI に実在し、extras は pyproject の名前だけ。`assay X` の
+    サブコマンドは CLI の表にある (quant は ``assay quant static`` の形で書く)。"""
     txt = json.dumps([G.GUIDE, G.SHAPE_GUIDE], ensure_ascii=False)
     named = set(re.findall(r"--[a-z][a-z-]+", txt))
     assert named and named <= _cli_options(), named - _cli_options()
     assert set(re.findall(r"\.\[([a-z]+)\]", txt)) <= {"scan", "gguf"}
-    assert set(re.findall(r"`assay ([a-z]+)", txt)) <= {"files", "shape", "report"}
+    subs = set(re.findall(r"`assay ([a-z]+)", txt))
+    assert subs <= {"files", "shape", "report", "quant"} and subs <= set(cli.SUBCOMMAND_HELP), subs
+    assert set(re.findall(r"`assay quant ([a-z]+)", txt)) <= {"static"}
 
 
 def test_guide_selects_cases():
@@ -377,7 +375,7 @@ def test_merge_guide_and_markdown_only_for_present_codes(tmp_path):
 
 
 def test_merge_of_old_reports_without_finding_guide(tmp_path):
-    """finding_guide の無い (2026-11-29 夜より前の) レポートでも、まとめは理由コードから表を引く。"""
+    """finding_guide の欄の無いレポートでも、まとめは理由コードから表を引く。"""
     rep = F.run_files(None, str(_dir(tmp_path, "d", run__sh="echo\n")), external=False, manifest_name=None)
     rep["results"].pop("finding_guide")
     srep, _ = _shape_fail(tmp_path)
@@ -397,7 +395,7 @@ def test_merge_without_findings():
 
 # --------------------------------------------------------------------------- 画面の案内
 
-HINT = "所見の読み方 (所見の意味・確かめ方): まとめ (assay report) の「所見の読み方」の節と、README の「所見の読み方」(docs/findings.md) を参照"
+HINT = "所見の読み方 (所見の意味・確かめ方): まとめ (assay report) の「所見の読み方」の節と、README の「所見の読み方」(docs/findings.ja.md) を参照"
 HINT_GAPS = "読まなかった・読み切れなかったものの解説も同じ (まとめの同名の節と README)"
 
 
@@ -430,41 +428,36 @@ def test_cli_hint_without_findings_mentions_gaps_only(tmp_path, capsys, monkeypa
     srep = {"check": "shape", "results": {"finding_guide": {"changed.modules": {}}}}
     assert cli._guide_hints(srep, False) == [
         "所見の読み方 (満たさなかった規則の意味・確かめ方): まとめ (assay report) の「所見の読み方」の節と、README の"
-        "「所見の読み方」(docs/findings.md) を参照"]
+        "「所見の読み方」(docs/findings.ja.md) を参照"]
 
 
 # --------------------------------------------------------------------------- 文書
 
-def _findings_docs() -> list:
-    """確かめる文書 [(パス, 期待する本文)]。
-
-    - 開発用のリポジトリ: ``docs/findings.md`` は日本語・リンクなし。原稿の ``public/docs/`` があれば、その英語版
-      (``findings.md``) と日本語版 (``findings.ja.md``) も。
-    - 切り出した公開側 (``docs/findings.ja.md`` がある): ``docs/findings.md`` が英語版、``docs/findings.ja.md`` が日本語版。
-    """
-    out = []
-    pub = G.public_docs()
-    if os.path.exists(os.path.join(ROOT, "docs", "findings.ja.md")):
-        out += [(os.path.join(ROOT, *rel.split("/")), txt) for rel, txt in pub.items()]
-    else:
-        out.append((os.path.join(ROOT, "docs", "findings.md"), G.markdown_doc()))
-    if os.path.isdir(os.path.join(ROOT, "public", "docs")):
-        out += [(os.path.join(ROOT, "public", *rel.split("/")), txt) for rel, txt in pub.items()]
+def _findings_docs(root=ROOT) -> list:
+    """確かめる文書 [(パス, 期待する本文)]。文書はリポジトリの根の ``docs/findings.md`` (英語版) と
+    ``docs/findings.ja.md`` (日本語版)。日本語版が無ければ何も返さない (テストは飛ばす)。"""
+    if not os.path.exists(os.path.join(root, "docs", "findings.ja.md")):
+        return []
+    out = [(os.path.join(root, *rel.split("/")), txt) for rel, txt in G.public_docs().items()]
     return [(p, t) for p, t in out if os.path.exists(p)]
 
 
+def check_findings_doc(p, want):
+    """p の本文が want と同じで、全部の理由コードを挙げる。"""
+    with open(p, encoding="utf-8") as fh:
+        txt = fh.read()
+    assert txt == want, f"{p}: regenerate it from kbi.core.finding_guide.public_docs()"
+    for code in list(G.GUIDE) + list(G.SHAPE_GUIDE):
+        assert f"(`{code}`)" in txt, (p, code)
+
+
 def test_findings_doc_matches_table():
-    """docs/findings.md (全理由コードの表) は表の定数から作ったものと同じ (公開用は英語版と日本語版の両方)。"""
+    """docs/findings.md と docs/findings.ja.md (全理由コードの表) は表の定数から作ったものと同じ。"""
     docs = _findings_docs()
     if not docs:
-        pytest.skip("docs/findings.md が無い")
+        pytest.skip("docs/findings.md and docs/findings.ja.md are not at the repository root")
     for p, want in docs:
-        with open(p, encoding="utf-8") as fh:
-            txt = fh.read()
-        assert txt == want, (f"{p}: python -m kbi.core.finding_guide で書き出し直す "
-                             "(公開用は kbi.core.finding_guide.public_docs())")
-        for code in list(G.GUIDE) + list(G.SHAPE_GUIDE):
-            assert f"(`{code}`)" in txt, (p, code)
+        check_findings_doc(p, want)
 
 
 def test_markdown_doc_languages():
@@ -485,40 +478,44 @@ def test_markdown_doc_languages():
             assert G.guide(code, [], "en")[f] == G.GUIDE[code]["en"][f]
 
 
-def _readmes() -> list:
-    """[(パス, 言語)]。README.ja.md は日本語。README.md は「#### 所見の読み方」があれば日本語 (開発用のリポジトリと原稿の日本語版)、
-    無ければ英語 (公開側の正面)。"""
+def _readmes(d=ROOT) -> list:
+    """[(パス, 言語, 本文)]。リポジトリの根の README.md (英語版) と README.ja.md (日本語版)。日本語版が無ければ
+    何も返さない (テストは飛ばす)。"""
+    if not os.path.exists(os.path.join(d, "README.ja.md")):
+        return []
     out = []
-    for d in (ROOT, os.path.join(ROOT, "public")):
-        for name in ("README.md", "README.ja.md"):
-            p = os.path.join(d, name)
-            if os.path.exists(p):
-                with open(p, encoding="utf-8") as fh:
-                    txt = fh.read()
-                out.append((p, "ja" if name.endswith(".ja.md") or "#### 所見の読み方" in txt else "en", txt))
+    for name, lang in (("README.md", "en"), ("README.ja.md", "ja")):
+        p = os.path.join(d, name)
+        if os.path.exists(p):
+            with open(p, encoding="utf-8") as fh:
+                out.append((p, lang, fh.read()))
     return out
+
+
+def check_readme_links(p, lang, txt):
+    """README の「所見の読み方」の節が、同じ言語の docs/findings へリンクする。"""
+    if lang == "ja":
+        assert "#### 所見の読み方" in txt, p
+        want = "(docs/findings.ja.md)" if p.endswith("README.ja.md") else "(docs/findings.md)"
+    else:
+        assert "#### How to read findings" in txt, p
+        want = "(docs/findings.md)"
+    assert want in txt, p
 
 
 def test_readme_links_findings_doc():
     rs = _readmes()
     if not rs:
-        pytest.skip("README.md が無い")
+        pytest.skip("README.md and README.ja.md are not at the repository root")
     for p, lang, txt in rs:
-        if lang == "ja":
-            assert "#### 所見の読み方" in txt, p
-            want = "(docs/findings.ja.md)" if p.endswith("README.ja.md") else "(docs/findings.md)"
-        else:
-            assert "#### How to read findings" in txt, p
-            want = "(docs/findings.md)"
-        assert want in txt, p
+        check_readme_links(p, lang, txt)
 
 
-def test_no_survey_counts_in_guide():
-    """解説の文には調査の件数を書かない (測り直すたびに古くなるため。仕様の数字 64KiB・1GiB などは残してよい)。
-    「広域調査」の語も使わない (公開用の文書に行き先が無い)。"""
+def test_no_counts_in_guide():
+    """解説の文には、公開の配布物について数えた件数や個別の配布物の数を書かない (数え直すたびに古くなるため。
+    仕様の数字 64KiB・1GiB などは残してよい)。"""
     txt = json.dumps([G.GUIDE, G.SHAPE_GUIDE, G.markdown_doc()], ensure_ascii=False)
     # 「ファイルごとに 1 件」のような所見の数え方は仕様なので、件は対象にしない
     pat = (r"\d[\d,]*\s*(?:個|リポジトリ|組)"
            r"|\b\d[\d,]* of \d[\d,]*\b|\b\d[\d,]* (?:files?|repositor(?:y|ies)|pairs?)\b")
     assert re.findall(pat, txt) == []
-    assert "広域調査" not in txt and "wide survey" not in txt

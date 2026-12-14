@@ -1,4 +1,4 @@
-"""GGUF だけの配布を Hugging Face 形式の原盤フォルダと比べたときの「ファイルの有無」の雑音の修正 (2026-11-29) の単体テスト。
+"""GGUF だけの配布を Hugging Face 形式の原盤フォルダと比べたときの「ファイルの有無」の扱いの単体テスト。
 
 GGUF は設定・語彙・テンプレートをファイルの中に持つ (GGUF のメタデータとして原盤と比べている)。派生が GGUF の配布
 (GGUF があり、HF 形式の重みが無く、少なくとも 1 つの GGUF で原盤とメタデータを比べた) のときだけ、
@@ -31,7 +31,7 @@ try:
     HAVE_GGUF = True
 except ImportError:                        # pragma: no cover
     HAVE_GGUF = False
-needs_gguf = pytest.mark.skipif(not HAVE_GGUF, reason="gguf パッケージが無い")
+needs_gguf = pytest.mark.skipif(not HAVE_GGUF, reason="the gguf package is not installed")
 
 U32, I32 = 4, 5
 TOKENS = ["<s>", "</s>", "a", "b", "ab"]
@@ -205,7 +205,7 @@ def test_gguf_distribution_with_identical_aux_files(tmp_path):
 
 @needs_gguf
 def test_other_deriv_only_files_keep_their_level(tmp_path):
-    """.py・実行ファイルの形式・構造が判定できない GGUF・余りのある GGUF は今までどおり。ほかの GGUF だけ下げる。"""
+    """.py・実行ファイルの形式・構造が判定できない GGUF・余りのある GGUF は下げない。ほかの GGUF だけ下げる。"""
     base = _hf_base(tmp_path / "hf")
     d = tmp_path / "d"
     _deriv(d, "model-Q4_K_M.gguf")
@@ -216,7 +216,7 @@ def test_other_deriv_only_files_keep_their_level(tmp_path):
     _lm(d / "model-tail.gguf", trailing=MZ_PAD)                          # 末尾の余りに実行ファイルの目印
     rep = _run(base, str(d))
     assert _lvl(rep, "file_only_in_deriv", "model-Q4_K_M.gguf") == "notice"
-    assert _lvl(rep, "file_only_in_deriv", ".gitattributes") == "info"      # git の付帯ファイル (A)
+    assert _lvl(rep, "file_only_in_deriv", ".gitattributes") == "info"      # git の付帯ファイル
     for p in ("convert.py", "helper", "custom-IQ1.gguf", "model-tail.gguf"):
         assert _lvl(rep, "file_only_in_deriv", p) == "warning", p
         assert "reason" not in _f(rep, "file_only_in_deriv", p)[0]["detail"]
@@ -331,7 +331,7 @@ def test_gguf_folder_vs_gguf_folder_is_unchanged(tmp_path):
 
 
 
-# --------------------------------------------------------------------------- B. 派生のフォルダに無いテンプレート
+# --------------------------------------------------------------------------- 派生のフォルダに無いテンプレート
 
 def _tmpl_run(tmp_path, base_template=TEMPLATE, gguf_template=TEMPLATE, deriv_tc=None, jinja=None, hf_weights=False):
     base = _hf_base(tmp_path / "hf", template=base_template)
@@ -398,7 +398,7 @@ def test_template_cases_that_are_not_lowered(tmp_path):
     assert _lvl(rep, "chat_template_changed", "tokenizer_config.json#chat_template") == "warning"
 
 
-# --------------------------------------------------------------------------- A. git の付帯ファイルの有無
+# --------------------------------------------------------------------------- git の付帯ファイルの有無
 
 def test_git_metadata_presence_is_info_everywhere(tmp_path):
     a, b = tmp_path / "a", tmp_path / "b"
@@ -413,7 +413,7 @@ def test_git_metadata_presence_is_info_everywhere(tmp_path):
     assert _lvl(rep, "file_only_in_base", ".gitignore") == "info"
     assert _lvl(rep, "file_only_in_deriv", ".gitattributes") == "info"
     assert _lvl(rep, "file_only_in_deriv", "sub/.gitattributes") == "info"
-    assert _lvl(rep, "file_only_in_deriv", "notes.json") == "warning"          # ほかのファイルは今までどおり
+    assert _lvl(rep, "file_only_in_deriv", "notes.json") == "warning"          # ほかのファイルは下げない
     assert "gguf_distribution" not in rep["results"]
 
 
@@ -429,7 +429,7 @@ def test_git_metadata_with_executable_format_is_still_warned(tmp_path):
     assert reporting.classify(rep)["exit_code"] == 1
 
 
-# --------------------------------------------------------------------------- C. 原盤の中で優先順により使われないテンプレート
+# --------------------------------------------------------------------------- 原盤の中で優先順により使われないテンプレート
 
 TC = "tokenizer_config.json#chat_template"
 

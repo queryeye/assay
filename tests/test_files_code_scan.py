@@ -1,4 +1,4 @@
-"""同梱の Python の中身の静的な点検 (``kbi.checks.code_scan``、2026-11-29) の単体テスト。
+"""同梱の Python の中身の静的な点検 (``kbi.checks.code_scan``) の単体テスト。
 
 点検は ``ast.parse`` で構文木を読むだけで、実行も import もしない。合成のコードは無害なもの (呼び出しの形を書いた
 だけの文字列で、どこでも実行しない)。取得先は実在しない ``example.invalid``。

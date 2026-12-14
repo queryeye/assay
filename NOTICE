@@ -3,9 +3,34 @@ Copyright 2026 QueryEye Inc.
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 This product includes code derived from, or written to match, third-party software
-licensed under the MIT License. The part concerned and its origin:
+licensed under the MIT License (items 1 to 5 and 7) or the Apache License 2.0 (items 6 and 8).
+The parts concerned and their origins:
 
-1. kbi/core/gguf_layout.py — GGML_TYPES
+1. kbi/core/io_gguf_ext.py — block_affine()
+   The byte layout of the GGUF block-quantized types (positions of d / dmin / scales, the
+   packing of the 6-bit K-quant scales, the Q2_K / Q3_K / Q6_K scale offsets) follows
+   gguf-py (gguf/quants.py, the dequantize_blocks() implementations), and the Q4_K / Q5_K
+   scale unpacking calls gguf.quants.Q4_K.get_scale_min() directly.
+   gguf-py: https://github.com/ggml-org/llama.cpp/tree/master/gguf-py
+   Copyright (c) 2023 Georgi Gerganov
+   MIT License
+
+2. kbi/core/io_gguf_ext.py — llama_permute()
+   Reimplements LlamaModel.permute() of convert_hf_to_gguf.py (the reordering of the
+   rotary pairs in attn_q / attn_k applied when converting Hugging Face weights to GGUF).
+   llama.cpp: https://github.com/ggml-org/llama.cpp
+   Copyright (c) 2023-2024 The ggml authors
+   MIT License
+
+3. kbi/core/io_gguf_ext.py — EXPECTED_STEP_RULE / expected_affine()
+   The expected step of each block type (amax / nmax for the symmetric types with the sign
+   convention of the reference quantizer, (max - min) / levels for the types with a minimum,
+   with the minimum clamped to <= 0 for the K-quants) follows the reference quantizers in
+   ggml-quants.c of llama.cpp (quantize_row_*_ref, make_qx_quants, make_qkx2_quants).
+   No code was copied; the rules were written from reading the reference behaviour.
+   llama.cpp / ggml: Copyright (c) 2023-2024 The ggml authors, MIT License
+
+4. kbi/core/gguf_layout.py — GGML_TYPES
    The table of block sizes and type sizes of the ggml tensor types (constants of the GGUF
    format) has the same values as GGML_QUANT_SIZES in gguf-py (gguf/constants.py); a unit
    test checks that they agree. The header parser itself was written from the GGUF format
@@ -16,7 +41,98 @@ licensed under the MIT License. The part concerned and its origin:
    gguf-py: https://github.com/ggml-org/llama.cpp/tree/master/gguf-py
    Copyright (c) 2023 Georgi Gerganov, MIT License
 
-The MIT License text (applies to the work named above):
+5. kbi/checks/quantformats/exl3.py — codebook_values(), state_windows(), tile_perm(),
+   hadamard(), reconstruct(), embedding_k(), embedding_states(), wht(),
+   decode_embedding_rows(), DERIVED_RULES; tests/_exl3_synth.py
+   The EXL3 decoding (the 3INST / mcg / mul1 codebook constants and formulas, the position
+   of each 16-bit state in a tile's bit ring including the half-integer rates, the
+   tensor-core tile permutation, the 128 x 128 Sylvester Hadamard rotation with the suh /
+   svh vectors, and the padding of dimensions to multiples of 128), the decoding of quantized
+   embedding tables (groups of 256 columns, each a ring of the mul1 codebook with one F16
+   scale, the sign vectors and the 256-point Walsh-Hadamard transform, and the zero padding
+   of the last group), the layout used to
+   compare modules with parts of other full-precision tensors (stacked expert tensors with
+   gate and up as the two halves of gate_up_proj, fused q / k / v weights and their biases
+   split in the same row blocks, and the output layer lm_head tied to the embedding), and
+   the reference decoder used by the tests follow, or are written to match, the exllamav3
+   source tree at tag v1.6.4 (commit da68d57de61781e5b74ad68698ac4caf36408d7a; the copy read
+   was retrieved 2026-10-24, and its files listed below are those of that commit; paths from the
+   root of that tree:
+   exllamav3/exllamav3_ext/quant/codebook.cuh, exllamav3/exllamav3_ext/quant/exl3_dq.cuh,
+   exllamav3/exllamav3_ext/quant/bits_k.cuh, exllamav3/exllamav3_ext/cpu/moe_mul1.cpp,
+   exllamav3/modules/quant/exl3.py, exllamav3/modules/quant/exl3_lib/quantize.py,
+   exllamav3/modules/linear.py, exllamav3/modules/block_sparse_mlp.py,
+   exllamav3/modules/attn.py, exllamav3/architecture/gemma4.py,
+   exllamav3/architecture/qwen3_vl.py, exllamav3/util/hadamard.py,
+   exllamav3/modules/quant/exl3_lib/ngram_codec.py, exllamav3/modules/embedding.py,
+   exllamav3/conversion/ngram.py, tests/testlib/trellis.py,
+   tests/modules/embedding/test_embedding_table.py). They were compared with those files
+   during development (the decoding by running tests/testlib/trellis.py, the decoding of
+   embedding tables by running dequant_rows of ngram_codec.py on the CPU, the other parts by
+   reading the source); the tests of this product keep fixed hashes of the codebooks from that
+   comparison and do not call exllamav3. The tests also keep fixed hashes of decoded
+   embedding tables from that comparison. exllamav3 is not a dependency of this product and
+   is not called.
+   The exllamav3 README describes EXL3 as a variant of QTIP (arXiv:2406.11235).
+   exllamav3: https://github.com/turboderp-org/exllamav3
+   Copyright (c) 2025 Turboderp, MIT License
+
+6. kbi/checks/quantformats/nvfp4.py — STYLES, NVFP4_RULES, CODE_RULE, _derive_scales(),
+   _derive_block_scales(), _codes_match(), nvfp4_requant(); tests/_nvfp4_synth.py — quantize()
+   The re-quantization rules for NVFP4 (how the global scale and the block scales are chosen
+   from the full-precision values, the value put in an all-zero block, the lower and upper
+   limits of the block scales, the E2M1 rounding and the handling of -0, whether the codes are
+   made by dividing by the scale or by multiplying by its reciprocal, and the tensor names and
+   layout of the two storage styles), and the reference quantizer used by the tests, follow the
+   behaviour of two quantizers, NVIDIA Model Optimizer (modelopt) and compressed-tensors
+   (the candidate stored_global, which keeps the stored global scale, is our own addition).
+   No code was copied; the rules were written from reading the source code of both projects
+   together with the published descriptions of the format, and checked against the bytes of
+   published NVFP4 files. Neither project is a dependency of this product or is called.
+   The rules were matched to the behaviour of the source code at these versions:
+   compressed-tensors at commit a09d5e83627f7a0fea3a0b11e63b9398bcbd18d1 (2026-12-01) and
+   NVIDIA Model Optimizer at commit 8667e5dff0629dc0e7546e4ef73d416c2ffe4d46 (2026-12-04);
+   the variant that divides by the scale (rules ending in :div) is kept for modelopt because
+   published files made by other versions match it. That fused projections share one
+   global scale (the rules group_amax) was found in the bytes of published files (gate /
+   up) and is described in the documentation of llm-compressor
+   (https://github.com/vllm-project/llm-compressor; q / k / v and gate / up) at commit
+   258560ba1a598d9e2bb6f6dcaedd46adea8b6d4c (2026-12-01); no code of it was copied, and it
+   is not a dependency of this product either and is not called.
+   NVIDIA Model Optimizer: https://github.com/NVIDIA/Model-Optimizer
+   Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+   Apache License 2.0
+   compressed-tensors: https://github.com/vllm-project/compressed-tensors
+   Copyright contributors to the vLLM project
+   Apache License 2.0
+   The text of the Apache License 2.0 is in LICENSE.
+
+7. kbi/checks/files.py — HF_GGUF_CONFIG_MAP, _gemma4_full_attention_value(),
+   _gemma4_expectations(), _glm5next_expectations(), _raon1_expectations(),
+   _lfm3_expectations(), GGUF_MTP_BLOCK_COUNT_ARCHS, GGUF_DRAFT_ARCHS, GGUF_NON_MODEL_TYPES
+   The correspondence between config.json keys and the GGUF metadata keys, the values expected
+   for the gemma4, glm5-next, raon1 and lfm3 architectures, the architectures whose MTP layers
+   are added to block_count, the draft-model architectures converted from their own config,
+   and the general.type values of GGUF files that are not a language model are written to match
+   the GGUF converter of llama.cpp (convert_hf_to_gguf.py; conversion/gemma.py,
+   conversion/glm.py, conversion/qwen.py, conversion/raon1_mini.py and conversion/lfm3.py) and
+   the GGUFType constants of gguf-py, as read on the master branch on 2026-11-28 and
+   2026-11-29.
+   llama.cpp: https://github.com/ggml-org/llama.cpp
+   Copyright (c) 2023-2024 The ggml authors
+   MIT License
+
+8. kbi/core/safetensors_layout.py — MAX_HEADER_BYTES, DTYPE_BITS
+   The limit on the header length (100,000,000 bytes) and the table of bits per element of
+   each dtype have the same values as MAX_HEADER_SIZE and Dtype::bitsize in tensor.rs of
+   safetensors, read on 2026-11-29; the layout rules that the check compares files with (no
+   gaps or overlaps between tensors, sizes matching the dtype and shape, no trailing bytes)
+   follow the validation in the same file. The reader is written in Python and does not use
+   the safetensors package.
+   safetensors: https://github.com/huggingface/safetensors
+   Apache License 2.0
+
+The MIT License text (applies to the works named in items 1 to 5 and 7):
 
   Permission is hereby granted, free of charge, to any person obtaining a copy
   of this software and associated documentation files (the "Software"), to deal
@@ -45,11 +161,18 @@ Required:
   picklescan 1.0.5   Classifier: License :: OSI Approved :: MIT License
 
 Optional (extras):
-  gguf 0.19.0        [gguf]  Classifier: License :: OSI Approved :: MIT License
-  torch 2.14.1       [torch] License-Expression: Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND
-                             BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND MIT
-  modelscan 0.8.8    [scan]  License: Apache-2.0; Classifier: License :: OSI Approved :: Apache Software License
-  PyYAML 6.0.3       [yaml]  License: MIT; Classifier: License :: OSI Approved :: MIT License
+  gguf 0.19.0        [gguf, run]   Classifier: License :: OSI Approved :: MIT License
+  torch 2.14.1       [torch, hf]   License-Expression: Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND
+                                   BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND MIT
+  jinja2 3.1.6       [hf, run]     Classifier: License :: OSI Approved :: BSD License (read on 2026-12-08)
+  modelscan 0.8.8    [scan]        License: Apache-2.0; Classifier: License :: OSI Approved :: Apache Software License
+  PyYAML 6.0.3       [yaml]        License: MIT; Classifier: License :: OSI Approved :: MIT License
+
+Optional (extras for the quant and behavior checks; license values as recorded when these
+dependencies were chosen, not re-read from the package metadata for this release):
+  transformers 5.23.0      [hf]       License: Apache 2.0 License
+  accelerate 1.16.0        [hf]       License: Apache; Classifier: License :: OSI Approved :: Apache Software License
+  llama-cpp-python 0.3.37  [run]      MIT (not re-read from the package metadata)
 
 Tests only:
   pytest 9.2.0       [test]  License-Expression: MIT
@@ -58,10 +181,14 @@ Tests only:
 The tutorial downloads HuggingFaceTB/SmolLM2-135M-Instruct (Apache-2.0) at a fixed commit; the
 model is not bundled.
 
+The test data tests/data/kquant_blocks.npz holds blocks of the K-quant types (Q2_K, Q3_K,
+Q4_K, Q5_K, Q6_K) made by quantizing randomly generated synthetic weights with llama.cpp
+(through llama_model_quantize of llama-cpp-python 0.3.37, on 2026-11-18), together with the
+synthetic weights they were made from; it contains no weights of any real model.
+
 Report determinism and the declare-then-verify approach are concepts taken from Kestrom
 (CAPH TECH Inc., https://github.com/CAPHTECH/kestrom); no Kestrom code is included or was
-consulted. See
-"License and origins" in README.md.
+consulted. See "License and origins" in README.md.
 
 The GGUF structure check (kbi/core/gguf_layout.py) and the chat template markers
 (kbi/checks/template_markers.py) were motivated by Malspark's report on malicious GGUF models on

@@ -7,7 +7,7 @@
 実際にコンテナを起動する確認は ``ASSAY_DOCKER_TEST=1`` (と ``ASSAY_DOCKER_IMAGE``。既定 assay-local) を
 付けたときだけ走る (既定では skip)。イメージは先に ``docker build -t assay-local .`` で組み立てておく。
 
-スクリプトは公開側では ``scripts/assay-docker``、開発用のリポジトリでは ``public/scripts/assay-docker`` にある。
+スクリプトはリポジトリの根の ``scripts/assay-docker``。無ければ飛ばす。
 """
 import json
 import os
@@ -20,17 +20,12 @@ import pytest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def _script():
-    for p in (os.path.join(ROOT, "scripts", "assay-docker"), os.path.join(ROOT, "public", "scripts", "assay-docker")):
-        if os.path.exists(p):
-            return p
-    return None
-
-
-SCRIPT = _script()
+SCRIPT = os.path.join(ROOT, "scripts", "assay-docker")
+if not os.path.exists(SCRIPT):
+    SCRIPT = None
 BASH = shutil.which("bash")
 pytestmark = pytest.mark.skipif(SCRIPT is None or BASH is None or os.name != "posix",
-                                reason="scripts/assay-docker か bash が無い (POSIX の環境だけで確かめる)")
+                                reason="scripts/assay-docker or bash is missing (checked on POSIX only)")
 
 REQUIRED = ["--rm", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only"]
 
@@ -178,7 +173,7 @@ def test_without_out_nothing_is_writable(tmp_path):
 
 DOCKER_TEST = os.environ.get("ASSAY_DOCKER_TEST") == "1"
 needs_docker = pytest.mark.skipif(not DOCKER_TEST or shutil.which(os.environ.get("ASSAY_DOCKER", "docker")) is None,
-                                  reason="コンテナを起動する確認 (ASSAY_DOCKER_TEST=1 で有効化。イメージは先に組み立てる)")
+                                  reason="starts a container (enable with ASSAY_DOCKER_TEST=1; build the image first)")
 
 
 def _live(args):

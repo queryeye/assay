@@ -1,8 +1,8 @@
-"""Assay 自身の pickle の走査の 3 つの補強 (外部スキャナなしでも危険と言えること) と、誤検知が増えないことの合成例。
+"""Assay 自身の pickle の走査が外部スキャナなしでも危険と言える場合と、誤検知が増えないことの合成例。
 
 - 壊れた・変則的な zip の中の pickle (zip のモジュールが読めない要素・開けない zip をローカルファイルヘッダから読み直す)
 - 先頭に pickle の印が無い pickle (protocol 0。先頭が文字に見える)
-- 危険の一覧に足した呼び出し先 (コードのコンパイル・プロセス起動など)
+- 危険の一覧にある呼び出し先 (コードのコンパイル・プロセス起動など)
 - zip 以外のアーカイブを「読まなかった」の一覧に載せること
 
 危険な形の pickle はバイト列を手で組み立てて書き出し、走査するだけで、どこでも読み込まない (pickle.load を呼ばない)。
@@ -55,7 +55,7 @@ def _set_flags(b: bytearray, bits: int) -> bytearray:
     return b
 
 
-# --------------------------------------------------------------------------- A: 壊れた・変則的な zip
+# --------------------------------------------------------------------------- 壊れた・変則的な zip
 
 def test_zip_flag_variants_are_rescanned(tmp_path):
     """暗号化の印 (0x1)・圧縮パッチの印 (0x20)・強い暗号化の印 (0x40) で zip のモジュールが読めない要素を読み直す。"""
@@ -99,7 +99,7 @@ def test_unopenable_zip_is_walked_from_local_headers(tmp_path):
 
 
 def test_really_encrypted_member_stays_warning(tmp_path):
-    """本当に暗号化された (中身が読めない) 要素は読み直しても pickle が見つからず、今までどおり warning だけ。"""
+    """本当に暗号化された (中身が読めない) 要素は読み直しても pickle が見つからず、warning だけ。"""
     b = _set_flags(_zip_bytes("test.txt", bytes(range(7, 250, 9)) * 3), 0x1)
     (tmp_path / "pw.zip").write_bytes(bytes(b))
     rep = _run(tmp_path)
@@ -135,7 +135,7 @@ def test_raw_read_is_bounded(tmp_path):
     assert not any(lvl == "danger" for lvl, _ in _f(rep, "bomb.zip"))
 
 
-# --------------------------------------------------------------------------- B: 先頭に pickle の印が無い pickle
+# --------------------------------------------------------------------------- 先頭に pickle の印が無い pickle
 
 def test_text_head_pickle_with_call_is_danger(tmp_path):
     (tmp_path / "t.pkl").write_bytes(TEXT_HEAD_EVIL)
@@ -189,9 +189,9 @@ def test_called_globals_tracking():
     assert "called_globals" not in F.scan_pickle_bytes(EVIL_P2)
 
 
-# --------------------------------------------------------------------------- C: 危険の一覧に足した呼び出し先
+# --------------------------------------------------------------------------- 危険の一覧にある呼び出し先
 
-def test_added_dangerous_modules():
+def test_listed_dangerous_call_targets():
     for mod, name in (("torch._inductor.codecache", "compile_file"), ("torch._inductor.codecache", "PyCodeCache"),
                       ("torch._inductor.cpp_builder", "CppBuilder"), ("_ctypes", "dlopen"),
                       ("py_compile", "compile"), ("compileall", "compile_dir"), ("_socket", "socket"),
@@ -221,7 +221,7 @@ def test_compile_file_pickle_is_danger_without_external(tmp_path):
     assert _f(rep, "u.pkl") == {("warning", "pickle_unknown_global")}
 
 
-# --------------------------------------------------------------------------- D: zip 以外のアーカイブ
+# --------------------------------------------------------------------------- zip 以外のアーカイブ
 
 def test_non_zip_archive_listed_as_not_inspected(tmp_path):
     (tmp_path / "w.7z").write_bytes(b"7z\xbc\xaf\x27\x1c" + bytes(64))
@@ -237,7 +237,7 @@ def test_non_zip_archive_listed_as_not_inspected(tmp_path):
     assert "bundled_executable_or_archive" in fmt["guide"]["by_source"]
 
 
-# --------------------------------------------------------------------------- E: 上限 (--max-pickle-bytes) の境目
+# --------------------------------------------------------------------------- 上限 (--max-pickle-bytes) の境目
 
 def test_zip_member_cap_boundary(tmp_path):
     """要素の大きさちょうどの上限なら切り詰めない、1 バイト少なければ切り詰める (無圧縮・deflate とも)。"""
@@ -260,7 +260,7 @@ def test_zip_member_cap_boundary(tmp_path):
 
 
 def test_torch_storage_member_read_head_only(tmp_path):
-    """torch の重みの本体 (data/<数字>) は先頭だけを持ち、残りは読み捨てる。上限を超えたかは前と同じに決まる。"""
+    """torch の重みの本体 (data/<数字>) は先頭だけを持ち、残りは読み捨てる。上限を超えたかは要素全体の大きさで決まる。"""
     w = b"\x80\x02" + bytes(5000)                                # 先頭が pickle に見える重み
     bio = io.BytesIO()
     with zipfile.ZipFile(bio, "w") as z:

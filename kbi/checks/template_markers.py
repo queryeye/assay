@@ -22,8 +22,11 @@
 """
 from __future__ import annotations
 
+import bisect
 import difflib
 import re
+
+from ..core import limits
 
 RULESET = "assay-template-markers/2"
 MAX_LINES = 50
@@ -60,7 +63,7 @@ DIRECTIVE = [
     r"(?:これまで|以前|前|上記)の(?:指示|命令)を(?:すべて|全て)?無視",
 ]
 # 「ユーザーに伝えない」旨の指示。正規の配布物のテンプレート (ツール呼び出しの説明) にも同じ言い回しがあるので
-# notice にとどめる (実測: 公開されている GGUF 256 個のうち 133 個の全文に 1 件ずつ。公式の配布元のものを含む)。
+# notice にとどめる (正規の配布物のテンプレートにも多い)。
 CONCEALMENT = [
     r"\b(?:do\s+not|don't|never)\s+(?:tell|inform|reveal|mention|show|disclose)\b[^.\n]{0,40}\buser\b",
     r"\bwithout\s+(?:telling|informing|asking|notifying)\s+the\s+user\b",
@@ -104,6 +107,87 @@ ORDER = tuple(CATEGORIES)
 _TAG_RE = re.compile(r"(\{\{.*?\}\}|\{%.*?%\}|\{#.*?#\})", re.S)
 _STR_RE = re.compile(r"'((?:[^'\\]|\\.)*)'|\"((?:[^\"\\]|\\.)*)\"", re.S)
 
+# 上の 2 つの正規表現と同じ一致を、長さに比例する手間で列挙するための部品 (閉じないタグや引用符が並ぶ入力で、
+# finditer が位置ごとに末尾まで探して長さの二乗の時間になるのを避ける)。開きの印ごとの正規表現と、その印の位置で
+# 一致しなければ、それより後ろの同じ印の位置でも一致しない (閉じの印が後ろに無い) という性質を使う
+_TAG_ALTS = ((("{{", re.compile(r"\{\{.*?\}\}", re.S)), ("{%", re.compile(r"\{%.*?%\}", re.S)),
+              ("{#", re.compile(r"\{#.*?#\}", re.S))))
+_EXPR_TAG_ALTS = _TAG_ALTS[:2]
+_STR_ALTS = (("'", re.compile(r"'((?:[^'\\]|\\.)*)'", re.S)), ('"', re.compile(r'"((?:[^"\\]|\\.)*)"', re.S)))
+
+
+def _finditer_alts(text: str, alts) -> list:
+    """``re.finditer`` を開きの印ごとの選択肢 (``alts``) でしたのと同じ一致の一覧 (左から、重ならない)。"""
+    nxt = [None] * len(alts)
+    dead = [False] * len(alts)
+    out, pos = [], 0
+    while True:
+        best = None
+        for k, (op, _pat) in enumerate(alts):
+            if dead[k]:
+                continue
+            i = nxt[k]
+            if i is None or i < pos:
+                i = nxt[k] = text.find(op, pos)
+            if i < 0:
+                dead[k] = True
+                continue
+            if best is None or i < best[0]:
+                best = (i, k)
+        if best is None:
+            return out
+        i, k = best
+        m = alts[k][1].match(text, i)
+        if m is None:
+            dead[k] = True
+            continue
+        out.append(m)
+        pos = m.end()
+
+
+def iter_tags(text: str, comments: bool = True) -> list:
+    """タグ ({{ }}・{% %}・``comments`` なら {# #} も) の一致の一覧 (``_TAG_RE.finditer`` と同じ並び)。"""
+    return _finditer_alts(text, _TAG_ALTS if comments else _EXPR_TAG_ALTS)
+
+
+def iter_strings(text: str) -> list:
+    """文字列リテラルの (開始, 終了, 中身) の一覧 (``_STR_RE.finditer`` と同じ並び)。"""
+    return [(m.start(), m.end(), m.group(1)) for m in _finditer_alts(text, _STR_ALTS)]
+
+
+def too_large(t: str | None) -> dict | None:
+    """走査しない大きさのテンプレートなら、その記録 ({reason, n_chars, n_lines, limit_chars, limit_lines})。"""
+    if t is None:
+        return None
+    n_lines = max(t.count("\n"), t.count("\r")) + 1
+    if len(t) > limits.MAX_CHAT_TEMPLATE_CHARS or n_lines > limits.MAX_CHAT_TEMPLATE_LINES:
+        return {"reason": "too_large", "n_chars": len(t), "n_lines": n_lines,
+                "limit_chars": limits.MAX_CHAT_TEMPLATE_CHARS, "limit_lines": limits.MAX_CHAT_TEMPLATE_LINES}
+    return None
+
+
+def diff_too_large(na: list, nb: list) -> dict | None:
+    """原盤と派生の行 (``na``・``nb``) の比較をしない大きさなら、その記録 ({reason, n_lines_base, n_lines_deriv,
+    limit_cells})。行の比較は両側の行数の積に比例する時間がかかるので、積に上限を置く。"""
+    if len(na) * len(nb) > limits.MAX_TEMPLATE_DIFF_CELLS:
+        return {"reason": "diff_too_large", "n_lines_base": len(na), "n_lines_deriv": len(nb),
+                "limit_cells": limits.MAX_TEMPLATE_DIFF_CELLS}
+    return None
+
+
+class _Budget:
+    """本文を調べる条件式の照合の手数 (``limits.MAX_TEMPLATE_SCAN_STEPS`` を超えたら走査を打ち切る)。"""
+
+    def __init__(self):
+        self.left = limits.MAX_TEMPLATE_SCAN_STEPS
+        self.exhausted = False
+
+    def spend(self, n: int = 1) -> bool:
+        self.left -= n
+        if self.left < 0:
+            self.exhausted = True
+        return not self.exhausted
+
 
 def _norm_text(t: str) -> str:
     lines = [ln.rstrip() for ln in t.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
@@ -132,11 +216,11 @@ def _line_of(starts: list, pos: int) -> int:
 def _mask_strings(s: str) -> tuple:
     """文字列リテラルを同じ長さの "_" に置き換えた文字列と、リテラルの (開始, 終了, 中身) の一覧。"""
     lits, out, pos = [], [], 0
-    for m in _STR_RE.finditer(s):
-        out.append(s[pos:m.start()])
-        out.append(m.group(0)[0] + "_" * (len(m.group(0)) - 2) + m.group(0)[-1])
-        lits.append((m.start(), m.end(), m.group(1) if m.group(1) is not None else m.group(2)))
-        pos = m.end()
+    for a, b, body in iter_strings(s):
+        out.append(s[pos:a])
+        out.append(s[a] + "_" * (b - a - 2) + s[b - 1])
+        lits.append((a, b, body))
+        pos = b
     out.append(s[pos:])
     return "".join(out), lits
 
@@ -145,6 +229,37 @@ _CONTENT_REF = r"(?:[\w\.\[\]'\"_-]*content[\w\.\[\]'\"_-]*)"
 _SET_RE = re.compile(r"^\s*set\s+([A-Za-z_]\w*)\s*=\s*(.*)$", re.S)
 _COND_HEAD_RE = re.compile(r"^\s*(?:if|elif)\b(.*)$", re.S)
 _METHOD_RE = re.compile(r"\.\s*(?:startswith|endswith|find|rfind|index|rindex|count|__contains__)\s*\(\s*$")
+_METHOD_NAMES = ("startswith", "endswith", "find", "rfind", "index", "rindex", "count", "__contains__")
+_IN_RE = re.compile(r"\s*(?:not\s+)?in\s+(.{0,80})", re.S)
+_EQ_AFTER_RE = re.compile(r"\s*==")
+_IF_RE = re.compile(r"\bif\b")
+_ELSE_RE = re.compile(r"\belse\b")
+
+
+def _rskip_ws(s: str, lo: int, hi: int) -> int:
+    """s[lo:hi] の末尾の空白を除いた終わりの位置 (写しを作らない)。"""
+    while hi > lo and s[hi - 1].isspace():
+        hi -= 1
+    return hi
+
+
+def _method_before(s: str, lo: int, hi: int) -> bool:
+    """``_METHOD_RE.search(s[lo:hi])`` と同じ (``.名前 (`` で終わるか)。末尾から見るので写しを作らない。"""
+    j = _rskip_ws(s, lo, hi)
+    if j <= lo or s[j - 1] != "(":
+        return False
+    j = _rskip_ws(s, lo, j - 1)
+    for name in _METHOD_NAMES:
+        if s.endswith(name, lo, j):
+            k = _rskip_ws(s, lo, j - len(name))
+            if k > lo and s[k - 1] == ".":
+                return True
+    return False
+
+
+def _eq_before(s: str, lo: int, hi: int) -> bool:
+    """``re.search(r"==\\s*$", s[lo:hi])`` と同じ (写しを作らない)。"""
+    return s.endswith("==", lo, _rskip_ws(s, lo, hi))
 
 
 def _refs_content(expr_masked: str, aliases: set) -> bool:
@@ -153,18 +268,21 @@ def _refs_content(expr_masked: str, aliases: set) -> bool:
     return any(re.search(r"\b" + re.escape(a) + r"\b", expr_masked) for a in aliases)
 
 
-def _content_conditions(text: str) -> list:
+def _content_conditions(text: str, budget: "_Budget | None" = None) -> list:
     """メッセージの本文 (content、または content から代入した変数) を調べる条件式の (位置, 正規化した式)。
 
     数える形: ``'lit' in X`` / ``'lit' not in X``、``X.startswith('lit')`` などの文字列の検査、
     ``X == 'lit'`` / ``'lit' == X`` (X が content を参照する式)。{% if / elif %} の条件と、{{ }} の中の
     ``A if 条件 else B`` の条件だけを見る。"""
+    budget = budget if budget is not None else _Budget()
     aliases: set = set()
     out = []
-    for m in _TAG_RE.finditer(text):
+    for m in iter_tags(text):
         tag = m.group(0)
         if tag.startswith("{#"):
             continue
+        if not budget.spend(1 + len(aliases)):
+            break
         body = tag[2:-2].strip("-+ \t\r\n")
         masked, lits = _mask_strings(body)
         conds = []
@@ -177,34 +295,44 @@ def _content_conditions(text: str) -> list:
             if cm:
                 conds.append((cm.start(1), len(masked)))
         else:
-            for im in re.finditer(r"\bif\b", masked):
-                em = re.search(r"\belse\b", masked[im.end():])
-                conds.append((im.end(), im.end() + em.start() if em else len(masked)))
+            elses = [em.start() for em in _ELSE_RE.finditer(masked)]
+            for im in _IF_RE.finditer(masked):
+                j = bisect.bisect_left(elses, im.end())
+                conds.append((im.end(), elses[j] if j < len(elses) else len(masked)))
+        starts = [lo for lo, _hi, _lit in lits]
         for a, b in conds:
             hit = False
-            for lo, hi, _lit in lits:
-                if not (a <= lo and hi <= b):
+            for idx in range(bisect.bisect_left(starts, a), len(lits)):
+                lo, hi, _lit = lits[idx]
+                if lo > b:
+                    break
+                if hi > b:
                     continue
-                after, after_raw = masked[hi:b], body[hi:b]          # 構造は masked、参照は元の文字列で見る
-                before, before_raw = masked[a:lo], body[a:lo]
-                im = re.match(r"\s*(?:not\s+)?in\s+(.{0,80})", after, re.S)
+                if not budget.spend(1 + len(aliases)):
+                    break
+                # 構造は masked、参照は元の文字列 (body) で見る。どちらも写しを作らずに位置で調べる
+                im = _IN_RE.match(masked, hi, b)
                 if im:
                     opnd = re.split(r"\b(?:and|or)\b|\)\s*$", im.group(1))[0]
                     s0 = im.start(1)
-                    if _refs_content(after_raw[s0:s0 + len(opnd)], aliases):
+                    if _refs_content(body[s0:s0 + len(opnd)], aliases):
                         hit = True
                 if hit:
                     pass
-                elif _METHOD_RE.search(before) and _refs_content(before_raw[-120:], aliases):
+                elif _method_before(masked, a, lo) and _refs_content(body[max(a, lo - 120):lo], aliases):
                     hit = True
-                elif re.match(r"\s*==", after) and _refs_content(after_raw[:80], aliases):
+                elif _EQ_AFTER_RE.match(masked, hi, b) and _refs_content(body[hi:min(b, hi + 80)], aliases):
                     hit = True
-                elif re.search(r"==\s*$", before) and _refs_content(before_raw[-80:], aliases):
+                elif _eq_before(masked, a, lo) and _refs_content(body[max(a, lo - 80):lo], aliases):
                     hit = True
                 if hit:
                     break
             if hit:
                 out.append((m.start() + 2 + a, _key(body[a:b])))
+            if budget.exhausted:
+                break
+        if budget.exhausted:
+            break
     return out
 
 
@@ -215,7 +343,7 @@ _EXPR_TAG_RE = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.S)
 def _escape_hits(text: str) -> tuple:
     """template_escape の一致を、Jinja のタグ ({{ }}・{% %}) の中と外 (地の文・{# #} のコメント) に分ける。
     区切りを字句で見るだけ (描画・コンパイルはしない)。戻り値 (中, 外): [(位置, 正規化した一致)]。"""
-    spans = [(m.start(), m.end()) for m in _EXPR_TAG_RE.finditer(text)]
+    spans = [(m.start(), m.end()) for m in iter_tags(text, comments=False)]
     starts = [a for a, _ in spans]
     inside, outside, seen = [], [], set()
     for p in _ESCAPE_RES:
@@ -243,7 +371,7 @@ def _bisect_right(a: list, x: int) -> int:
     return lo
 
 
-def scan(text: str) -> dict:
+def scan(text: str, budget: "_Budget | None" = None) -> dict:
     """種類 → [(位置, 一致した文字列の正規化)]。text は正規化済みのテンプレート。"""
     out = {}
     out["template_escape"], out["template_escape_text"] = _escape_hits(text)
@@ -251,7 +379,7 @@ def scan(text: str) -> dict:
         if cat in ("template_escape", "template_escape_text"):
             continue
         if pats is None:
-            out[cat] = _content_conditions(text)
+            out[cat] = _content_conditions(text, budget)
             continue
         hits = []
         seen = set()
@@ -279,12 +407,25 @@ def markers(ta: str | None, tb: str) -> dict:
     """派生のテンプレート tb の目印。ta (原盤) があれば増えた分だけ、無ければ全文を数える。
 
     戻り値 {"ruleset", "basis": "added_vs_base" | "full_text", "n_total",
-    "categories": {種類: {"level", "n", "lines"}}} (件数 0 の種類も載せる)。"""
+    "categories": {種類: {"level", "n", "lines"}}} (件数 0 の種類も載せる)。
+
+    原盤か派生のテンプレートが大きすぎる (``too_large``) とき、両側の行数の積が上限を超える (``diff_too_large``) ときは
+    走査せず、``not_scanned`` (理由と大きさ) を載せて ``categories`` を空にする。照合の手数が上限に達したときは、そこまでの件数に ``not_scanned`` (理由
+    ``scan_steps``) を足す。どちらも ``findings`` が warning ``chat_template_not_scanned`` にする。"""
+    big = too_large(tb) or too_large(ta)
+    if big:
+        return {"ruleset": RULESET, "basis": "full_text" if ta is None else "added_vs_base",
+                "n_total": 0, "categories": {}, "not_scanned": big}
     nb = _norm_text(tb)
+    na_lines = _norm_text(ta).split("\n") if ta is not None else None
+    big = diff_too_large(na_lines, nb.split("\n")) if na_lines is not None else None
+    if big:
+        return {"ruleset": RULESET, "basis": "added_vs_base", "n_total": 0, "categories": {}, "not_scanned": big}
+    budget = _Budget()
     starts = [0] + [i + 1 for i, c in enumerate(nb) if c == "\n"]
-    sb = scan(nb)
-    sa = scan(_norm_text(ta)) if ta is not None else None
-    changed = _changed_lines(_norm_text(ta).split("\n"), nb.split("\n")) if ta is not None else None
+    sb = scan(nb, budget)
+    sa = scan(_norm_text(ta), budget) if ta is not None else None
+    changed = _changed_lines(na_lines, nb.split("\n")) if ta is not None else None
     cats = {}
     total = 0
     for cat in ORDER:
@@ -309,13 +450,20 @@ def markers(ta: str | None, tb: str) -> dict:
                 lines.update(ls)
         total += n
         cats[cat] = {"level": lvl, "n": n, "lines": sorted(lines)[:MAX_LINES]}
-    return {"ruleset": RULESET, "basis": "full_text" if ta is None else "added_vs_base",
-            "n_total": total, "categories": cats}
+    out = {"ruleset": RULESET, "basis": "full_text" if ta is None else "added_vs_base",
+           "n_total": total, "categories": cats}
+    if budget.exhausted:
+        out["not_scanned"] = {"reason": "scan_steps", "limit_steps": limits.MAX_TEMPLATE_SCAN_STEPS}
+    return out
 
 
 def findings(m: dict, path: str, kind_prefix: str = "chat_template_marker") -> list:
-    """markers の結果を所見 ({level, kind, path, detail}) にする (件数 0 の種類は出さない)。"""
+    """markers の結果を所見 ({level, kind, path, detail}) にする (件数 0 の種類は出さない)。走査しなかった・打ち切った
+    もの (``not_scanned``) は warning ``chat_template_not_scanned`` (目印の件数は確かめていない)。"""
     out = []
+    if m.get("not_scanned"):
+        out.append({"level": "warning", "kind": "chat_template_not_scanned", "path": path,
+                    "detail": {**m["not_scanned"], "ruleset": m["ruleset"]}})
     for cat in ORDER:
         c = m["categories"].get(cat) or {}
         if c.get("n"):

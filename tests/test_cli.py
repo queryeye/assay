@@ -25,7 +25,7 @@ AVAIL = set(cli.available_subcommands())
 
 def _needs(*subs):
     return pytest.mark.skipif(not set(subs) <= AVAIL,
-                              reason="この配布物に含まれないサブコマンド: " + ", ".join(sorted(set(subs) - AVAIL)))
+                              reason="subcommands not in this distribution: " + ", ".join(sorted(set(subs) - AVAIL)))
 TEMPLATE = "{% for m in messages %}<|{{ m['role'] }}|>{{ m['content'] }}\n{% endfor %}"
 
 
@@ -196,7 +196,7 @@ def test_report_command(pair, tmp_path, capsys):
     assert os.path.exists(str(tmp_path / "rep" / "all.md"))
     m = json.load(open(out))
     assert m["schema"] == reporting.MERGE_SCHEMA_ID
-    # 実施していない検査は、登録した検査の単位のうち files・shape 以外 (files・shape だけの版では空)
+    # 実施していない検査は、登録した検査の単位のうち files・shape 以外 (登録した検査が files・shape だけなら空)
     assert {x["check"] for x in m["results"]["not_run"]} == set(reporting.CHECK_GROUPS) - {"files", "shape"}
     # 必須の検査が無ければ 3
     assert cli.main(["report", sj, "-o", out, "--require", "files", "shape"]) == 3
@@ -209,3 +209,25 @@ def test_report_command(pair, tmp_path, capsys):
     assert cli.main(["report", sj, sj, "-o", out]) == 2
     # runinfo は入力にできない
     assert cli.main(["report", str(tmp_path / "shape.runinfo.json"), "-o", out]) == 2
+
+
+def test_traceback_env_keeps_exit_code_4(monkeypatch, capsys):
+    """想定外の失敗は終了コード 4。環境変数 KBI_TRACEBACK=1 ではトレースバックも標準エラーに出し、終了コードは 4 のまま。"""
+    def boom(a, argv):
+        raise RuntimeError("boom")
+    real = cli.build_parser
+
+    def patched(*a, **k):
+        ap = real(*a, **k)
+        ap._subparsers._group_actions[0].choices["report"].set_defaults(fn=boom)
+        return ap
+    monkeypatch.setattr(cli, "build_parser", patched)
+    argv = ["report", "r.json", "-o", "o.json"]
+    monkeypatch.delenv("KBI_TRACEBACK", raising=False)
+    assert cli.main(argv) == 4
+    err = capsys.readouterr().err
+    assert "RuntimeError: boom" in err and "Traceback" not in err
+    monkeypatch.setenv("KBI_TRACEBACK", "1")
+    assert cli.main(argv) == 4
+    err = capsys.readouterr().err
+    assert "Traceback (most recent call last)" in err and err.rstrip().endswith("RuntimeError: boom")

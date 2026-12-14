@@ -19,7 +19,7 @@ except ImportError:                       # pragma: no cover
     gguf = None
     HAVE_GGUF = False
 
-needs_gguf = pytest.mark.skipif(not HAVE_GGUF, reason="gguf パッケージが無い")
+needs_gguf = pytest.mark.skipif(not HAVE_GGUF, reason="the gguf package is not installed")
 
 
 # --------------------------------------------------------------------------- gguf_layout (gguf なし)

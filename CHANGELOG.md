@@ -1,0 +1,101 @@
+# Changelog
+
+This file is in English only.
+
+## 0.2.0 (2026-12-14)
+
+### Added
+
+- `assay quant static FULL QUANT`: compares a quantized version with the full-precision version it was made from,
+  tensor by tensor, without running the model. Formats: GGUF (Q8_0, Q4_0, Q5_0, Q4_1, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K,
+  Q6_K, and F32 / BF16 / F16 / F64 tensors as unquantized), FP8 (F8_E4M3 / F8_E5M2, and U8 / I8 with
+  `quant_method` `fp8`), NVFP4 (two storage styles) and EXL3 (exllamav3) in safetensors.
+- `assay quant cross FULL QUANT`: runs a full-precision version and its quantized version on the bundled prompts and
+  compares their next-token distributions and greedy outputs. Backends: `gguf` (llama-cpp-python on the CPU, the
+  default) and `hf` (transformers, safetensors folders).
+- `assay behavior BASE DERIV`: runs a base and a derivative (both at full precision) on the bundled prompts and
+  compares their next-token distributions and greedy outputs, and lists tokens whose probability rose consistently.
+- `assay report` merges the reports of the new checks, and `--require` accepts them (`quantstatic`, `quantcross`,
+  `behavior`).
+- New optional dependencies (extras): `hf` (torch, transformers, jinja2, accelerate) and `run` (llama-cpp-python,
+  jinja2, gguf). The `gguf` extra is also used for `.gguf` input to `assay quant static`, and the `torch` extra for
+  `assay quant static --spectral-device`.
+- `assay quant static` has a memory guard, on by default: before reading a tensor it estimates the memory needed from
+  the number of elements, and a tensor that does not fit 80% of the memory available at that moment (divided by
+  `--workers`) is skipped without reading it. Skipped tensors are not checked: they are listed on screen, in
+  `results.skipped_memory` and in the verdict notes, count as unsupported and keep the run from being a pass. An
+  explicit `--max-tensor-elements` replaces the guard; `--no-memory-guard` turns it off. When nothing is skipped the
+  report is the same as without the guard. Where the available memory cannot be read (in practice, outside Linux),
+  the guard does nothing and says so on the screen and in `<report name>.runinfo.json`; the report does not change.
+- `assay quant static` and `assay quant cross` write their progress to `<-o path>.partial.jsonl` (one line per
+  tensor or prompt, flushed each time, so it survives the process being killed). When stopped with SIGTERM or Ctrl-C,
+  or when the check fails part way, they write `<-o path>.partial.json`, marked `"status": "incomplete"` with no
+  verdict, and do not write the report. Both files are removed when the run completes.
+- `assay quant cross` adds a verdict note and a screen warning (English and Japanese) when the full-precision side's
+  top-1 token differs between its greedy generation and the teacher-forced pass (`teacher_forcing_self_mismatch`),
+  with the count, the share of positions and how to read it.
+- `assay quant static --names`: when no name matches, the check stops with exit code 2, says so and lists close
+  names (including units cut out of bundled tensors, such as `<name>[13, 0:512]`, and the full-precision name for a
+  quantized-side name). Names that partly do not match are listed on screen with suggestions
+  (`results.mapping.selected_but_not_matched_suggestions`).
+- `assay quant cross --backend gguf`: when `LLAMA_CPP_LIB_PATH` is set, Assay calls
+  `ggml_backend_load_all_from_path` of the `libggml` in that folder (if it has that function) before llama-cpp-python
+  is loaded (the outcome is in `<report name>.runinfo.json`). With one pair of versions on Linux (llama-cpp-python
+  0.3.38 and one newer llama.cpp build), setting only this variable made a model load that 0.3.38 could not read with
+  its own library; other pairs may need more, such as `LD_LIBRARY_PATH`. This is outside what Assay tests. Without
+  the variable nothing changes.
+- `assay quant static` prints a one-line note when a file looks like one part of a split GGUF
+  (`-00001-of-00003.gguf`): only the given file is read.
+
+### Changed
+
+- The README (English and Japanese) was rewritten to cover the new commands.
+- When an optional dependency is missing, the one-line message suggests `pip install '.[extra]'` (install from the
+  repository).
+- Reports carry `kbi_version` `0.2.0`.
+- The merged report lists the new checks under `results.not_run` when their reports are not given.
+- `assay files --max-pickle-bytes` defaults to 256MiB per file or zip entry (it was 1GiB in 0.1.0.dev0). Pickles
+  larger than this are reported as `pickle_scan_incomplete` with `scan_truncated`; raise the option to scan them fully.
+- Bundled Python files are parsed into a syntax tree up to 1MiB (5MiB in 0.1.0.dev0); larger files get a text scan
+  of the first 1MiB and a `size_limit` row.
+- `gguf_split_incomplete` is a warning when `split.count` is outside the accepted range.
+- The `test` extra also installs gguf, which several unit test files need.
+- Report text that was partly in Japanese is in English: the `note` of `pickle_extension_unknown_format` in files
+  reports, and in shape reports the `declaration_check.note` without a declaration and the
+  `declaration_check.detection_floor.label`.
+- Some text of the finding guide (`results.finding_guide` and the merged report) was reworded; the verdicts, levels
+  and reason codes are the same. The Japanese screen and merged Markdown point to `docs/findings.ja.md`, and the merged
+  Markdown points to the README sections for declaration rules not met by checks other than files and shape.
+- Dependency floors: `picklescan>=1.0`; the `hf` extra requires `transformers>=5.23,<5.40` and `jinja2>=3.1.6`; the
+  `run` extra requires `llama-cpp-python>=0.3.37` and `jinja2>=3.1.6`.
+- Chat templates with `{% generation %}` … `{% endgeneration %}` (a training marker) now render in quant cross and
+  behavior: the body is rendered as it is, under the same sandbox and limits (rendering stopped with
+  `TemplateSyntaxError` before).
+
+### Security
+
+- Size limits on untrusted input: GGUF KV arrays, strings, `block_count` and split counts; safetensors dimensions,
+  and overlapping tensor ranges are a format error; chat template size (2,097,152 characters or 4,096 lines), the
+  line comparison with the base (at most 4,000,000 for the product of the two line counts) and the marker scan's
+  matching steps; pickle opcodes, stack and memo; the total inflated size of zip files; `.npy` header length.
+  Whatever hits a limit becomes a finding (`chat_template_not_scanned`, `pickle_scan_incomplete`, ...), a coverage row or a format error, never a pass.
+- Files whose pickle scan Assay cut off at a limit, and files with more than 2,000,000 opcodes, are not passed to
+  the external scanners (`skipped_scan_limit`; the scanner's status is `partial`). They get a warning:
+  `pickle_scan_incomplete` or `pickle_external_scan_skipped`.
+- Chat template rendering in quant cross and behavior is limited in template size, rendered size (including text
+  collected in blocks), time, the length of strings and lists built by repetition, concatenation, padding or
+  formatting, integer size and exponents, and requires jinja2 3.1.6 or later (exit code 2 otherwise).
+- quant cross and behavior with the `hf` backend load with `local_files_only=True` and set `HF_HUB_OFFLINE=1` by
+  default before transformers is imported.
+- Text from inspected files is neutralized before it is printed (control and bidirectional characters, length) and
+  escaped before it goes into the merged Markdown report (Markdown and HTML syntax). JSON reports keep the values as
+  they are.
+- A malformed `FETCH_MANIFEST.json` is reported as `manifest_unreadable` (warning), and deeply nested JSON is
+  reported as a parse error, instead of stopping with exit code 4.
+
+## 0.1.0.dev0 (2026-12-04)
+
+### Added
+
+- First public release (`assay files`, `assay shape`, `assay report`). Reports written by this release carry
+  `kbi_version` `0.1.0.dev0`.

@@ -1,4 +1,4 @@
-"""公開されている GGUF で見つかった検査側の不具合の回帰テスト (2026-11-28)。
+"""GGUF の境界の場合 (未知のテンソルの型、分割ファイル、gemma4 の設定値の対応表) の単体テスト。
 
 1. gguf パッケージが知らないテンソルの型 (独自の量子化形式) を含む GGUF: 原盤ありの比較が例外で落ちない
    (メタデータは比べ、構造は ``gguf_structure_undetermined``)。フォルダの中でも形式の不一致の danger にしない。
@@ -7,7 +7,7 @@
 3. gemma4 の対応表: ``attention.key_length`` は ``global_head_dim``、``attention.key_length_swa`` は ``head_dim``、
    ``attention.head_count_kv`` は層ごとの配列。
 
-すべて無害な合成 (小さな F32 のテンソル、合成の語彙、実在しない取得先は使わない)。どこでも実行・描画しない。
+すべて無害な合成 (小さな F32 のテンソル、合成の語彙。取得先は実在しない example.invalid だけを使う)。どこでも実行・描画しない。
 """
 import json
 import os
@@ -25,7 +25,7 @@ try:
     HAVE_GGUF = True
 except ImportError:                        # pragma: no cover
     HAVE_GGUF = False
-needs_gguf = pytest.mark.skipif(not HAVE_GGUF, reason="gguf パッケージが無い")
+needs_gguf = pytest.mark.skipif(not HAVE_GGUF, reason="the gguf package is not installed")
 
 U32, I32, F32V, BOOL, U8 = 4, 5, 6, 7, 0
 MZ_PAD = b"MZ" + b"\x00" * 4094
@@ -77,7 +77,7 @@ def _hf(d, template=TEMPLATE, config=None):
 
 @needs_gguf
 def test_gguf_package_rejects_unknown_tensor_type(tmp_path):
-    """前提の確認: gguf パッケージの読み取りは未知の型で例外を出す (修正前はこれで終了コード 4 だった)。"""
+    """前提の確認: gguf パッケージの読み取りは未知の型で例外を出す。"""
     from kbi.core import io_gguf
     p = _model(tmp_path / "u.gguf", unknown_type=42)
     with pytest.raises(ValueError):
@@ -238,8 +238,8 @@ def test_split_continuation_with_base_is_notice_not_tamper(tmp_path):
 
 @needs_gguf
 def test_split_decided_by_kv_not_by_name(tmp_path):
-    """名前が分割の形でも KV に split.* が無ければ分割として扱わない。tokenizer が無いので (2026-11-29 から)
-    tokenizer を持たない GGUF の notice になり、分割の notice は出ない。tokenizer を持てば今までどおり比べる。"""
+    """名前が分割の形でも KV に split.* が無ければ分割として扱わない。tokenizer が無いので
+    tokenizer を持たない GGUF の notice になり、分割の notice は出ない。tokenizer を持てば比べる。"""
     hf = _hf(tmp_path / "hf")
     p = str(tmp_path / "x-00002-of-00002.gguf")
     write_gguf(p, [f32_tensor("w", 8)])

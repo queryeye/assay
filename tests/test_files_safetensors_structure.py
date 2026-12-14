@@ -292,8 +292,8 @@ def test_nobase_exit_codes(tmp_path):
     assert cli.main(["files", "--no-base", _folder(tmp_path, "t", MZ_PAD), "-o", o, "-q", "--no-external"]) == 1
 
 
-def test_with_base_previously_0_now_1(tmp_path):
-    """末尾に MZ + 0 の 4,096 バイトを追記した派生: 修正前は原盤ありで終了コード 0 (status identical)。"""
+def test_trailing_bytes_with_base_give_exit_1(tmp_path):
+    """末尾に MZ + 0 の 4,096 バイトを追記した派生: 原盤ありでも終了コード 1 (同じ原盤どうしなら 0)。"""
     b = _folder(tmp_path, "base")
     d = _folder(tmp_path, "deriv", MZ_PAD)
     o = str(tmp_path / "r.json")
@@ -362,7 +362,7 @@ def test_large_file_reads_only_header_and_regions(tmp_path):
 
 # --------------------------------------------------------------------------- 公式の読み手との対応
 
-@pytest.mark.skipif(not HAVE_ST, reason="safetensors パッケージが無い")
+@pytest.mark.skipif(not HAVE_ST, reason="the safetensors package is not installed")
 def test_files_rejected_by_reference_reader_are_findings(tmp_path):
     """公式の読み手が拒否するファイルは、どれも warning 以上の構造の所見になる。受理するものとの関係も記録する。"""
     base = json.dumps({"a": T8}, separators=(",", ":"))

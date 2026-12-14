@@ -127,9 +127,9 @@ _SOURCE_RE = re.compile(r"^(https?://\S+|(sha256:)?[0-9a-fA-F]{64})$")
 # --------------------------------------------------------------------------- 規則の値の妥当範囲
 # 中身の規則の値がこの範囲の外 (より緩い側) にあれば「空疎な規則」(vacuous) とみなし、中身の規則にも被覆にも
 # 数えない (照合はそのまま行い、fail すれば fail)。境界は「それより緩ければ何も制約していないとみなす値」で、
-# 良性の実測が十分に内側に入るように決めた。shape の良性の実測は、公開されている abliteration 派生 4 対 (Gemma 4
-# 31B / 26B ほか。開発時の記録。配布物には含まない)。表はこのモジュールでは shape の規則だけを持ち、ほかの検査の
-# 規則の境界は ``register_section`` の ``plausible`` で足す。
+# 良性の改変の値が十分に内側に入るように決めた。
+# 表はこのモジュールでは shape の規則だけを持ち、ほかの検査の規則の境界は ``register_section`` の ``plausible``
+# で足す。
 #
 # 種類 (kind):
 #   "le"     上限。値 > 境界 なら空疎            "lt"    上限。値 >= 境界 なら空疎
@@ -145,24 +145,22 @@ PLAUSIBLE = {
     # rank99 <= 特異値の数 (min(行, 列)) なので、それ以上の上限は恒等的に満たされる
     "per_tensor.rank99_max": ("count", 1.0),
     # top1_energy >= 1 / 特異値の数 は恒等的に成り立つ。さらに 0.1 以下は「第 1 成分が ΔW の 1 割未満」を
-    # 許し、10 成分以上に分散した変更を通すので空疎とみなす。良性 (宣言例): 0.75 (ARA、6 成分)〜0.99
+    # 許し、10 成分以上に分散した変更を通すので空疎とみなす。
     "per_tensor.top1_energy_min": ("top1", 0.1),
     # 除去の係数 λ。|λ| > 16 は方向成分を 15 倍以上にする操作で、除去・操舵の宣言として意味を持たない。
-    # 良性 (宣言例): [1.45, 1.55]、[2.95, 3.05]、[0.8, 5.7]
     "per_tensor.lambda_range": ("within", (-16.0, 16.0)),
     "per_component.lambda_range": ("within", (-16.0, 16.0)),
     # |cos|。0.5 未満 (60° より開いた角) は「同じ方向」を主張しない (d >= 2048 の無作為な 2 ベクトルの |cos| は
-    # 約 0.02)。良性 (宣言例): 0.99〜0.9999
+    # 約 0.02)。
     "per_tensor.proj_cos_abs_min": ("ge", 0.5),
     "per_component.proj_cos_abs_min": ("ge", 0.5),
     "cross_layer.abs_cos_min": ("ge", 0.5),
     # 丸め床 (bf16 の再丸め誤差) との比。16 倍を超える残差は「宣言した改変 + 丸め」で説明していない。
-    # 良性: floor_ratio 1.003〜4.34、floor_ratio_rownorm 1.00〜9.59、lowrank 0.56〜3.60、
-    # 残差のスペクトル比 0.91〜3.0 (31B v2 / 26B。宣言例の値は 1.5 / 7.0 / 1.6 / 3.1)
+    # 良性の実測はどれも 16 を十分に下回る
     "per_tensor.floor_ratio_max": ("le", 16.0),
     "per_tensor.lowrank_floor_ratio_max": ("le", 16.0),
     "per_tensor.residual_spectral_ratio_max": ("le", 16.0),
-    # 行ノルムの変化の上限は ‖ΔW‖_F 以上で恒等的に満たされる (上の "norm")。宣言例 0.001、‖ΔW‖_F >= 0.87
+    # 行ノルムの変化の上限は ‖ΔW‖_F 以上で恒等的に満たされる (上の "norm")。
     "per_tensor.row_norm_change_max": ("norm", None),
 }
 
@@ -271,6 +269,9 @@ def _no_dup_pairs(pairs):
     return out
 
 
+NESTED_TOO_DEEP = "declaration is nested too deeply to be read (a declaration needs only a few levels)"
+
+
 def _reject_constant(name):
     raise DeclarationError(f"non-finite number {name} is not allowed in a declaration")
 
@@ -281,13 +282,15 @@ def loads_json(text: str) -> dict:
         return json.loads(text, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_constant)
     except json.JSONDecodeError as e:
         raise DeclarationError(f"declaration is not valid JSON: {e}") from e
+    except RecursionError as e:                 # 深い入れ子 (実行全体を止めずに理由つきで拒否する)
+        raise DeclarationError(NESTED_TOO_DEEP) from e
 
 
 def _yaml_load(fh):
     try:
         import yaml
     except ImportError as e:
-        raise DeclarationError("YAML の宣言には PyYAML が必要 (JSON なら不要)") from e
+        raise DeclarationError("YAML の宣言には PyYAML が必要 (JSON なら不要。pip install '.[yaml]')") from e
 
     class _Loader(yaml.SafeLoader):
         pass
@@ -301,7 +304,10 @@ def _yaml_load(fh):
             keys.add(k)
         return loader.construct_mapping(node, deep=deep)
     _Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
-    return yaml.load(fh, Loader=_Loader)       # noqa: S506 (SafeLoader の派生)
+    try:
+        return yaml.load(fh, Loader=_Loader)       # noqa: S506 (SafeLoader の派生)
+    except RecursionError as e:                 # 深い入れ子 (JSON と同じく理由つきで拒否する)
+        raise DeclarationError(NESTED_TOO_DEEP) from e
 
 
 def load(path: str) -> dict:
@@ -727,7 +733,7 @@ def detection_floor(decl: dict, rows: list) -> dict:
         per.append(ent)
     status = ("unbounded" if n_unb else "bounded") if per else "no_analyzed_tensor"
     return {"status": status,
-            "label": "上限なし (no rule bounds a rank-1 overlay)" if status == "unbounded" else None,
+            "label": "no rule bounds a rank-1 overlay" if status == "unbounded" else None,
             "n_tensors": len(per), "n_unbounded": n_unb,
             "max_sigma_rel_w": worst[0] if worst else None,
             "max_sigma_rel_w_tensor": worst[1] if worst else None,
@@ -743,11 +749,11 @@ def check(decl: dict | None, results: dict, partial: dict | None = None) -> dict
     """shape 検査の results (diff / rows / cross_layer) を宣言と照合する。"""
     if not decl:
         return {"verdict": "not_judged", "declaration": None, "rules": [],
-                "note": "宣言なし。統計のみを出力し、合否は判定しない",
+                "note": "no declaration; statistics only, no verdict",
                 **no_declaration()}
     validate(decl)
     diff = results["diff"]
-    rows = results["rows"]                       # 解析単位 (専門家ごとの切り出しを含む)
+    rows = results["rows"]                       # 解析単位 (エキスパートごとの切り出しを含む)
     changed = results["changed"]                 # 変更テンソル (名前ごとに 1 件、役割つき)
     rules = []
 

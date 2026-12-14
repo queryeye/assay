@@ -17,6 +17,10 @@
 - ``read_metadata(path)``: KV をすべて値つきで読む (テンソルの情報は読まない)。``kbi.checks.files`` の GGUF の
   メタデータの比較が使う (2026-11-28 まで gguf パッケージの ``GGUFReader``。テンソルの型が未知だと例外になり、
   比較そのものが落ちていた)。値の形は gguf-py 0.19.0 の ``ReaderField.contents()`` に合わせた。
+- KV の配列の要素数 (1 つあたり ``limits.MAX_GGUF_KV_ARRAY_ELEMENTS``、ファイル全体で
+  ``limits.MAX_GGUF_KV_TOTAL_ELEMENTS``) と、値として持つ文字列の長さ (``limits.MAX_GGUF_KV_STRING_BYTES``) に上限を置き、
+  超えたら ``GGUFLayoutError`` (``kv_array_too_long``・``kv_arrays_too_large``・``kv_string_too_long``)。
+  ``read_layout`` も同じ上限で KV を読み飛ばすので、gguf パッケージで開く前の事前の確かめに使える。
 - ``split_info(kv)`` / ``is_split_continuation``: 分割 GGUF の印 (``split.*`` の KV)。
 - ``scan_whole_file(path)``: (2026-11-29) 拡張子が重みなのに中身がその形式でないファイルに、すき間と同じ走査 (先頭
   ``GAP_SCAN_HEAD`` と末尾 ``GAP_SCAN_TAIL``) をファイル全体としてかける (先頭の 0 の連なりを飛ばした形式の分類と
@@ -37,12 +41,14 @@ import os
 import re
 import struct
 
+from . import limits
+
 GGUF_MAGIC = b"GGUF"
 DEFAULT_ALIGNMENT = 32
 READ_BUF = 8 << 20
 MAX_LISTED = 10
-# すき間 (テンソル同士の間) の走査の上限: 1 つのすき間につき先頭と末尾だけを読む (48GB のすき間で 800 秒を超えた
-# ため)。省いた場合は構造の記録と所見に scan_truncated と走査したバイト数を残す。末尾の余りには使わない
+# すき間 (テンソル同士の間) の走査の上限: 1 つのすき間につき先頭と末尾だけを読む (巨大なすき間で走査が終わらなく
+# なるのを避ける)。省いた場合は構造の記録と所見に scan_truncated と走査したバイト数を残す。末尾の余りには使わない
 GAP_SCAN_HEAD = 64 << 20
 GAP_SCAN_TAIL = 1 << 20
 
@@ -88,6 +94,8 @@ class GGUFLayoutError(ValueError):
 class _Reader:
     def __init__(self, fh, size: int, endian: str):
         self.fh, self.size, self.e = fh, size, endian
+        self.n_array_elements = 0               # KV の配列の要素数の合計 (limits.MAX_GGUF_KV_TOTAL_ELEMENTS まで)
+        self.limit_skipped_strings = False      # 読み飛ばす文字列にも長さの上限を当てる (check_kv_limits)
 
     def tell(self) -> int:
         return self.fh.tell()
@@ -106,6 +114,10 @@ class _Reader:
         if limit is not None and n > limit:
             raise GGUFLayoutError("bad_string_length", what)
         self.need(n, what)
+        if keep or self.limit_skipped_strings:
+            # 値として持つ文字列の上限 (読み飛ばすものには、gguf パッケージで開く前の確かめのときだけ使う)
+            if n > limits.MAX_GGUF_KV_STRING_BYTES:
+                raise GGUFLayoutError("kv_string_too_long", what)
         if keep:
             return self.fh.read(n)
         self.fh.seek(n, 1)
@@ -114,6 +126,16 @@ class _Reader:
     def skip(self, n: int, what: str) -> None:
         self.need(n, what)
         self.fh.seek(n, 1)
+
+
+def _count_elements(r: _Reader, n: int, what: str) -> None:
+    """KV の配列 1 つの要素数と、ファイル全体の配列の要素数の合計の上限 (``limits``) を確かめる。語彙の配列 (tokens・
+    scores・token_type・merges) は語彙の大きさなので、上限はそれより十分大きい。"""
+    if n > limits.MAX_GGUF_KV_ARRAY_ELEMENTS:
+        raise GGUFLayoutError("kv_array_too_long", what)
+    r.n_array_elements += n
+    if r.n_array_elements > limits.MAX_GGUF_KV_TOTAL_ELEMENTS:
+        raise GGUFLayoutError("kv_arrays_too_large", what)
 
 
 def _skip_value(r: _Reader, vtype: int, what: str, depth: int = 0) -> None:
@@ -126,6 +148,7 @@ def _skip_value(r: _Reader, vtype: int, what: str, depth: int = 0) -> None:
             raise GGUFLayoutError("nested_array_too_deep", what)
         et = r.unpack("I", what)
         n = r.unpack("Q", what)
+        _count_elements(r, n, what)
         if et in _KV_FIXED:
             sz = struct.calcsize(_KV_FIXED[et])
             if n > (r.size - r.tell()) // max(sz, 1):
@@ -231,6 +254,46 @@ def read_layout(path: str) -> dict:
             "role_kv": role_kv, "has_tokens": has_tokens}
 
 
+# 資源の上限に当たる理由コード (check_kv_limits が投げるもの)
+LIMIT_REASONS = frozenset({"too_many_tensors", "too_many_kv", "kv_array_too_long", "kv_arrays_too_large",
+                           "kv_string_too_long"})
+
+
+def check_kv_limits(path: str) -> None:
+    """gguf パッケージ (``GGUFReader``) で開く前の確かめ: KV を値を持たずに読み飛ばし、テンソル数・KV 数・KV の配列の
+    要素数・KV の文字列の長さの上限 (``LIMIT_REASONS``) を超えていれば ``GGUFLayoutError``。それ以外の形式の誤り (途中で切れているなど) は
+    ここでは投げず、gguf パッケージの扱いに任せる (読めるかどうかの判定は変えない)。"""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb", buffering=1 << 20) as fh:
+            if size < 24 or fh.read(4) != GGUF_MAGIC:
+                return
+            raw = fh.read(4)
+            v_le, v_be = struct.unpack("<I", raw)[0], struct.unpack(">I", raw)[0]
+            if v_le in (2, 3):
+                endian = "<"
+            elif v_be in (2, 3):
+                endian = ">"
+            else:
+                return
+            r = _Reader(fh, size, endian)
+            r.limit_skipped_strings = True
+            n_tensors = r.unpack("Q", "n_tensors")
+            n_kv = r.unpack("Q", "n_kv")
+            if n_tensors > MAX_N_TENSORS:
+                raise GGUFLayoutError("too_many_tensors", str(n_tensors))
+            if n_kv > MAX_N_KV:
+                raise GGUFLayoutError("too_many_kv", str(n_kv))
+            for _ in range(n_kv):
+                key = r.string("kv key", keep=True, limit=MAX_KEY_LEN).decode("utf-8", errors="replace")
+                _skip_value(r, r.unpack("I", "kv type"), key)
+    except GGUFLayoutError as e:
+        if e.reason in LIMIT_REASONS:
+            raise
+    except (OSError, struct.error):
+        return
+
+
 def _align(x: int, a: int) -> int:
     return (x + a - 1) // a * a
 
@@ -266,6 +329,7 @@ def _read_value(r: _Reader, vtype: int, what: str, depth: int = 0):
             raise GGUFLayoutError("nested_array_too_deep", what)
         et = r.unpack("I", what)
         n = r.unpack("Q", what)
+        _count_elements(r, n, what)
         if et in _KV_FIXED:
             fmt = _KV_FIXED[et]
             sz = struct.calcsize(fmt)

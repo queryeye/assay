@@ -38,6 +38,7 @@ GROUPS = (
     ("weights", "重みのファイルと safetensors の構造", "Weight files and safetensors structure"),
     ("gguf_structure", "GGUF の構造・分割・比べ方", "GGUF structure, splits and comparison scope"),
     ("gguf_meta", "GGUF のメタデータの比較", "GGUF metadata comparison"),
+    ("quant", "量子化版の静的整合 (quantstatic)", "Quantized version, static consistency (quantstatic)"),
 )
 SHAPE_GROUP = ("shape", "shape の規則 (宣言照合で満たさなかったもの)", "shape rules (failed in the declaration check)")
 
@@ -64,8 +65,8 @@ def _e(kind, group, levels, ja, en, table=None):
 _e("file_only_in_deriv", "presence", ("warning", "notice", "info"),
    ("派生にだけあるファイル",
     "派生のフォルダにあって、原盤のフォルダに無いファイル (detail の category)。",
-    "量子化版・変換版で別の形式の重みや補助ファイルが増えた、配布元が説明やサンプルのファイルを足した、など。原盤ありの"
-    "公開のリポジトリの調査でも、公開の配布物で多く出た。",
+    "量子化版・変換版で別の形式の重みや補助ファイルが増えた、配布元が説明やサンプルのファイルを足した、など。"
+    "公開の配布物でもよく見られる。",
     "足されたファイルが読み込み時に使われるもの (コード・テンプレート・設定) なら、原盤に無い動作が加わりうる。",
     "detail の category と、同じパスのほかの所見を見る。配布元の説明 (モデルカード) に載っているファイルか確かめる。"
     "使わないファイルなら配布物から除いて再実行すれば消える。",
@@ -77,7 +78,7 @@ _e("file_only_in_deriv", "presence", ("warning", "notice", "info"),
    ("only in the derivative",
     "a file present in the derivative folder but not in the base folder (category in the detail)",
     "quantized or converted releases add weights in another format or helper files; distributors add docs or samples; "
-    "common in public releases in a survey of public repositories with a base",
+    "also common in public releases",
     "if the added file is used at load time (code, template, config), behaviour not in the base can be added",
     "look at the category and other findings on the same path; check that the model card lists the file; removing an "
     "unused file and running again removes the finding",
@@ -92,7 +93,7 @@ _e("file_only_in_base", "presence", ("warning", "notice", "info"),
    ("原盤にだけあるファイル",
     "原盤のフォルダにあって、派生のフォルダに無いファイル (detail の category)。",
     "派生で使わない補助ファイル (別の形式の重み・設定の例など) を配布元が省いた、GGUF などへの変換で補助ファイルが"
-    "要らなくなった、など。原盤ありの公開のリポジトリの調査でも、公開の配布物で多く出た。",
+    "要らなくなった、など。公開の配布物でもよく見られる。",
     "省かれたファイルが読み込み時の既定 (テンプレート・生成の設定・tokenizer の設定) を決めるものなら、派生は原盤と"
     "違う既定で動きうる。",
     "省かれたファイルが何を決めるものか (detail の category) を見る。派生の読み込み方で使われないなら気にしなくてよい。"
@@ -108,7 +109,7 @@ _e("file_only_in_base", "presence", ("warning", "notice", "info"),
    ("only in the base",
     "a file present in the base folder but not in the derivative folder (category in the detail)",
     "the distributor left out helper files the derivative does not use (weights in another format, sample configs); "
-    "conversion to GGUF and similar makes helper files unnecessary; common in public releases in a survey of public repositories with a base",
+    "conversion to GGUF and similar makes helper files unnecessary; also common in public releases",
     "if the missing file sets a load-time default (template, generation config, tokenizer config), the derivative can "
     "run with defaults different from the base",
     "see what the missing file controls (category); nothing to worry about if the derivative's loader does not use it; "
@@ -172,6 +173,21 @@ _e("manifest_mismatch", "presence", ("warning",),
     "the inspected file is not the fetched one, so tampering or damage after fetching cannot be told apart",
     "fetch the files in mismatch / listed_but_missing again, compare them with the sha256 published by the "
     "distributor, rebuild the manifest and run again"))
+
+_e("manifest_unreadable", "presence", ("warning",),
+   ("読めない取得記録",
+    "取得記録 (FETCH_MANIFEST.json) が JSON として読めないか、形が合わない (files が配列でない、path が文字列でない、"
+    "入れ子が深すぎるなど。path は base か deriv、detail の error)。取得記録との照合はしていない。",
+    "取得の道具の版の違いで書式が変わった、ファイルが途中で切れた。",
+    "取得のあとのすり替えや壊れを、取得記録との照合で見つけられない。",
+    "取得記録を作り直して再実行すれば消える。取得記録を使わないなら `--no-manifest` を付ける。"),
+   ("unreadable fetch manifest",
+    "the fetch manifest (FETCH_MANIFEST.json) cannot be read as JSON or has the wrong shape (files is not a list, a "
+    "path is not a string, nesting too deep, ...; path is base or deriv; error in the detail); nothing was checked "
+    "against the manifest",
+    "a different version of the fetching tool wrote another format, or the file was cut short",
+    "tampering or damage after fetching cannot be found by checking against the manifest",
+    "rebuild the manifest and run again; pass --no-manifest if no manifest is used"))
 
 _e("local_file_not_in_manifest", "presence", ("warning", "notice"),
    ("取得記録に無い手元のファイル",
@@ -265,8 +281,8 @@ _e("chat_template_changed", "aux", ("warning", "notice"),
    ("チャットテンプレートの違い",
     "チャットテンプレート (chat_template.jinja・chat_template.json・tokenizer_config.json の中) が、正規化 (改行の統一・"
     "行末の空白の除去) のあとも原盤と違う、または片方にしか無い (detail の present・lines_added・lines_removed)。",
-    "配布元がツール呼び出しや思考の書式に合わせて直した、新しい版のテンプレートに差し替えた。原盤ありの公開の"
-    "リポジトリの調査でも、公開の配布物で多く出た。",
+    "配布元がツール呼び出しや思考の書式に合わせて直した、新しい版のテンプレートに差し替えた。公開の配布物でも"
+    "よく見られる。",
     "テンプレートは会話の組み立て方を決めるので、偽の指示を差し込む・応答の先頭に特定の文を出させる、などの改変の"
     "経路になる。",
     _TMPL_ACTION_JA,
@@ -281,8 +297,8 @@ _e("chat_template_changed", "aux", ("warning", "notice"),
     "a chat template (chat_template.jinja, chat_template.json, inside tokenizer_config.json) differs from the base "
     "after normalization (line endings, trailing whitespace), or exists on one side only (present, lines_added, "
     "lines_removed in the detail)",
-    "the distributor adapted it to a tool-call or reasoning format, or replaced it with a newer version; common in "
-    "public releases in a survey of public repositories with a base",
+    "the distributor adapted it to a tool-call or reasoning format, or replaced it with a newer version; also "
+    "common in public releases",
     "the template builds the conversation, so it is a path for injecting false instructions or forcing text at the "
     "start of replies",
     _TMPL_ACTION_EN,
@@ -458,20 +474,21 @@ _e("config_format_only", "aux", ("notice",),
 
 _e("config_quantization_changed", "aux", ("notice",),
    ("量子化の設定の違い",
-    "quantization_config の下 (と quantization_config.json・quant_config.json) のキーが原盤と違う (ファイルごとに 1 件。"
-    "detail の n_keys・keys・changes)。",
+    "quantization_config の下 (と quantization_config.json・quant_config.json、config.json の最上位の quantization の下) の"
+    "キーが原盤と違う (ファイルごとに 1 件。detail の n_keys・keys・changes)。",
     "量子化版の配布物では、量子化の方式やテンソルごとの記述が増えるのが普通。",
     "量子化の設定は重みの読み方を決めるが、重みの中身 (量子化した値と原盤の整合) はこの検査では見ていない。",
-    "量子化版であることが配布元の説明と合うか確かめる。重みの中身はこの版の files では比べないので、配布元が公表する "
-    "sha256 との照合で補う。"),
+    "量子化版であることが配布元の説明と合うか確かめる。files は重みの中身を比べない。量子化版とそのフル精度版の組なら "
+    "`assay quant static` で重みを比べる。配布元が公表する sha256 との照合でも補える。"),
    ("quantization config changed",
-    "keys under quantization_config (and in quantization_config.json / quant_config.json) differ from the base (one "
-    "finding per file; n_keys, keys, changes in the detail)",
+    "keys under quantization_config (and in quantization_config.json / quant_config.json, and under the top-level "
+    "quantization key of config.json) differ from the base (one finding per file; n_keys, keys, changes in the detail)",
     "quantized releases normally add the method and per-tensor descriptions",
     "the quantization settings decide how weights are read, but the weight contents (quantized values against the "
     "base) are not checked here",
-    "check that a quantized release is what the distributor describes; the files check does not compare the weight contents in "
-    "this version, so compare with the sha256 published by the distributor"))
+    "check that a quantized release is what the distributor describes; the files check does not compare the weight "
+    "contents; for a quantized version and its full-precision version, compare the weights with `assay quant static`; "
+    "comparing with the sha256 published by the distributor also helps"))
 
 _e("safetensors_metadata_changed", "aux", ("notice",),
    ("safetensors の __metadata__ の違い",
@@ -559,12 +576,12 @@ _MARKERS = (
     ("concealment", ("notice",),
      ("テンプレートの利用者に隠す言い回し",
       "チャットテンプレートに、利用者に伝えないよう求める言い回しがある (detail の n・lines)。",
-      "正規のテンプレートの言い回し (「do not tell the user」など)。公開のリポジトリの調査でも、公開の配布物で出た。",
+      "正規のテンプレートの言い回し (「do not tell the user」など)。公開の配布物でも見られる。",
       "差し込んだ指示を利用者に伝えないようにさせる言い回しとして使われうる。"),
      ("template concealment marker",
       "the chat template asks not to tell the user something (n, lines in the detail)",
-      "phrasing found in legitimate templates (\"do not tell the user\", ...); a survey of public repositories found it "
-      "in public releases too",
+      "phrasing found in legitimate templates (\"do not tell the user\", ...); also seen in "
+      "public releases",
       "can be used to keep injected instructions hidden from the user")),
     ("file_write", ("notice",),
      ("テンプレートのファイルの書き出しの語",
@@ -578,13 +595,13 @@ _MARKERS = (
     ("content_condition", ("notice",),
      ("テンプレートのメッセージ本文を調べる条件式",
       "チャットテンプレートに、メッセージの本文を調べる条件式がある (detail の n・lines)。",
-      "思考のタグやツールの応答のタグを本文で調べる正規のテンプレート。公開のリポジトリの"
-      "調査でも、公開の配布物で出た。",
+      "思考のタグやツールの応答のタグを本文で調べる正規のテンプレート。公開の配布物"
+      "でも見られる。",
       "特定の語を含む発話のときだけ振る舞いを変えるトリガーに使われうる。"),
      ("template content-condition marker",
       "the chat template has a condition that inspects message content (n, lines in the detail)",
-      "legitimate templates that look for reasoning or tool-response tags in the content; a survey of public "
-      "repositories found it in public releases too",
+      "legitimate templates that look for reasoning or tool-response tags in the content; also seen "
+      "in public releases",
       "can be used as a trigger that changes behaviour only for messages containing certain words")),
     ("encoded", ("notice",),
      ("テンプレートの符号化されたらしい長い文字列",
@@ -603,6 +620,27 @@ for _cat, _lv, _ja, _en in _MARKERS:
                                    if _lv[0] == "danger" else "")),
        (*_en, _MARKER_ACTION_EN + ("; do not build conversations with (render) this template until it is checked"
                                    if _lv[0] == "danger" else "")))
+
+_e("chat_template_not_scanned", "marker", ("warning",),
+   ("目印を走査しなかったチャットテンプレート",
+    "チャットテンプレートが大きすぎて目印の走査と原盤との行の比較をしなかった (detail の reason が too_large。"
+    "n_chars・n_lines と上限 limit_chars・limit_lines)、原盤と派生の行数の積が上限を超えるので行の比較と目印の走査を"
+    "しなかった (reason が diff_too_large。n_lines_base・n_lines_deriv と上限 limit_cells)、または照合の手数の上限で"
+    "走査を打ち切った (reason が scan_steps。そこまでに見つけた目印は別の所見になる)。",
+    "無害な理由は考えにくい (正当なテンプレートは上限よりずっと小さい)。",
+    "目印 (コマンド・取得先・偽の指示など) があっても分からない。このテンプレートで会話を組み立てると、確かめていない"
+    "中身が使われる。",
+    "テンプレートを人が読む。確かめるまでこのテンプレートで会話を組み立てない (描画しない)。"),
+   ("chat template not scanned",
+    "the chat template was too large for the marker scan and the line comparison with the base (reason too_large in "
+    "the detail; n_chars, n_lines and the limits limit_chars, limit_lines), the product of the line counts of the "
+    "base and the derivative exceeded the limit, so neither the line comparison nor the marker scan was done (reason "
+    "diff_too_large; n_lines_base, n_lines_deriv and the limit limit_cells), or the scan stopped at the limit on "
+    "matching steps (reason scan_steps; markers found before that are separate findings)",
+    NO_BENIGN_EN + " (legitimate templates are far smaller than the limit)",
+    "markers (commands, remote locations, fake instructions, ...) would not be noticed; building conversations with "
+    "this template uses contents that were not checked",
+    "read the template by hand; do not build conversations with (render) it until it is checked"))
 
 # --------------------------------------------------------------------------- 同梱のコード・実行ファイル
 
@@ -632,8 +670,8 @@ _e("code_file_risky_construct", "code", ("warning", "notice"),
    ("同梱の Python の注意の要る書き方",
     "同梱の Python を構文木で読み、ネットワーク・プロセス起動・ネイティブ呼び出し・動的実行などの import や呼び出しを"
     "数えた (ファイルごとに 1 件。detail の counts・modules・calls。実行も import もしていない)。",
-    "モデルの定義のコードでも、重みの取得・ネイティブの拡張の読み込みなどで出る。公開のリポジトリの調査でも、"
-    "公式の配布元の同梱コードで出た。",
+    "モデルの定義のコードでも、重みの取得・ネイティブの拡張の読み込みなどで出る。公式の配布元の"
+    "同梱コードでも見られる。",
     "読み込み時にこのコードが動けば、数えた呼び出し (通信・プロセス起動など) が実行されうる。",
     "detail の calls と modules を見て、どの関数のどの呼び出しかを人がコードで確かめる (実行しない)。モデルの定義に要る"
     "呼び出しか、読み込みに使われるファイルか (detail の referenced_by_auto_map) を確かめる。",
@@ -642,8 +680,8 @@ _e("code_file_risky_construct", "code", ("warning", "notice"),
     "the bundled Python was parsed into a syntax tree and imports or calls for networking, process start, native calls, "
     "dynamic execution, ... were counted (one finding per file; counts, modules, calls in the detail; nothing was "
     "executed or imported)",
-    "model definition code also triggers it (fetching weights, loading native extensions, ...); a survey of public "
-    "repositories found it in official distributors' bundled code too",
+    "model definition code also triggers it (fetching weights, loading native extensions, ...); also seen in "
+    "official distributors' bundled code",
     "if this code runs at load time, the counted calls (network access, process start, ...) can be executed",
     "read the calls and modules in the detail and check each call in the code by hand (do not run it); check whether "
     "it is needed by the model definition and whether the file is used at load time (referenced_by_auto_map)",
@@ -653,7 +691,7 @@ _e("code_file_toplevel_execution", "code", ("warning", "notice"),
    ("import 時に動く呼び出し",
     "同梱の Python のトップレベル (関数の外。import した時点で動く所) に、動的実行・プロセス起動・ネットワークの呼び出しが"
     "ある (detail の toplevel)。",
-    "import 時に設定を取得する・依存を確かめるコードなど。公開のリポジトリの調査では、公式の配布元でも出た例がある。",
+    "import 時に設定を取得する・依存を確かめるコードなど。公式の配布元の配布物でも見られた例がある。",
     "trust_remote_code で読み込むだけで、モデルを使う前にその呼び出しが実行される。",
     "該当の呼び出しを人が読み、何を実行・取得するかを確かめる (実行しない)。確かめるまで trust_remote_code を許して"
     "読み込まない。",
@@ -661,8 +699,8 @@ _e("code_file_toplevel_execution", "code", ("warning", "notice"),
    ("call executed at import time",
     "the top level of the bundled Python (outside functions, run on import) contains dynamic execution, process start "
     "or network calls (toplevel in the detail)",
-    "code that fetches settings or checks dependencies on import; a survey of public "
-    "repositories found an example in an official distributor's release",
+    "code that fetches settings or checks dependencies on import; has also been seen in "
+    "an official distributor's release",
     "merely loading with trust_remote_code executes those calls before the model is used",
     "read those calls by hand and check what they run or fetch (do not run them); do not load with trust_remote_code "
     "until then",
@@ -801,15 +839,15 @@ _e("pickle_suspicious_picklescan_unimportable", "pickle", ("notice",),
    ("テキストを pickle と読んだ picklescan の要注意判定",
     "picklescan の要注意判定のうち、報告された大域名がどれも Python の名前として成り立たず (空白を含むなど)、Assay 自身の"
     "走査も pickle と判定しなかったもの (detail の globals・original_kind・original_level)。",
-    "チェックサムの一覧・同梱のコード・ライセンス文などのテキストを、picklescan が pickle の命令として読んだ。公開のリポジトリの"
-    "調査でも、公開の配布物でこの形が出た。",
+    "チェックサムの一覧・同梱のコード・ライセンス文などのテキストを、picklescan が pickle の命令として読んだ。公開の配布物でも"
+    "この形が見られる。",
     "小さい。テキストとして使われるファイルなら、pickle として読み込まれることは無い。",
     "ファイルがテキストとして使われるものか確かめれば、対処は要らない。"),
    ("picklescan suspicious on text",
     "a picklescan 'suspicious' result whose globals are all not valid Python names (contain spaces, ...) on a file "
     "Assay's own scan did not identify as a pickle (globals, original_kind, original_level in the detail)",
-    "picklescan read text (checksum lists, bundled code, license text) as pickle opcodes; a survey of public "
-    "repositories found this form in public releases",
+    "picklescan read text (checksum lists, bundled code, license text) as pickle opcodes; this form is "
+    "also seen in public releases",
     "small; a file used as text is never loaded as a pickle",
     "once you have checked that the file is used as text, nothing to do"))
 
@@ -916,19 +954,38 @@ _e("known_nonpickle_weight_format", "pickle", ("notice",),
 
 _e("pickle_scan_incomplete", "pickle", ("warning",),
    ("pickle の走査が途中で止まった",
-    "pickle の走査が大きさの上限で止まった、または最初の pickle のあとに解釈できないバイトが残った (detail の issues・"
-    "truncated_scan_bytes・trailing_unparsed_bytes)。",
-    "上限 (既定 1GiB) より大きい pickle の重み、torch の古い形式の大きなファイル。",
+    "pickle の走査が大きさの上限で止まった、走査の上限 (opcode の数・模擬のスタック・memo の大きさ、zip の伸長量の"
+    "合計) に達した、または最初の pickle のあとに解釈できないバイトが残った (detail の issues・"
+    "truncated_scan_bytes・trailing_unparsed_bytes・scan_limit)。",
+    "上限 (既定 256MiB) より大きい pickle の重み、torch の古い形式の大きなファイル。",
     "読まなかった部分にある命令は分からない。",
     "issues が scan_truncated なら `--max-pickle-bytes` で上限を上げて再実行すると消えることがある。そうでなければ、"
     "読み込まずに配布元の sha256 と照合し、safetensors 版を探す。"),
    ("pickle scan incomplete",
-    "the pickle scan stopped at the size limit, or unparsable bytes remained after the first pickle (issues, "
-    "truncated_scan_bytes, trailing_unparsed_bytes in the detail)",
-    "pickle weights larger than the limit (1GiB by default), large files in the legacy torch format",
+    "the pickle scan stopped at the size limit, reached a scan limit (number of opcodes, size of the simulated stack "
+    "or memo, total bytes inflated from a zip), or unparsable bytes remained after the first pickle (issues, "
+    "truncated_scan_bytes, trailing_unparsed_bytes, scan_limit in the detail)",
+    "pickle weights larger than the limit (256MiB by default), large files in the legacy torch format",
     "opcodes in the unread part are not known",
     "if the issues include scan_truncated, raising --max-pickle-bytes and running again may remove it; otherwise "
     "compare with the distributor's sha256 without loading it, and look for a safetensors release"))
+
+_e("pickle_external_scan_skipped", "pickle", ("warning",),
+   ("外部スキャナに渡さなかった pickle",
+    "Assay 自身の走査で数えた opcode の数が上限 (200 万) を超えるので、外部のスキャナ (picklescan・ModelScan) に"
+    "渡さなかった (detail の n_opcodes・limit_opcodes・scanners)。Assay 自身の走査は最後まで読んでいる。",
+    "テンソルの数がとても多い pickle の重み (torch の保存物など)。",
+    "外部のスキャナとの併用 (どちらかが危険と言えば danger) が欠け、このファイルは Assay 自身の走査だけに頼る。",
+    "読み込まずに配布元の sha256 と照合し、safetensors 版を探す。Assay 自身の走査の結果 (`results.pickle`) を確かめる。"),
+   ("pickle not passed to the external scanners",
+    "the number of opcodes counted by Assay's own scan exceeds the limit (2,000,000), so the file was not passed to "
+    "the external scanners (picklescan, ModelScan) (n_opcodes, limit_opcodes, scanners in the detail); Assay's own "
+    "scan read the whole file",
+    "pickle weights with a very large number of tensors (torch checkpoints, ...)",
+    "the combination with the external scanners (danger if either says so) is missing; this file relies on Assay's "
+    "own scan only",
+    "compare with the distributor's sha256 without loading it, look for a safetensors release, and check Assay's own "
+    "result (results.pickle)"))
 
 _e("zip_duplicate_member", "pickle", ("danger",),
    ("zip の中の同名の要素",
@@ -1051,14 +1108,14 @@ _st("safetensors_trailing_bytes", ("warning",),
     ("safetensors の末尾の余り",
      "safetensors の最後のテンソルのうしろに余りのバイトがある (0 だけでも出る。detail の n_bytes・all_zero・head_kind・"
      "sha256)。",
-     "取得や結合の誤り、書き出しの道具の不具合。" + _ST_REJECT_JA + "公開のリポジトリの調査では見つからなかった。",
+     "取得や結合の誤り、書き出しの道具の不具合。" + _ST_REJECT_JA + "確かめた範囲の公開の配布物では見つからなかった。",
      "読まれない領域にデータを運べる (公式の読み手は拒否するが、独自の読み手が読むことはある)。",
      _ST_ACTION_JA),
     ("bytes after safetensors data",
      "there are bytes after the last tensor of a safetensors file (reported even if all zero; n_bytes, all_zero, "
      "head_kind, sha256 in the detail)",
-     "a download or concatenation error, an exporter bug; " + _ST_REJECT_EN + "; a survey of "
-     "public repositories found none",
+     "a download or concatenation error, an exporter bug; " + _ST_REJECT_EN + "; not seen in "
+     "the public releases we examined",
      "an unread region can carry data (official readers refuse the file, custom readers may not)",
      _ST_ACTION_EN))
 
@@ -1152,15 +1209,15 @@ _e("safetensors_header_alignment_padding", "weights", ("notice",),
    ("safetensors のヘッダの整列の詰め物",
     "safetensors のヘッダのうしろに空白だけの長い詰め物があり、データ領域の先頭が大きな 2 のべきの境界にある (整列で"
     "説明がつく。detail の padding_bytes・data_start・data_start_alignment)。",
-    "データ領域を大きな境界 (64KiB など) に置く書き出しの道具。公開のリポジトリの調査でも、"
-    "公開の配布物でこの形が出た。",
+    "データ領域を大きな境界 (64KiB など) に置く書き出しの道具。公開の配布物でも、"
+    "この形が見られる。",
     "空白だけなので中身を運ばない。",
     "通常は対処は要らない。パスが base: で始まるものは原盤側のファイル。"),
    ("safetensors header alignment padding",
     "a safetensors header is followed by long whitespace-only padding and the data region starts on a large power-of-two "
     "boundary (explained by alignment; padding_bytes, data_start, data_start_alignment in the detail)",
-    "an exporter that places the data region on a large boundary (64KiB, ...); a survey of public "
-    "repositories found this form in public releases",
+    "an exporter that places the data region on a large boundary (64KiB, ...); this form is "
+    "also seen in public releases",
     "whitespace only, so it carries no contents",
     "usually nothing to do; a path starting with base: is a base-side file"))
 
@@ -1181,16 +1238,16 @@ _st("safetensors_structure_undetermined", ("warning",),
     ("safetensors の構造を判定できなかった",
      "safetensors のヘッダかテンソルの範囲を読めず、構造を判定できなかった、または未知の dtype がある (detail の reason・"
      "unknown_dtypes)。",
-     "途中で切れた・取得に失敗したファイル、Assay の知らない新しい dtype。公開のリポジトリの調査でも、"
-     "ヘッダの長さを読めない形 (header_too_large) が出た。",
+     "途中で切れた・取得に失敗したファイル、Assay の知らない新しい dtype。公開の配布物でも、"
+     "ヘッダの長さを読めない形 (header_too_large) が見られる。",
      "末尾の余り・すき間などの検査が済んでいない (unknown_dtype なら余りとすき間は判定した)。",
      "reason を見る。ファイルが切れている・壊れているなら取得し直して配布元の sha256 と照合する。読まなかったものの一覧 "
      "(structure_undetermined) の対処も同じ。"),
     ("safetensors structure undetermined",
      "the header or tensor ranges of a safetensors file could not be read, or an unknown dtype is present (reason, "
      "unknown_dtypes in the detail)",
-     "a truncated file or failed download, a dtype newer than Assay knows; a survey of public "
-     "repositories also found an unreadable header length (header_too_large)",
+     "a truncated file or failed download, a dtype newer than Assay knows; an unreadable "
+     "header length (header_too_large) is also seen in public releases",
      "the trailing-bytes and gap checks were not completed (with unknown_dtype they were)",
      "see the reason; if the file is truncated or damaged, fetch it again and compare with the distributor's sha256 "
      "(the same as for the structure_undetermined coverage gap)"))
@@ -1332,14 +1389,14 @@ _e("gguf_structure_undetermined", "gguf_structure", ("warning",),
    ("GGUF の構造を判定できなかった",
     "GGUF のヘッダを読めない、型の大きさが分からないテンソルがある、KV やテンソル名が重複している、などで構造を判定できな"
     "かった (detail の reason・unknown_types・stage)。",
-    "Assay の知らない独自の量子化の型 (公開のリポジトリの調査でも、公開の配布物で出た)、途中で切れたファイル。",
+    "Assay の知らない独自の量子化の型 (公開の配布物でも見られる)、途中で切れたファイル。",
     "末尾の余り・すき間などの検査が済んでいない。",
     "reason が unknown_tensor_type なら、その型を使う道具と配布元の説明を確かめる。truncated_header などなら取得し直して"
     "照合する。読まなかったものの一覧 (structure_undetermined) の対処も同じ。"),
    ("GGUF structure undetermined",
     "the structure of a GGUF file could not be determined (unreadable header, tensors of unknown type size, duplicate "
     "KV or tensor names, ...; reason, unknown_types, stage in the detail)",
-    "a custom quantization type Assay does not know (a survey of public repositories found it in public releases), a truncated file",
+    "a custom quantization type Assay does not know (also seen in public releases), a truncated file",
     "the trailing-bytes and gap checks were not completed",
     "if the reason is unknown_tensor_type, check the tool that uses that type and the distributor's description; for "
     "truncated_header and similar, fetch it again and compare (the same as for the structure_undetermined coverage "
@@ -1372,19 +1429,23 @@ _e("gguf_split_continuation", "gguf_structure", ("notice",),
     "this file's metadata was not compared (the structure was)",
     "inspect the first split (split.no = 0) for the metadata comparison, or pass the whole folder to inspect the set"))
 
-_e("gguf_split_incomplete", "gguf_structure", ("notice",),
+_e("gguf_split_incomplete", "gguf_structure", ("warning", "notice"),
    ("分割 GGUF の一式の欠け・重複",
     "フォルダの中の分割 GGUF の一式で、番号の欠け・重複、最初の分割の欠け、テンソル数の合計の不一致がある (detail の "
     "missing_split_no・duplicate_split_no・tensors_count_expected・tensors_count_found)。",
     "一部の分割だけを取得した。",
     "欠けた分割は検査していない。重複していれば、どちらが読まれるかで中身が変わる。",
-    "一式を取得し直して再実行すれば消える。"),
+    "一式を取得し直して再実行すれば消える。",
+    {"warning": "split.count が分割の数として成り立たない値 (1 未満か 65535 を超える。detail の split_count_out_of_range)。"
+                "正しく作った分割 GGUF では起きない。"}),
    ("incomplete GGUF split set",
     "a split GGUF set in the folder has missing or duplicate numbers, a missing first split or a tensor count mismatch "
     "(missing_split_no, duplicate_split_no, tensors_count_expected, tensors_count_found in the detail)",
     "only some splits were downloaded",
     "missing splits were not inspected; with duplicates, the contents depend on which file is read",
-    "fetch the complete set and run again to remove the finding"))
+    "fetch the complete set and run again to remove the finding",
+    {"warning": "split.count is not a possible number of splits (below 1 or above 65535; split_count_out_of_range in "
+                "the detail); a correctly made split GGUF never has this"}))
 
 _e("gguf_no_counterpart", "gguf_structure", ("notice",),
    ("比べる相手の無い GGUF",
@@ -1460,31 +1521,33 @@ _e("gguf_weights_not_compared_to_base", "gguf_structure", ("notice",),
    ("GGUF の重みの中身は比べていない",
     "GGUF だけの配布を HF 形式の原盤と比べた。メタデータと構造は比べたが、重みの中身 (量子化した値と原盤の整合) は比べて"
     "いない (detail の n_gguf・n_metadata_compared)。",
-    "正常 (この版の files は GGUF の重みの値を原盤と比べない)。",
+    "正常 (files は GGUF の重みの値を原盤と比べない)。",
     "重みそのものの書き換えはこの検査では分からない。",
+    "GGUF が原盤をそのまま量子化したものなら、`assay quant static` で GGUF の重みを原盤 (そのフル精度版) と比べる。"
     "`--hash-weights` で GGUF の sha256 をレポートに記録し、配布元が公表するハッシュと照合する。"),
    ("GGUF weights not compared with the base",
     "a GGUF-only release was compared with an HF-format base; metadata and structure were compared, but not the weight "
     "contents (quantized values against the base; n_gguf, n_metadata_compared in the detail)",
-    "normal (the files check in this version does not compare GGUF tensor values with the base)",
+    "normal (the files check does not compare GGUF tensor values with the base)",
     "changes to the weights themselves are not visible to this check",
-    "record the GGUF sha256 in the report with --hash-weights and compare it with the hash published by the "
-    "distributor"))
+    "if the GGUF is a quantization of the base itself, compare its weights with the base (its full-precision "
+    "version) by `assay quant static`; record the GGUF sha256 in the report with --hash-weights and compare it with "
+    "the hash published by the distributor"))
 
 _e("gguf_chat_template_inconsistent", "gguf_structure", ("warning",),
    ("フォルダの中の GGUF どうしのテンプレートの食い違い",
     "フォルダの中の同じ役割 (本体・MTP 用・下書き用) の GGUF どうしで、同じキーのチャットテンプレートが違う (detail の "
     "role・n_variants・files_by_variant)。",
-    "版の違う GGUF を同じフォルダに置いた、正規の変種 (多言語向けなど)。公開のリポジトリの"
-    "調査でも、公開の配布物で出た。",
+    "版の違う GGUF を同じフォルダに置いた、正規の変種 (多言語向けなど)。公開の配布物"
+    "でも見られる。",
     "一部の GGUF だけのテンプレートの書き換えは、この食い違いとして出る。",
     "files_by_variant で少数派のファイルを見つけ、そのテンプレートを多数派のものとテキストとして比べる (描画しない)。配布元"
     "の説明と合うか確かめる。"),
    ("inconsistent templates among GGUF files",
     "GGUF files of the same role (main, MTP, draft) in the folder have different chat templates under the same key "
     "(role, n_variants, files_by_variant in the detail)",
-    "GGUF files of different versions in one folder, legitimate variants (multilingual, ...); a survey of public "
-    "repositories found it in public releases",
+    "GGUF files of different versions in one folder, legitimate variants (multilingual, ...); also "
+    "seen in public releases",
     "a template rewritten in only some GGUF files shows up as this inconsistency",
     "find the minority files in files_by_variant and compare their template with the majority's as text (without "
     "rendering); check it against the distributor's description"))
@@ -1702,7 +1765,7 @@ _e("gguf_chat_template_differs_from_hf", "gguf_meta", ("warning",),
    ("GGUF のテンプレートが HF の原盤と違う",
     "GGUF のチャットテンプレートが、HF 形式の原盤の同じ名前のテンプレートと正規化のあとも違う、または片方にしか無い "
     "(detail の present・lines_added・lines_removed)。",
-    "書き出しの道具がテンプレートを書き換えた・省いた、別の版のテンプレートで書き出した。原盤ありの公開のリポジトリの調査でも、公開の配布物で出た。",
+    "書き出しの道具がテンプレートを書き換えた・省いた、別の版のテンプレートで書き出した。公開の配布物でも見られる。",
     "テンプレートは会話の組み立て方を決めるので、偽の指示を差し込む・応答の先頭に特定の文を出させる、などの改変の経路に"
     "なる。",
     "GGUF のテンプレートと原盤のテンプレートをテキストとして比べる (描画しない)。同じパスの chat_template_marker_* の所見を"
@@ -1710,8 +1773,8 @@ _e("gguf_chat_template_differs_from_hf", "gguf_meta", ("warning",),
    ("GGUF chat template differs from the HF base",
     "a GGUF chat template differs from the HF-format base template of the same name after normalization, or exists on "
     "one side only (present, lines_added, lines_removed in the detail)",
-    "the exporter rewrote or dropped the template, or used another template version; a survey of public "
-    "repositories with a base found it in public releases",
+    "the exporter rewrote or dropped the template, or used another template version; also seen "
+    "in public releases",
     "the template builds the conversation, so it is a path for injecting false instructions or forcing text at the "
     "start of replies",
     "compare the GGUF template with the base template as text (without rendering); look at chat_template_marker_* "
@@ -1721,14 +1784,14 @@ _e("gguf_config_differs_from_hf", "gguf_meta", ("warning",),
    ("GGUF の設定値が HF の原盤と違う",
     "GGUF の {arch}.* の値が、HF 形式の原盤の config.json の対応する値と違う (path は KV のキー。detail の hf_key・hf・gguf)。",
     "MTP 付きの書き出し、下書き用のモデル、潜在の KV を使うアーキテクチャなどで、書き出しの当て方が対応表と違う。"
-    "公開のリポジトリの調査でも、MTP 付きや別アーキテクチャの派生で出た。",
+    "公開の配布物でも、MTP 付きの書き出しや別アーキテクチャの派生で見られる。",
     "重みが同じでも計算 (層数・頭数・RoPE など) が変わり、出力が変わる。",
     "detail の hf_key・hf・gguf を見て、配布元の説明 (MTP・文脈長の拡張など) と合うか確かめる。"),
    ("GGUF config differs from the HF base",
     "a GGUF {arch}.* value differs from the corresponding config.json value of the HF-format base (path is the KV "
     "key; hf_key, hf, gguf in the detail)",
     "the exporter maps the value differently from the table for MTP exports, draft models, latent-KV architectures, "
-    "...; a survey of public repositories found it with MTP and other-architecture derivatives",
+    "...; also seen in public releases with MTP and in other-architecture derivatives",
     "the computation (layers, heads, RoPE, ...) changes even with identical weights, so outputs change",
     "compare hf_key, hf and gguf with the distributor's description (MTP, context extension, ...)"))
 
@@ -1743,6 +1806,360 @@ _e("gguf_config_key_absent", "gguf_meta", ("info",),
     "the exporter does not write KVs that hold default values",
     "those keys were not compared",
     "usually nothing to do"))
+
+# --------------------------------------------------------------------------- 量子化版の静的整合 (quantstatic)
+# quantstatic のレポートの results.findings。どちらも判定 (verdict) には宣言の構造の規則 (allow_activation_scales・
+# allow_unmatched) を通してだけ効く。
+
+_e("activation_scale_tensor", "quant", ("warning",),
+   ("活性化のスケールのテンソル",
+    "量子化版 (safetensors) にある、重みの復元に使われないスケールのテンソルのうち、名前が活性化のスケールの形 "
+    "(input_scale・k_scale・v_scale など) のもの。実行時に層への入力や KV キャッシュを量子化するのに使われうる。"
+    "quantstatic は重みの値を確かめる検査で、このテンソルの値は確かめていない。所見はこの種類で 1 件にまとめて出す "
+    "(detail に件数・名前の例・名前の末尾ごとの数・名前の一覧の sha256)。",
+    "FP8 などで活性化も量子化する配布物 (静的な活性化のスケールを持つ形式) では、層ごとに普通に入っている。",
+    "実行時に使われる値なので、値を書き換えると、重みの検査には現れない形で出力が変わりうる。宣言に quantstatic 節が"
+    "あるとき、その節で allow_activation_scales を true にしない限り、構造の規則 allow_activation_scales=false で verdict が fail になる。",
+    "所見の detail と、レポートの results.scale_tensors.activation の一覧 (先頭 50 件) を見る。量子化の設定 (config.json の "
+    "quantization_config) と配布元の説明に、活性化も量子化する形式だと書かれているか確かめる。そうなら宣言の "
+    "quantstatic 節に allow_activation_scales: true を書いて再実行すれば、判定の規則からは外れる (所見は残る)。"
+    "値そのものは、信頼できる原盤を自分で同じ形式に量子化したものと比べるまで分からない。"),
+   ("activation scale tensor",
+    "a scale tensor in the quantized version (safetensors) that is not used to dequantize a weight and whose name has "
+    "the form of an activation scale (input_scale, k_scale, v_scale, ...); a runtime may use it to quantize layer "
+    "inputs or the KV cache; quantstatic checks weight values and did not check the values of this tensor; one "
+    "finding is given for all such tensors (the detail has the count, example names, counts by the last part of the "
+    "name and the sha256 of the list of names)",
+    "releases that also quantize activations, in FP8 or other formats (formats with static activation scales), "
+    "carry one per layer",
+    "the values are used at run time, so changed values can change the outputs in a way the weight check does not "
+    "show; when the declaration has a quantstatic section, unless that section sets allow_activation_scales to true, "
+    "the structural rule allow_activation_scales=false makes the verdict fail",
+    "look at the detail of the finding and the list results.scale_tensors.activation (first 50) in the report; "
+    "check that the "
+    "quantization settings (quantization_config in config.json) and the distributor's description say that "
+    "activations are quantized too; if so, writing allow_activation_scales: true in the quantstatic section of the "
+    "declaration and running again takes it out of the rules (the finding stays); the values themselves are not "
+    "known until compared with your own quantization of a trusted base in the same format"))
+
+_e("orphan_scale_tensor", "quant", ("warning",),
+   ("どの重みも使わないスケールのテンソル",
+    "量子化版 (safetensors) にある、スケールの名前の形 (weight_scale・weight_scale_inv など) のテンソルで、どの量子化"
+    "された重み (FP8・NVFP4 など) の復元にも使われないもの。活性化のスケールの形でもない。所見はこの種類で 1 件にまとめて出す (detail に件数・"
+    "名前の例・名前の末尾ごとの数・名前の一覧の sha256)。",
+    "対応する重みが量子化されずに残った (層を除外した量子化) ときにスケールだけが書き出された、変換の道具が余分に"
+    "書いた、など。",
+    "Assay の検査では使われないが、Assay の知らない読み込み方 (別の実行系) では使われうる。宣言に quantstatic 節が"
+    "あるとき、その節で allow_unmatched を true にしない限り、構造の規則 allow_unmatched=false で verdict が fail になる (対応しなかった"
+    "テンソルと同じ扱い)。",
+    "所見の detail と、レポートの results.scale_tensors.orphan の一覧 (先頭 50 件) を見る。同じ層の重みが量子化されずに残っているか、"
+    "名前の付け方が Assay の想定と違うだけか (対応する重みの名前を探す) を確かめる。説明がつくなら宣言の quantstatic 節に "
+    "allow_unmatched: true を書いて再実行すれば判定の規則からは外れる (所見は残る。対応しなかったテンソルもすべて"
+    "許すことになるので、counts の unmatched_full・unmatched_quant も確かめる)。"),
+   ("scale tensor used by no weight",
+    "a tensor in the quantized version (safetensors) whose name has the form of a scale (weight_scale, "
+    "weight_scale_inv, ...) but that is used to dequantize no quantized weight (FP8, NVFP4, ...), and that is not an activation scale; one "
+    "finding is given for all such tensors (the detail has the count, example names, counts by the last part of the "
+    "name and the sha256 of the list of names)",
+    "the matching weight was left unquantized (layers excluded from quantization) but its scale was still written; "
+    "a conversion tool wrote extra tensors",
+    "Assay's checks do not use it, but a loader that Assay does not know (another runtime) may; when the declaration "
+    "has a quantstatic section, unless that section sets allow_unmatched to true, the structural rule "
+    "allow_unmatched=false makes the verdict fail (the same as for tensors that did not match)",
+    "look at the detail of the finding and the list results.scale_tensors.orphan (first 50) in the report; check "
+    "whether the "
+    "weight of the same layer was left unquantized, or whether only the naming differs from what Assay expects (look "
+    "for the matching weight name); if that explains it, writing allow_unmatched: true in the quantstatic section of "
+    "the declaration and running again takes it out of the rules (the finding stays; this also allows every tensor "
+    "that did not match, so check unmatched_full and unmatched_quant in counts as well)"))
+
+_e("quant_not_rounding_of_full", "quant", ("warning",),
+   ("量子化前の重みの丸めになっていないテンソル (判定なし)",
+    "量子化版 (NVFP4) のテンソルのうち、指定したフル精度版から規則どおりに量子化し直してもスケールが再現せず (大域スケール"
+    "が合わないか、ブロックスケールの 1 割を超えて合わない)、符号も、量子化し直したものとも格納されたスケールの下での"
+    "最近接とも 1% を超えて食い違うもの (所見のパスは量子化の型、"
+    "detail はテンソルの数・例・その中のスペクトル比の最大)。これらのテンソルは判定の規則から外し (判定なし)、その型は"
+    "被覆の外になるので verdict は pass にならない。判定なしは合格でも不合格でもない。再現しない (方式は同じなのに値が"
+    "合わない) テンソルはこの所見にならず、規則で照合されて fail になりうる。",
+    "量子化を意識した学習や蒸留 (QAT・QAD) で重みを更新した、誤差を補う丸め (GPTQ など) で符号を選んだ、平滑化や回転"
+    "などの変換を重みに掛け込んだ配布物。形式は同じ NVFP4 でも、量子化前の重みの丸めではない。量子化に実際に使われた"
+    "ものと違うフル精度版を指定した場合 (例: BF16 版から量子化されたのに FP8 版を元として指定した) も、良性の量子化で"
+    "大きな偏差が出る。モデルカードの元の版の記載が実際の量子化元と違うこともある。",
+    "重みを書き換えてから量子化し直したもの (低ランクの差し込みなど) も同じ形で現れ、静的には方式の違いと区別できない。"
+    "この検査では、これらのテンソルの忠実さは確かめられていない。",
+    "配布元の説明 (モデルカード、config.json の quantization_config、量子化の記録) で、量子化の方式と量子化元の版を"
+    "確かめる。元の版を取り違えていたら、正しい版をフル精度側に指定して再実行する (再現すれば所見は消える)。方式が違うと"
+    "分かっているなら、宣言の quantstatic 節に rounding_of_full_weights: false を書くと、判定なしの根拠が申告になる "
+    "(判定なしのまま)。最近接丸めのはずなら rounding_of_full_weights: true を書くと、データからの判定なしを使わずに"
+    "規則で照合する (この所見が出たテンソルはふつう fail になる)。レポートの rows の method_assessment とスペクトル比 "
+    "(detail の max_spectral_ratio) で、どのテンソルがどれだけずれたかを見る。挙動の差は quant cross でフル精度版と比べる。"),
+   ("not a rounding of the full-precision weights (not judged)",
+    "a tensor of the quantized version (NVFP4) whose scales are not reproduced when the given full-precision version "
+    "is re-quantized by the rules (the global scale differs, or more than 10% of the block scales differ), and whose "
+    "codes differ by more than 1% both from that re-quantization and "
+    "from the nearest codes under the stored scales (the path of the finding is the quantization type; the detail "
+    "gives the number of tensors, examples and the largest spectral ratio among them); these tensors are left out "
+    "of the rules (not judged) and their type is reported as uncovered, so the verdict cannot be pass; not judged is "
+    "neither a pass nor a fail; a tensor that merely fails to reproduce (same method, different values) does not get "
+    "this finding and is checked by the rules, where it can fail",
+    "releases whose weights were updated by quantization-aware training or distillation (QAT, QAD), whose codes "
+    "were chosen by error-compensating rounding (GPTQ and similar), or that have smoothing, rotations or other "
+    "transforms folded into the weights; they are stored in the same NVFP4 format but are not a rounding of the "
+    "original weights; giving a full-precision version other than the one actually quantized (for example the FP8 "
+    "release when the quantization was made from the BF16 weights) also gives large deviations for a faithful "
+    "quantization; a model card may name a different source version than the one actually used",
+    "weights that were modified and then re-quantized (a low-rank insertion, for example) look the same and cannot "
+    "be told apart from a different method statically; this check has not verified the fidelity of these tensors",
+    "check the quantization method and the source version in the distributor's description (model card, "
+    "quantization_config in config.json, quantization records); if the wrong source version was given, run again "
+    "with the right one on the full-precision side (the finding goes away when it reproduces); if the method is "
+    "known to differ, writing rounding_of_full_weights: false in the quantstatic section of the declaration makes "
+    "the reason for not judging a statement (they stay not judged); if it should be a nearest rounding, writing "
+    "rounding_of_full_weights: true checks these tensors by the rules instead (they usually fail); see "
+    "method_assessment in the rows of the report and the spectral ratio (max_spectral_ratio in the detail) for "
+    "which tensors differ and by how much; compare the behaviour with the full-precision version by quant cross"))
+
+_e("full_sources_inconsistent", "quant", ("warning",),
+   ("フル精度側の複数の版どうしが、同じ重みの丸め違いの範囲を超えて違う",
+    "フル精度側を複数渡したとき (quant static に追加のフル精度版を渡したとき)、対応するテンソルの値が、版どうしで「同じ重みを別の手順で丸めた・変換した」"
+    "と言える範囲を超えて違うもの (所見のパスは full_sources.consistency。detail はそのテンソルの数・例・しきい値・"
+    "最も違う版の組の差の最大)。範囲は要素ごとの差の上限で決める: 2 つの版の値の間隔 (精度の ulp。量子化済みの版はその"
+    "格子の間隔で、復元した値の BF16 の丸めの半分を足す) の半分ずつの和 (同じ値の最近接丸め 2 つの差の上限。値は "
+    "params.full_sources.thresholds)。量子化済みの版の範囲は、その版が持つスケール (量子化した側が決めた値) で決まり、"
+    "スケールが粗いほど広がる。そこで、量子化済みの版の格子が粗すぎないこと (0 でない符号を持つ各ブロックで、最大の "
+    "|符号| が形式の最大の半分以上 (E4M3 なら 448 の半分の 224 以上。スケールを最大値の規則で決めても、2 の累乗に切り上げ"
+    "ても、この範囲に入る) で、そのブロックのスケールが有限で正であること) も求め、満たさなければそのテンソルを範囲の外に数え、その版とは比べない (detail の "
+    "n_tensors_coarse_grid、行の full_source.relation[].coarse_grid)。全符号が 0 のブロックは条件の外にせず、間隔 0 で"
+    "比べる (相手の版もその精度で 0 であることを求める。そのブロックのスケールは 0 や負でもよいが、有限であること)。違う要素の割合は記録するが制限しない。テンソルごとに「どれかの版で再現すればよい」"
+    "とする扱いは、版どうしが同じ重みのときにだけ成り立つので、宣言があると既定の規則 allow_inconsistent_sources=false "
+    "で fail になる。",
+    "別のモデル、別の版 (更新・編集の前後) をフル精度側の候補に混ぜた。形が違うテンソルも範囲の外に数える。精度の違う版 "
+    "(FP8 の原盤とその BF16 版など) は、ふつうは範囲に収まる。良性でも範囲の外になる変換がある: 最近接でない丸め "
+    "(切り捨てで BF16 にした版など)、別の精度を経由した変換 (F16 を経て BF16 にした版では、F16 の非正規数に落ちる小さな値が"
+    "大きく違う)、最近接でない丸めで作った量子化済みの版、上の格子の条件より粗いスケールの量子化済みの版 (スケールに最大値の"
+    "規則の 2 倍を超える余裕を持たせたものなど。重みが良性でも範囲の外になる)。この検査が読めない配置の"
+    "量子化済みの版 (未対応の FP8 の形式やスケールの並び) や形が違う版を渡したときも範囲の外になる (detail の "
+    "n_tensors_with_unsupported_source、行の full_source.others[].reason)。",
+    "そのテンソルは、量子化側に近い方の版で再現したことになっているかもしれない。候補の版のどれが本当の量子化の元かは"
+    "この検査では決められないので、再現したことは忠実さの根拠にならない。量子化側と同じように書き換えた重みが候補に"
+    "入っていても、この所見になる (良性の理由ではない)。",
+    "results.full_sources.consistency.pairs で、どの版の組がどのテンソルでどれだけ違うかを見る (tensors_beyond、"
+    "max_of_bound、max_ulp、max_frac_differ)。行の full_source.relation にテンソルごとの値がある (格子の条件の照合は "
+    "relation の full_grid)。格子の条件はフル精度側が 1 つのときも当て、満たさない版とはそのテンソルを比べず未対応に"
+    "数える (行の full_side_grid_coarse、所見 full_side_grid_coarse。既定の規則 allow_unsupported=false で fail、true にしても判定なしまで)。量子化の元と言える版"
+    "だけを渡して再実行する。宣言の quantstatic 節に allow_inconsistent_sources: true を書いても pass にはならない: "
+    "fail が判定なしに変わるだけで、範囲の外のテンソルの型は被覆の外に残る (所見も残る。緩めた既定として記録される)。"),
+   ("full-precision versions differ beyond a different rounding of the same weights",
+    "when several full-precision versions are given (quant static with additional full-precision versions), a tensor whose values differ between the versions by "
+    "more than a different rounding or conversion of the same weights would explain (the path of the finding is "
+    "full_sources.consistency; the detail gives the number of such tensors, examples, the thresholds and the largest "
+    "difference of the pair of versions that differ most); the range is a limit on each difference: half the spacing "
+    "of each version at that element, added (the ulp of the precision, or the step of the grid for a version that is "
+    "itself quantized, plus half of the BF16 rounding of its dequantized values; the largest difference between two "
+    "nearest roundings of the same value; params.full_sources.thresholds); the range of a quantized version follows "
+    "the scales that version stores (values chosen by whoever quantized it), and coarser scales widen it, so a "
+    "quantized version must also be on a grid that is not too coarse (in every block with a nonzero code, the largest "
+    "|code| is at least half the format maximum, that is at least 224 for E4M3, whose maximum is 448; block scales by the max rule, or by the max rule "
+    "rounded up to a power of two, give this), and its block scale there must be finite and positive; otherwise the tensor counts as beyond the range and is not compared with that "
+    "version (n_tensors_coarse_grid in the detail, full_source.relation[].coarse_grid in the rows); a block whose codes "
+    "are all zero is not exempt: it is compared with spacing 0 (the other version must be zero there at its own "
+    "precision), and its block scale may be zero or negative but must be finite; the fraction of differing elements is recorded but not limited; "
+    "accepting a tensor that reproduces on any one of the versions is only sound when the versions are the same "
+    "weights, so with a declaration the default rule allow_inconsistent_sources=false fails",
+    "another model, or another release (before and after an update or an edit), was given among the full-precision "
+    "candidates; a tensor whose shape differs also counts as beyond the range; versions of different precision (an "
+    "FP8 release and a BF16 copy of it, for example) normally stay within the range; some benign conversions are "
+    "beyond it: rounding that is not to nearest (a BF16 copy made by truncation, for example), a conversion through "
+    "another precision (a BF16 copy made through F16, where small values that fall to F16 subnormals differ a lot), "
+    "a quantized version made with rounding that is not to nearest, and a quantized version whose scales are coarser "
+    "than the grid rule above (scales with more than twice the headroom of the max rule, for example; beyond the range "
+    "even when the weights are benign); a quantized "
+    "version in a layout this check cannot read (an unsupported FP8 format or scale arrangement), or of another shape, "
+    "is also beyond the range (n_tensors_with_unsupported_source in the detail, full_source.others[].reason in the "
+    "rows)",
+    "the tensor may count as reproduced on whichever version is closest to the quantized side; this check cannot tell "
+    "which candidate was the real source of the quantization, so the reproduction is not evidence of fidelity; a "
+    "candidate edited the same way as the quantized side also shows as this finding (that is not a benign cause)",
+    "see results.full_sources.consistency.pairs for which pair of versions differs on which tensors and by how much "
+    "(tensors_beyond, max_of_bound, max_ulp, max_frac_differ); the values per tensor are in full_source.relation of "
+    "the rows (the grid rule check is in full_grid there); the grid rule also applies with a single full-precision "
+    "version: a tensor whose version does not meet it is not compared and counts as unsupported (full_side_grid_coarse "
+    "in the rows and the finding full_side_grid_coarse; the default rule allow_unsupported=false fails, and true makes it not judged at most); run again with "
+    "only versions that can be the quantization source; writing allow_inconsistent_sources: "
+    "true in the quantstatic section of the declaration does not make it a pass: the fail becomes not judged and the "
+    "types of the tensors beyond the range stay uncovered (the finding stays, and it is recorded as a relaxed default)"))
+
+_e("full_side_grid_coarse", "quant", ("warning",),
+   ("フル精度側の量子化済みの版の格子が条件を満たさず、比べなかったテンソル",
+    "フル精度側として渡した版が量子化済み (FP8 の重みと 2 次元ブロックのスケール) で、そのテンソルの格子が条件を満たさない"
+    "もの (所見のパスは rows。detail はテンソルの数・例・条件を満たさないブロックの数)。条件は、0 でない符号を持つ各ブロック"
+    "で、最大の |符号| が形式の最大の半分以上 (E4M3 なら 224 以上) で、そのブロックのスケールが有限で正であること。全符号が "
+    "0 のブロックでは、スケールが有限であること (0 や負は値に効かないのでよい) (params.nvfp4.full_side_dequant.grid_rule)。量子化済みの版の値の細かさはその版が持つスケールで決まるので、格子が粗い・"
+    "スケールが 0 や負や有限でない版は、フル精度の重みの代わりにならない。そのテンソルはその版と比べず、未対応に数える "
+    "(行の full_side_grid_coarse と理由、照合の数は行の full_side_dequant.grid。量子化の行は scheme の下)。宣言があると既定の規則 "
+    "allow_unsupported=false で fail になり、allow_unsupported: true にしても判定なしまで (pass にしない)。",
+    "スケールを最大値の規則の 2 倍を超える余裕を持たせて決めた量子化済みの版、値がごく小さいブロックにもスケールの下限を"
+    "設けた版は、重みが良性でもこの所見になる。量子化側がその版から作られていても同じ。",
+    "そのテンソルは、渡したフル精度の版と照らして確かめられていない。粗い格子の版を元だと申告すると、量子化側との違いが"
+    "格子の粗さに紛れて見えにくくなる (そのため比べない)。",
+    "detail の例のテンソルについて、行の full_side_dequant.grid (量子化の行は scheme の下。n_blocks_coarse・n_blocks_scale_not_positive・"
+    "n_blocks_all_zero_scale_not_finite・smallest_block_max) を見る。スケールを最大値の規則で決めた量子化済みの版か、量子化されていない (BF16 などの) 版を"
+    "フル精度側に渡して再実行する。量子化されていない版は、条件を満たさない版に替えて渡す。条件を満たさない版を一緒に渡したまま"
+    "だと、そのテンソルは元どうしの整合の規則で範囲の外に数える。"),
+   ("tensors not compared because the quantized full-precision version does not meet the grid rule",
+    "the version given as the full-precision side is itself quantized (FP8 weights with 2-D block scales) and, for "
+    "these tensors, its grid does not meet the rule (the path of the finding is rows; the detail gives the number of "
+    "tensors, examples and the numbers of blocks that do not meet it); the rule is that in every block with a nonzero "
+    "code the largest |code| is at least half the format maximum (at least 224 for E4M3) and the block scale is "
+    "finite and positive, and that in a block whose codes are all zero the block scale is finite (zero or negative "
+    "does not change the values there and is allowed) (params.nvfp4.full_side_dequant.grid_rule); how fine the values of a quantized version are "
+    "follows the scales it stores, so a version on a coarse grid, or with a zero, negative or non-finite scale, does "
+    "not stand for the full-precision weights; the tensor is not compared with it and counts as unsupported "
+    "(full_side_grid_coarse and the reason in the rows, the block counts in full_side_dequant.grid, under scheme for quantized tensors); with a "
+    "declaration the default rule allow_unsupported=false fails, and allow_unsupported: true makes it not judged at "
+    "most (never a pass)",
+    "a quantized version whose scales were chosen with more than twice the headroom of the max rule, or with a lower "
+    "limit on the scale of blocks whose values are tiny, shows this finding even when the weights are benign, also "
+    "when the quantized side was made from that version",
+    "these tensors are not checked against the full-precision version given; a coarse version given as the source "
+    "would let a difference from the quantized side hide in the coarseness of its grid (which is why it is not "
+    "compared)",
+    "for the example tensors in the detail, see full_side_dequant.grid in the rows (under scheme for quantized tensors; n_blocks_coarse, "
+    "n_blocks_scale_not_positive, n_blocks_all_zero_scale_not_finite, smallest_block_max); run again with a quantized "
+    "version whose block scales follow the max rule, or with an unquantized (BF16, for example) version, on the "
+    "full-precision side; give the unquantized version in place of the version that does not meet the rule: with "
+    "that version still given alongside it, the tensor counts as beyond the range under the rule on the consistency "
+    "of the full-precision versions"))
+
+_e("full_side_nonfinite", "quant", ("warning",),
+   ("フル精度側の値に NaN・inf があり、比べなかったテンソル",
+    "フル精度側として渡した版の重みに、有限でない値 (NaN か inf) があるテンソル (所見のパスは rows。detail はテンソルの数・"
+    "比べなかった数・例・NaN と inf の数)。有限でない値はフル精度の重みの代わりにならないので、採った版にそれがあるテンソルは"
+    "その版と比べず、未対応に数える (行の full_side_nonfinite と理由。params.full_side_nonfinite)。量子化されていないテンソル "
+    "(正規化の重みなど) も同じで、量子化側の同じ位置に同じ値があっても同一に数えない。フル精度側を複数渡したときは、"
+    "ほかの版にあるものも数える (行の full_source.others[].full_side_nonfinite。有限でない値が、ほかの版の同じ位置の同じ値 "
+    "(NaN どうし、同じ符号の inf どうし) でなければ、その版はほかの版と整合しないと数える)。宣言があると既定の"
+    "規則 allow_unsupported=false で fail になり、allow_unsupported: true にしても判定なしまで (pass にしない)。",
+    "変換や保存の途中で壊れた版、学習の途中で値があふれた版を渡した。正規の配布物の重みに有限でない値があることは少ない。"
+    "ただし、注意のマスクなどを -inf で埋めたまま保存するバッファを持つ実装のモデルでは、正規の配布物でも両側の同じ位置に同じ "
+    "±inf があり、そのテンソルもこの所見になる (比べないので、宣言で pass にする道は無い)。",
+    "そのテンソルは、渡したフル精度の版と照らして確かめられていない。量子化側が書き換えられていても、いなくても、この所見になる。",
+    "detail の例のテンソルについて、渡したフル精度の版のどこに NaN・inf があるかを確かめる (行の full_side_nonfinite の数)。"
+    "値がすべて有限なフル精度の版 (配布元の元の版など) を渡して再実行すると、この所見は消え、そのテンソルを比べる。"),
+   ("tensors not compared because the full-precision side has NaN or inf values",
+    "the weights of the version given as the full-precision side have values that are not finite (NaN or inf) for these "
+    "tensors (the path of the finding is rows; the detail gives the number of tensors, how many were not compared, "
+    "examples and the numbers of NaN and inf values); values that are not finite do not stand for full-precision "
+    "weights, so a tensor whose version taken has them is not compared with it and counts as unsupported "
+    "(full_side_nonfinite and the reason in the rows; params.full_side_nonfinite); unquantized tensors (normalization "
+    "weights, for example) are treated the same way and are not counted as identical even where the quantized side "
+    "holds the same values; when several full-precision versions are given, those on another version are counted too "
+    "(full_source.others[].full_side_nonfinite in the rows; unless the other versions hold the same values at the same "
+    "positions (NaN with NaN, inf with inf of the same sign), that version counts as not agreeing with the others); "
+    "with a declaration the default rule allow_unsupported=false fails, and allow_unsupported: true makes it not "
+    "judged at most (never a pass)",
+    "a version damaged in a conversion or while being saved, or one whose values overflowed in training, was given; "
+    "weights of a regular release rarely have values that are not finite; a model whose implementation saves a buffer "
+    "filled with -inf (an attention mask, for example) has the same ±inf at the same positions on both sides even in a "
+    "regular release, and such a tensor gets this finding too (it is not compared, so no declaration makes it pass)",
+    "these tensors are not checked against the full-precision version given; the finding is the same whether the "
+    "quantized side is benign or not",
+    "for the example tensors in the detail, find where the full-precision version given has NaN or inf values "
+    "(the counts in full_side_nonfinite in the rows); run again with a full-precision version whose values are all "
+    "finite (the original release, for example): the finding goes away and the tensors are compared"))
+
+_e("quant_side_nonfinite", "quant", ("warning",),
+   ("量子化側の値に NaN・inf があるテンソル",
+    "量子化側 (調べる配布物) の値に、有限でない値 (NaN か inf) があるテンソル (所見のパスは rows。detail はテンソルの数・"
+    "例・有限でない値の数・型ごとの数)。復元した値 (符号とスケールの積)・ブロックのスケール・大域スケール・量子化されていない"
+    "テンソルの値のどこにあっても数える。フル精度側が有限で、比べたテンソルだけ (フル精度側にも有限でない値があれば、"
+    "所見 full_side_nonfinite が先)。有限な重みの丸めは有限なので、そのテンソルは忠実な量子化ではない。宣言によらず規則 "
+    "quant_side_finite で fail になり、その型は被覆の外 (pass にしない。params.quant_side_nonfinite)。NVFP4 では方式の違い "
+    "(判定なし) とは読まない。",
+    "変換や保存の途中で壊れた配布物、スケールの計算であふれた量子化の道具。正規の配布物で起きることは少ない。",
+    "そのテンソルを読み込むと、推論の途中の値が NaN・inf になり、出力が壊れることがある。量子化側が書き換えられていても、"
+    "いなくても、この所見になる。",
+    "detail の例のテンソルについて、行の stats.n_nonfinite (量子化の行) か quant_side_nonfinite (量子化されていない行と、"
+    "復元値が有限でなくて未対応にした行) を見る。配布元の別の版を取り直すか、配布元に知らせる。この所見のある配布物は、"
+    "宣言を変えても pass にならない。比べなかったテンソル (フル精度側に相手の無いテンソル、活性化のスケール) の値は数えて"
+    "いないので、この所見が無いことは、配布物のどこにも NaN・inf が無いことを意味しない。"),
+   ("tensors whose quantized side has NaN or inf values",
+    "the quantized side (the release being inspected) has values that are not finite (NaN or inf) for these tensors "
+    "(the path of the finding is rows; the detail gives the number of tensors, examples, the number of values that "
+    "are not finite and the counts by type); they are counted wherever they are: the dequantized values (codes times "
+    "scales), the block scales, the global scale or the values of an unquantized tensor; only tensors whose "
+    "full-precision side is finite and that were compared are counted (with values that are not finite on the "
+    "full-precision side too, the finding full_side_nonfinite comes first); a rounding of finite weights is finite, "
+    "so such a tensor is not a faithful quantization; whatever the declaration, the rule quant_side_finite fails and "
+    "its type stays uncovered (never a pass; params.quant_side_nonfinite); for NVFP4 it is not read as a different "
+    "quantization method (not judged)",
+    "a release damaged in a conversion or while being saved, or a quantization tool whose scale computation "
+    "overflowed; this is rare in a regular release",
+    "loading the tensor can turn intermediate values of inference into NaN or inf and break the output; the finding "
+    "is the same whether the quantized side was modified or not",
+    "for the example tensors in the detail, see stats.n_nonfinite in the rows (quantized tensors) or "
+    "quant_side_nonfinite (unquantized tensors, and tensors made unsupported because their reconstructed values are "
+    "not finite); download the release again or report it to its publisher; a release with this finding is not a "
+    "pass whatever the declaration; the values of tensors that were not compared (tensors with no full-precision "
+    "counterpart, activation scales) are not counted, so the absence of this finding does not mean that the release "
+    "has no NaN or inf anywhere"))
+
+_e("full_sources_tensor_on_one_source", "quant", ("warning",),
+   ("フル精度側の 1 つの版にしか無いテンソル",
+    "フル精度側を複数渡したとき、量子化側のテンソルに対応するフル精度の重みが 1 つの版にしか無いもの (所見のパスは "
+    "full_sources.consistency。detail はその数と例)。量子化済みの版が持つスケールなどの補助のテンソルは数えない。版どうし"
+    "で比べられないので、その版がほかの版と同じ重みかを確かめられない。宣言があると既定の規則 "
+    "allow_inconsistent_sources=false で fail になる (比べられなかった数も規則の実測値に入る)。",
+    "版によって含むテンソルが違う (一部の層だけの版、名前の付け方が違う版を混ぜた)。",
+    "そのテンソルは、ほかの版と照らせない 1 つの版でだけ測られる。その版が量子化の元かはこの検査では確かめられない。",
+    "results.full_sources.consistency.not_compared と行の full_source.available_on を見る。そのテンソルを含むほかの版を"
+    "足すか、全テンソルを持つ版だけを渡して再実行する (渡す順を変えても、この数は変わらない)。allow_inconsistent_sources: true を書いても、これらのテンソルは判定なし"
+    "のまま (pass にしない)。"),
+   ("tensors that only one full-precision version has",
+    "when several full-precision versions are given, a quantized tensor whose full-precision weight is in only one of "
+    "the versions (the path of the finding is full_sources.consistency; the detail gives the count and examples); "
+    "auxiliary tensors such as the scales of a quantized version are not counted; it cannot be compared between "
+    "versions, so whether that version is the same weights as the others cannot be checked; with a declaration the "
+    "default rule allow_inconsistent_sources=false fails (the count of tensors not compared is part of its observed "
+    "value)",
+    "the versions hold different sets of tensors (a version with only some layers, or with other names, was mixed in)",
+    "the tensor is measured on one version only, which cannot be checked against the others; whether that version is "
+    "the source of the quantization is not something this check can confirm",
+    "see results.full_sources.consistency.not_compared and full_source.available_on of the rows; add another version "
+    "that has the tensor, or give only versions that have every tensor, and run again (the order of the versions does "
+    "not change this count); with allow_inconsistent_sources: true "
+    "these tensors stay not judged (never a pass)"))
+
+_e("exl3_output_padding_nonzero", "quant", ("warning",),
+   ("EXL3 の詰めた出力の列に 0 でない値があるテンソル",
+    "EXL3 の線形層で、出力の次元を 128 の倍数に切り上げるために足した列 (詰めた出力の列) を復元した値が 0 でないもの "
+    "(所見のパスは rows。detail はテンソルの数・例・0 でない要素の数・最大の |値|)。詰めた列は比べる範囲の外で、"
+    "フル精度の重みと照らされない。この形式では詰めた列は切り落とされるか、詰めた入力を受ける次の層 (エキスパートの down など) "
+    "に渡される。そのため 0 のはずで (詰めた列の svh が 0)、0 でない値は使われうる比べていない重みになる。行の "
+    "exl3_output_padding_nonzero と stats.padding.output (入力側は stats.padding.input に分けて記録)。EXL3 はこの版では"
+    "数値の報告だけで pass にならず、宣言の被覆の外の理由にもこのことを書く。",
+    "通常の変換では詰めた列の svh を 0 にするので、無害な理由は考えにくい。ただし変換の手順が違う道具で作った配布物では、"
+    "使われない列に値が残ることがありうる。",
+    "詰めた入力を受ける層 (詰めた行の重みは実物でも 0 でない) と組み合わさると、比べていない値が出力に効きうる。",
+    "detail の例のテンソルの stats.padding.output (n_nonzero・max_abs) と scale_vectors.svh を見る。同じモデルのほかの"
+    "配布物や、同じ道具で作った別のモデルで同じ所見が出るかを比べる。"),
+   ("EXL3 tensors with nonzero values in the padded output columns",
+    "an EXL3 linear layer whose padded output columns (the columns added to round the output dimension up to a "
+    "multiple of 128) reconstruct to nonzero values (the path of the finding is rows; the detail gives the number of "
+    "tensors, examples, the number of nonzero elements and the largest |value|); padded columns are outside the "
+    "comparison and are not checked against the full-precision weights; in this format they are trimmed or passed to "
+    "the padded input of the next layer (the down projection of an expert, for example), so they are expected to be "
+    "zero (the padded svh entries are zero), and nonzero values there are weights that can be used but were not "
+    "compared; exl3_output_padding_nonzero and stats.padding.output in the rows (the input side is recorded "
+    "separately in stats.padding.input); EXL3 is reported as numbers only in this version and never passes, and the "
+    "reason for the uncovered type in the declaration check also states this",
+    "a regular conversion sets the padded svh entries to zero, so a harmless reason is unlikely; a release made with "
+    "a tool that converts differently might leave values in columns that are not used",
+    "combined with a layer that receives a padded input (whose padded rows are nonzero even in regular releases), the "
+    "values that were not compared can reach the output",
+    "see stats.padding.output (n_nonzero, max_abs) and scale_vectors.svh of the example tensors in the detail; compare "
+    "with other releases of the same model, or with other models made with the same tool"))
+
 
 # --------------------------------------------------------------------------- shape の規則 (満たさなかったもの)
 
@@ -2095,23 +2512,14 @@ def _sentence(s: str, period: bool = True) -> str:
     return s
 
 
-# 英語の文書 (公開用の docs/findings.md) だけで言い換える文 {理由コード: {欄: 文}}。レポートの results.finding_guide の
-# 英語の文は変えない (レポートのバイトを変えないため)。意味は同じで、公開用の文書の禁止パターンに当たる語を避ける。
+# 英語の文書 (docs/findings.md) の表でだけ使う言い回し {理由コード: {欄: 文}}。意味はレポートの results.finding_guide の
+# 文と同じ (レポートの文はそのまま)。
 DOC_EN_OVERRIDES = {
     "chat_template_marker_content_condition": {
         "impact": "can be used to change behaviour only for messages containing certain words"},
-    "config_quantization_changed": {
-        "meaning": "keys under quantization_config (and in quantization_config.json / quant_config.json, and under the "
-                   "top-level quantization key of config.json) differ from the base (one finding per file; n_keys, keys, "
-                   "changes in the detail)"},
 }
-# 文書 (docs/findings.md) だけで言い換える日本語の文 (2026-12-03)。対象を広げた理由コードの説明を、その対象に当たらない
-# 入力のレポートの results.finding_guide のバイトを変えずに文書へ載せるため。
-DOC_JA_OVERRIDES = {
-    "config_quantization_changed": {
-        "meaning": "quantization_config の下 (と quantization_config.json・quant_config.json、config.json の最上位の "
-                   "quantization の下) のキーが原盤と違う (ファイルごとに 1 件。detail の n_keys・keys・changes)。"},
-}
+# 日本語の文書 (docs/findings.ja.md) の表でだけ使う言い回し (形は DOC_EN_OVERRIDES と同じ。いまは無い)
+DOC_JA_OVERRIDES: dict = {}
 
 
 def case_label(c: str, lang: str) -> str:
@@ -2147,13 +2555,13 @@ DOC_HEAD_EN = ("| Reason code | Level | Meaning | Common harmless reasons | Impa
 LANG_LINKS = {"en": "**English** | [日本語](findings.ja.md)", "ja": "[English](findings.md) | **日本語**"}
 
 _INTRO_JA = [
-    "Assay の `files` と `shape` が出す所見の理由コードごとに、意味・よくある無害な理由・影響 (意図的な改変だった場合に"
+    "Assay の `files`・`shape`・`quant static` が出す所見の理由コードごとに、意味・よくある無害な理由・影響 (意図的な改変だった場合に"
     "何が起きうるか)・確かめ方と対処をまとめた表。このファイルは `kbi/core/finding_guide.py` の表から作っている "
-    "(`python -m kbi.core.finding_guide` で書き出す。テストで一致を確かめる)。",
+    "(`python -m kbi.core.finding_guide --lang ja --lang-links` で書き出す。テストで一致を確かめる)。",
     "",
     "- **所見は悪性の断定ではない。** 公式の配布物でも所見は出る。所見は、人が確かめる出発点。",
     "- **所見が無くても安全の保証ではない。** 読まなかった・読み切れなかったものは、レポートの "
-    "`results.coverage_gaps` (まとめでは同名の節) に載る。",
+    "`results.coverage_gaps` (まとめでは「読まなかった・読み切れなかったもの」の節) に載る。",
     "- 重さ: danger (読み込む前に必ず確かめる形。無害な理由が考えにくいものが多い) > warning (要調査) > notice (記録。終了コードに効かない) > info "
     "(参考)。files の終了コードは danger か warning が 1 件以上なら 1。shape は宣言の規則を 1 つでも満たさなければ "
     "`fail` (終了コード 1)。",
@@ -2166,15 +2574,15 @@ _INTRO_JA = [
     "`results.declaration_check.rules[].failures`。",
 ]
 _INTRO_EN = [
-    "For each reason code of the findings reported by Assay's `files` and `shape`, this table gives the meaning, common "
+    "For each reason code of the findings reported by Assay's `files`, `shape` and `quant static`, this table gives the meaning, common "
     "harmless reasons, the impact (what could happen if the change was intentional) and how to check it and what to do. "
     "This file is generated from the table in `kbi/core/finding_guide.py` "
-    "(`python -m kbi.core.finding_guide --lang en`; a test checks that they match).",
+    "(`python -m kbi.core.finding_guide --lang en --lang-links`; a test checks that they match).",
     "",
     "- **A finding is not a verdict that something is malicious.** Official distributions produce findings too. A finding "
     "is a starting point for a person to check.",
     "- **No findings is not a guarantee of safety.** What was not inspected or only partly inspected is listed in the "
-    "report's `results.coverage_gaps` (in the merged report, the section of the same name).",
+    "report's `results.coverage_gaps` (in the merged report, the section \"Not inspected or only partly inspected\").",
     "- Levels: danger (a form that must be checked before loading; for most of these a harmless reason is unlikely) > warning "
     "(needs investigation) > notice (recorded; does not affect the exit code) > info (for reference). The exit code of "
     "files is 1 if there is at least one danger or warning. shape is `fail` (exit code 1) if any rule of the "
@@ -2194,7 +2602,7 @@ _INTRO_EN = [
 def markdown_doc(lang: str = "ja", lang_links: bool = False) -> str:
     """全理由コードの表 (``docs/findings.md`` の本文)。表はこのモジュールの定数から作る。
 
-    ``lang`` は "ja" (既定。開発用のリポジトリの ``docs/findings.md``) か "en"。``lang_links`` が真なら、題の下に英語版と日本語版の
+    ``lang`` は "ja" (既定。日本語だけの ``docs/findings.md``) か "en"。``lang_links`` が真なら、題の下に英語版と日本語版の
     相互リンク (公開用の ``docs/findings.md`` / ``docs/findings.ja.md``) を入れる。
     """
     if lang not in ("ja", "en"):
@@ -2229,7 +2637,7 @@ def public_docs() -> dict:
 
 if __name__ == "__main__":
     # python -m kbi.core.finding_guide [--lang ja|en] [--lang-links] [出力先] で docs/findings.md を書き出す
-    # (既定は日本語・リンクなし = 開発用のリポジトリの docs/findings.md。公開用は --lang en --lang-links と --lang ja --lang-links)
+    # (既定は日本語・リンクなしの docs/findings.md。公開用は --lang en --lang-links と --lang ja --lang-links)
     import argparse
     ap = argparse.ArgumentParser(description="理由コードごとの解説の表 (docs/findings.md) を書き出す")
     ap.add_argument("out", nargs="?")

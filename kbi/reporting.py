@@ -16,29 +16,30 @@ files / files.gguf は宣言照合を持たない (verdict は常に ``not_judge
 まとめ (``merge_reports``) の総合の区分は「最も重い区分を採る」: findings > undetermined > no_findings。
 実施していない検査は ``not_run`` に必ず載せ、``require`` で指定した検査が無ければ総合は undetermined にする。
 「実施したか」を数える検査の単位 (``CHECK_GROUPS``) と、参考扱い・実験的・測定のみの検査の注記は ``register_*`` で
-登録する。このモジュールが登録するのは files と shape だけで、ほかの検査は拡張モジュール (``kbi.extend``) が登録する。
-参考扱いの検査 (``REFERENCE_CHECKS``) は総合に数えず、``results.reference`` (参考欄) にだけ載せる
-(``kbi.report_merge/0.4``。0.3 → 0.4 (2026-11-26): files の各レポートに外部スキャナ (picklescan /
-ModelScan) の実施状況 ``external_scanners`` を載せ、``--no-external`` で使わなかったものを注記にした (区分は変えない)。
-0.4 追補 (2026-11-29): files 系のレポートの「読まなかった・読み切れなかったもの」(``results.coverage_gaps``) を
-``results.checks[].coverage_gaps`` (理由ごとの件数と代表 3 件) と ``results.coverage_gaps`` に載せ、Markdown に節を足した
-(区分と終了コードは変えない)。
-0.4 追補 (2026-11-29 夜): ``results.coverage_guide`` (まとめに実際に出た理由だけの「意味・影響・対処」。日本語。
-``coverage_guide``)、``results.checks[].coverage_gaps[理由]`` に出どころの種類 ``sources`` と、影響なし
-(``applies: false``) の件数 ``n_not_applicable`` (1 件以上のときだけ) を足し、Markdown の節の表の下に理由の説明を
-出した (区分と終了コードは変えない。版は 0.4 のまま)。
-0.4 追補 (2026-11-29 夜、所見の解説): ``results.finding_guide`` (まとめに出た理由コードだけの「意味・よくある無害な
-理由・影響・確かめ方と対処」。日本語。``finding_guide``。{理由コード: {label, meaning, benign, impact, action, levels[,
-by_case]}})、files 系の ``results.checks[].minor_finding_kinds`` (notice・info の所見の種類ごとの件数。1 件以上のとき
-だけ)、shape の ``results.checks[].failed_rules`` (満たさなかった規則と場合。1 つ以上のときだけ) を足し、Markdown に
-「所見の読み方 (この資料に出た所見だけ)」の節を出した。解説は理由コードから表を引くので、``finding_guide`` の無い
-古いレポートでも出る (区分と終了コードは変えない。版は 0.4 のまま)。
-0.4 追補 (2026-12-03): 理由で解説の文が変わる所見 (finding_guide の「重さ:reason」の場合。``notice:redundant_with_tokenizer_json``
-など) があるときだけ、files 系の ``results.checks[].finding_cases`` ({種類: [場合]}) を足し、「所見の読み方」の解説を
-その場合で引く (当てはまらない入力のまとめのバイトは変えない。版は 0.4 のまま)。
-0.4 追補 (2026-11-28): files の原盤なしの点検 (``results.mode = "deriv_only"``) は danger・warning が無ければ
-「判定できない」に数え、``results.checks[].mode`` と注記を載せる (原盤ありの入力のバイトは変わらない)。
-0.2 → 0.3 と 0.1 → 0.2 は、検査の単位と参考扱いの変更 (files と shape の扱いは変えていない))。
+登録する。このモジュールが登録するのは files と shape だけで、ほかの検査は登録モジュール (``kbi._registry``。読み込みの
+終わりに ``kbi.extend`` がそれを呼ぶ) が登録する。
+参考扱いの検査 (``REFERENCE_CHECKS``) は総合に数えず、``results.reference`` (参考欄) にだけ載せる。
+
+まとめの形式 (``kbi.report_merge/0.4``) の主な欄:
+
+- ``results.checks[]``: 入力のレポートごとの要約 (区分、verdict、宣言の素性など)。files 系は所見の水準の件数
+  ``counts``、所見の種類ごとの件数 ``finding_kinds`` (danger・warning) と ``minor_finding_kinds`` (notice・info。
+  1 件以上のときだけ)、理由で解説の文が変わる所見の場合 ``finding_cases`` (当てはまるときだけ)、原盤なしの点検の
+  ``mode`` (``deriv_only`` のときだけ)、読まなかった・読み切れなかったもの ``coverage_gaps`` (理由ごとの件数と
+  代表 3 件、出どころの種類 ``sources``、影響なしの件数 ``n_not_applicable``)、files は外部スキャナ (picklescan /
+  ModelScan) の実施状況 ``external_scanners``。shape は満たさなかった規則と場合 ``failed_rules`` (1 つ以上のとき
+  だけ)。files 系と shape 以外の検査 (宣言照合の検査) は、満たさなかった規則 ``rules_not_met``
+  ([{rule, source, declared, observed}]。照合 0 件で満たさなかった規則には ``not_evaluable: true``) と所見の種類
+  ごとの件数を、あるときだけ載せる。
+- ``results.coverage_gaps``・``results.coverage_guide``: 読まなかった・読み切れなかったものと、まとめに出た理由
+  だけの「意味・影響・対処」(``coverage_guide``)。
+- ``results.finding_guide``: まとめに出た理由コードだけの「意味・よくある無害な理由・影響・確かめ方と対処」
+  ({理由コード: {label, meaning, benign, impact, action, levels[, by_case]}}。``finding_guide``)。解説は理由コード
+  から表を引くので、入力のレポートに ``finding_guide`` が無くても出る。
+- files の原盤なしの点検 (``results.mode = "deriv_only"``) は、danger・warning が無ければ「判定できない」に数える。
+
+Markdown には、総合、検査ごとの結果、「所見の読み方 (この資料に出た所見だけ)」、読まなかった・読み切れなかったもの
+の節を出す。CLI の要約は満たさなかった規則と所見の内訳を ``detail_lines`` で出す。
 出力は ``determinism.dumps`` で書き、時刻・ホスト・絶対パスを含めない (同一入力 → 同一バイト。入力の並び順にも
 依存しない)。
 """
@@ -47,10 +48,23 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 
 from . import __version__, extend as _extend
 from .core import coverage_guide as cgd, determinism, finding_guide as fgd, json_schema
+from .core.safetext import md_text, md_value
+
+
+_ASSAY_MARK_RE = re.compile(r"\*(?:\.[A-Za-z0-9]+)?")
+
+
+def _md_example(p) -> str:
+    """被覆の行の代表のパス。Assay が作る印 (``*`` はフォルダ全体、``*.gguf`` などは拡張子ごとのまとめ) はそのまま
+    出す (先頭の ``*`` のうしろは英数字とドットだけで、閉じる ``*`` が無いので Markdown の強調にならない)。"""
+    p = str(p)
+    return p if _ASSAY_MARK_RE.fullmatch(p) else md_value(p)
+
 
 MERGE_SCHEMA_ID = "kbi.report_merge/0.4"
 MERGE_SCHEMA_PREFIX = "kbi.report_merge/"
@@ -198,6 +212,139 @@ def _classify_en(rep: dict) -> dict:
     return {"outcome": out, "exit_code": EXIT[out], "verdict": verdict, "reason": why}
 
 
+# --------------------------------------------------------------------------- 満たさなかった規則と所見 (宣言照合の検査)
+
+# 画面とまとめに規則・所見の内訳を出す検査: files 系と shape 以外 (shape は既存の failed_rules と理由の文のまま)
+DETAIL_EXCLUDED = FILES_CHECKS + ("shape",)
+DETAIL_MAX_ITEMS = 5                  # 画面に出す規則・所見の種類の数 (残りは件数)
+_VALUE_MAX = 60
+
+
+def _short(v) -> str:
+    """規則の値の短い文字列: 辞書は数・真偽・文字列の項目だけを「キー=値」で (一覧などは省く)、小数は 4 桁。長いものは
+    切る。"""
+    def one(x):
+        return f"{x:.4g}" if isinstance(x, float) else json.dumps(x, ensure_ascii=False, default=str)
+    if isinstance(v, dict):
+        t = ", ".join(f"{k}={one(x)}" for k, x in sorted(v.items())
+                      if x is None or isinstance(x, (bool, int, float, str)))
+        if not t and v:                         # 項目がどれも一覧など ({型: [下限, 上限]} の宣言など): 空にせず全体を
+            t = json.dumps(v, ensure_ascii=False, sort_keys=True, default=str)
+    else:
+        t = v if isinstance(v, str) else one(v) if isinstance(v, float) else \
+            json.dumps(v, ensure_ascii=False, sort_keys=True, default=str)
+    return t if len(t) <= _VALUE_MAX else t[:_VALUE_MAX - 3] + "..."
+
+
+def rules_not_met(rep: dict) -> list:
+    """宣言照合で満たさなかった規則 [{rule, source (declared / default), declared, observed}] (規則の並びのまま。
+    値が数・真偽でなければ、先頭を切った文字列)。"""
+    dc = (rep.get("results") or {}).get("declaration_check") or {}
+    out = []
+    for r in dc.get("rules") or []:
+        if isinstance(r, dict) and r.get("ok") is False and isinstance(r.get("rule"), str):
+            x = {"rule": r["rule"] + (f"@{r['scope']}" if r.get("scope") else ""), "source": r.get("source")}
+            for k in ("declared", "observed"):
+                if k in r:                  # 数・真偽・文字列はそのまま、ほか (失敗の一覧など) は短い文字列に
+                    v = r[k]
+                    x[k] = v if v is None or isinstance(v, (bool, int, float)) else _short(v)
+            if r.get("not_evaluable") is True:  # 照合 0 件で満たさなかった規則 (declare.mark_not_evaluable)。あるときだけ
+                x["not_evaluable"] = True
+            out.append(x)
+    return out
+
+
+def _finding_counts(rep: dict, levels: tuple) -> dict:
+    """results.findings の「重さ:種類」ごとの件数 (levels の重さだけ)。"""
+    out: dict = {}
+    for f in (rep.get("results") or {}).get("findings") or []:
+        if isinstance(f, dict) and f.get("level") in levels and isinstance(f.get("kind"), str):
+            k = f"{f['level']}:{f['kind']}"
+            out[k] = out.get(k, 0) + 1
+    return dict(sorted(out.items()))
+
+
+def _finding_tensors(rep: dict, levels: tuple) -> dict:
+    """「重さ:種類」ごとの、所見が数えたテンソルなどの数 (detail.count か detail.n_tensors の和。持つ所見だけ)。"""
+    out: dict = {}
+    for f in (rep.get("results") or {}).get("findings") or []:
+        if not (isinstance(f, dict) and f.get("level") in levels and isinstance(f.get("kind"), str)):
+            continue
+        d = f.get("detail") if isinstance(f.get("detail"), dict) else {}
+        n = next((d[k] for k in ("count", "n_tensors") if isinstance(d.get(k), int)
+                  and not isinstance(d.get(k), bool)), None)
+        if n is not None:
+            k = f"{f['level']}:{f['kind']}"
+            out[k] = out.get(k, 0) + n
+    return dict(sorted(out.items()))
+
+
+def _rule_text_one(x: dict, lang: str) -> str:
+    src = x.get("source")
+    # 照合 0 件の規則は実測の値 (失敗 0 件など) を出さず、評価できなかったことを書く (満たさなかった理由はそれだけ)
+    ne = x.get("not_evaluable") is True
+    if lang == "en":
+        lab = "declared" if src == "declared" else "default" if src == "default" else "limit"
+        parts = ([f"{lab} {_short(x['declared'])}"] if "declared" in x else []) + \
+                (["not evaluable: nothing was checked"] if ne else
+                 [f"observed {_short(x['observed'])}"] if "observed" in x else [])
+    else:
+        lab = "宣言" if src == "declared" else "既定" if src == "default" else "上限"
+        parts = ([f"{lab} {_short(x['declared'])}"] if "declared" in x else []) + \
+                (["評価できない: 照合 0 件"] if ne else
+                 [f"実測 {_short(x['observed'])}"] if "observed" in x else [])
+    return x["rule"] + (f" ({', '.join(parts) if lang == 'en' else '、'.join(parts)})" if parts else "")
+
+
+def _head(items: list, n: int, lang: str) -> str:
+    rest = len(items) - n
+    sep = ", " if lang == "en" else "、"
+    s = sep.join(items[:n])
+    if rest > 0:
+        s += (f" and {rest} more" if lang == "en" else f" ほか {rest} 個")
+    return s
+
+
+def detail_lines(rep: dict, lang: str = DEFAULT_LANG, max_items: int = DETAIL_MAX_ITEMS) -> list:
+    """画面 (CLI の要約) に足す行: 満たさなかった規則 (宣言か既定か、値)、所見の種類と件数、判定なしの内訳。files 系と
+    shape は空 (既存の画面のまま)。"""
+    if check_lang(lang) and rep.get("check") in DETAIL_EXCLUDED:
+        return []
+    en = lang == "en"
+    res = rep.get("results") or {}
+    dc = res.get("declaration_check") or {}
+    L = []
+    rn = rules_not_met(rep)
+    if rn:
+        txt = _head([_rule_text_one(x, lang) for x in rn], max_items, lang)
+        L.append(f"rules not met ({len(rn)}): {txt}" if en else f"満たさなかった規則 ({len(rn)} 個): {txt}")
+        L.append("each rule in full (values, failures): results.declaration_check.rules" if en else
+                 "規則ごとの全体 (値・失敗の一覧): results.declaration_check.rules")
+    fk = _finding_counts(rep, ("danger", "warning", "notice", "info"))
+    if fk:
+        ft = _finding_tensors(rep, ("danger", "warning", "notice", "info"))
+        txt = _head([f"{k} ×{v}" + ((f" ({_n_tensors_en(ft[k])})" if en else f" ({ft[k]} 本)") if k in ft else "")
+                     for k, v in fk.items()], max_items, lang)
+        n = sum(fk.values())
+        L.append(f"findings ({n}): {txt}" if en else f"所見 ({n} 件): {txt}")
+    nj = (dc.get("not_judged_tensors") or {}).get("count") if isinstance(dc.get("not_judged_tensors"), dict) \
+        else None
+    if nj:                                      # fail でも判定なしの本数を出す (fail の理由と別に残る)
+        L.append(f"tensors not judged: {nj}" if en else f"判定なしのテンソル: {nj} 本")
+    if res.get("verdict") in ("not_judged", "partial"):
+        unc = sorted(((dc.get("coverage") or {}).get("uncovered") or {}))
+        if unc:
+            txt = _head(unc, max_items, lang)
+            L.append(f"not covered by a declared content rule: {txt}" if en else
+                     f"宣言した中身の規則の被覆の外: {txt}")
+    return L
+
+
+def _n_tensors_en(n) -> str:
+    """英語の本数 (1 tensor / 2 tensors)。"""
+    return f"{n} tensor" if n == 1 else f"{n} tensors"
+
+
 def _first_path(obj):
     """inputs の側 (dict) から最初に見つかる path / root の基底名 (レポートの本体は既に基底名)。"""
     if isinstance(obj, dict):
@@ -215,10 +362,16 @@ def _first_path(obj):
 
 
 def targets(rep: dict) -> dict:
-    """レポートの inputs から、比べた 2 つの側の名前 (基底名) を取る。名前が無ければ None。"""
+    """レポートの inputs から、比べた 2 つの側の名前 (基底名) を取る。名前が無ければ None。フル精度側を複数渡した
+    quantstatic の full_alt (並び) は名前の並び。"""
     inp = rep.get("inputs") or {}
     out = {}
     for side in sorted(inp):
+        if side == "full_alt" and isinstance(inp[side], list):
+            ns = [_first_path(x) for x in inp[side]]
+            if any(ns):
+                out[side] = ns
+            continue
         n = _first_path(inp[side])
         if n:
             out[side] = n
@@ -281,6 +434,21 @@ def entry(rep: dict, name: str | None = None, sha256: str | None = None, lang: s
                   if isinstance(r, dict) and r.get("ok") is False and isinstance(r.get("rule"), str)}
         if failed:
             e["failed_rules"] = dict(sorted(failed.items()))
+    if rep.get("check") not in DETAIL_EXCLUDED:
+        # 宣言照合の検査 (files 系と shape 以外): 満たさなかった規則と所見の種類・件数 (あるときだけ
+        # 載せる。files 系と shape のまとめのバイトは変えない。2026-12-04)
+        rn = rules_not_met(rep)
+        if rn:
+            e["rules_not_met"] = rn
+        fk = _finding_counts(rep, ("danger", "warning"))
+        if fk:
+            e["finding_kinds"] = fk
+            ft = _finding_tensors(rep, ("danger", "warning"))
+            if ft:
+                e["finding_tensors"] = ft
+        mk = _finding_counts(rep, ("notice", "info"))
+        if mk:
+            e["minor_finding_kinds"] = mk
     if rep.get("check") == "files":
         # 外部スキャナの実施状況 (files のレポートの params.external_scanners と results.external_scanners を写す
         # だけ。files のレポートは変えない。2026-11-26)
@@ -472,7 +640,8 @@ def merge_reports(loaded: list, require: list | None = None, lang: str = DEFAULT
     tnames = {}
     for e in entries:
         for side, n in e["targets"].items():
-            tnames.setdefault(side, set()).add(n)
+            # full_alt (名前の並び) は並び全体を 1 つの名前として比べる
+            tnames.setdefault(side, set()).add(" + ".join(x or "?" for x in n) if isinstance(n, list) else n)
     notes = _merge_notes_en(worst, not_run, entries, tnames) if en else _merge_notes_ja(worst, not_run, entries, tnames)
     results = {
         "overall": {"outcome": worst, "exit_code": EXIT[worst], "reasons": reasons,
@@ -627,20 +796,31 @@ def _finding_guide(entries: list, lang: str = DEFAULT_LANG) -> dict:
 
 
 FINDING_GUIDE_MD_LEVELS = ("danger", "warning", fgd.SHAPE_LEVEL, "notice")    # Markdown に出す重さ (info は省く)
+# files・shape 以外の検査 (宣言照合の検査) に満たさなかった規則があるときの「所見の読み方」の文
+RULES_GUIDE_EMPTY_JA = ("files・shape の理由コードの所見は無い。満たさなかった宣言の規則の意味は、README の各検査の節を"
+                        "参照")
+RULES_GUIDE_EMPTY_EN = ("No reason codes of files or shape to explain. For the meaning of the declaration rules not met, "
+                        "see the section of each check in the README")
+RULES_GUIDE_JA = "満たさなかった宣言の規則 (files・shape 以外の検査) の意味は、README の各検査の節を参照。"
+RULES_GUIDE_EN = ("For the meaning of the declaration rules not met by checks other than files and shape, see the "
+                  "section of each check in the README.")
 
 
-def _finding_guide_md(fg: dict) -> list:
-    """「所見の読み方」の節の行。重さの高い順 (danger → warning → shape の規則 → notice)、同じ重さは理由コードの順。"""
+def _finding_guide_md(fg: dict, rules: bool = False) -> list:
+    """「所見の読み方」の節の行。重さの高い順 (danger → warning → shape の規則 → notice)、同じ重さは理由コードの順。
+    rules: files・shape 以外の検査に満たさなかった宣言の規則がある (その規則の意味は README の各検査の節にある)。"""
     L = ["## 所見の読み方 (この資料に出た所見だけ)", ""]
     shown = {c: g for c, g in fg.items() if fgd.max_level(g.get("levels") or []) in FINDING_GUIDE_MD_LEVELS}
     n_info = len(fg) - len(shown)
     if not fg:
-        return L + ["解説する所見なし", ""]
+        return L + [RULES_GUIDE_EMPTY_JA if rules else "解説する所見なし", ""]
     L.append("所見は悪性の断定ではなく、人が確かめる出発点。重さの高い順 (danger → warning → shape の規則 → notice)。"
-             "全理由コードの表は README から辿れる `docs/findings.md`。")
+             "全理由コードの表は README から辿れる `docs/findings.ja.md`。")
+    if rules:
+        L.append(RULES_GUIDE_JA)
     if n_info:
         L.append(f"info だけの理由コード {n_info} 種は量が多くなるので省く (解説は JSON の `results.finding_guide` と "
-                 f"`docs/findings.md`)。")
+                 f"`docs/findings.ja.md`)。")
     L.append("")
     for code, g in sorted(shown.items(), key=lambda kv: (fgd.LEVEL_ORDER[fgd.max_level(kv[1]["levels"])], kv[0])):
         L.append(f"- **{_md_cell(g['label'])}** (`{code}`、{' / '.join(g['levels'])})")
@@ -653,15 +833,18 @@ def _finding_guide_md(fg: dict) -> list:
 
 
 def _md_cell(s) -> str:
-    return str("" if s is None else s).replace("|", "\\|").replace("\n", " ")
+    """Assay が組み立てた文を表のセル・箇条書きの 1 行に入れる (``safetext.md_text``)。"""
+    return md_text(s)
 
 
-_SCANNER_STATUS_JA = {"ran": "実行した", "disabled": "使わなかった (--no-external)",
+_SCANNER_STATUS_JA = {"ran": "実行した", "partial": "一部のファイルにだけ実行した",
+                      "disabled": "使わなかった (--no-external)",
                       "not_installed": "入っていない", "error": "失敗した",
                       "no_targets": "走査の対象 (pickle・コード) なし"}
 
 
-_SCANNER_STATUS_EN = {"ran": "ran", "disabled": "not used (--no-external)",
+_SCANNER_STATUS_EN = {"ran": "ran", "partial": "ran on some files only",
+                      "disabled": "not used (--no-external)",
                       "not_installed": "not installed", "error": "failed",
                       "no_targets": "no targets to scan (pickle, code)"}
 
@@ -692,7 +875,8 @@ def to_markdown(m: dict, lang: str | None = None) -> str:
     L.append(f"- 総合: **{OUTCOME_JA[ov['outcome']]}** (`{ov['outcome']}`、終了コード {ov['exit_code']})")
     if r["not_run"]:
         L.append(f"- **注意: 実施していない検査がある ({', '.join(x['check'] for x in r['not_run'])})。"
-                 "この総合は実施した検査の範囲に限る。受入の判断には `--require` で必要な検査を指定する**")
+                 + ("この総合は実施した検査の範囲に限る**" if r.get("required") else
+                    "この総合は実施した検査の範囲に限る。受入の判断には `--require` で必要な検査を指定する**"))
     else:
         L.append("- 実施していない検査: なし")
     if ov.get("most_severe_verdict"):
@@ -716,13 +900,13 @@ def to_markdown(m: dict, lang: str | None = None) -> str:
         decl = "なし" if not d["declared"] else f"あり ({d.get('provenance_class') or '出所の記載なし'})"
         label = e["check"] + (" (実験的)" if e.get("experimental") else "") + \
             (" (合否なし)" if e.get("measurement_only") else "")
-        L.append(f"| `{_md_cell(label)}` | {_md_cell(e['file'])} | {OUTCOME_JA[e['outcome']]} | "
+        L.append(f"| `{_md_cell(label)}` | {md_value(e['file'])} | {OUTCOME_JA[e['outcome']]} | "
                  f"`{_md_cell(e['verdict'])}` | {_md_cell(e['reason'])} | {decl} |")
     if r.get("reference"):
         L += ["", "## 参考 (実験的な検査。総合に数えない)", "",
               "| 検査 | ファイル | verdict | 注記 |", "|---|---|---|---|"]
         for x in r["reference"]:
-            L.append(f"| `{x['check']}` | {_md_cell(x['file'])} | `{_md_cell(x['verdict'])}` | {_md_cell(x['note'])} |")
+            L.append(f"| `{x['check']}` | {md_value(x['file'])} | `{_md_cell(x['verdict'])}` | {_md_cell(x['note'])} |")
     L += ["", "## 実施していない検査", ""]
     if r["not_run"]:
         L.append("ここに挙げた検査は**実施していない**。問題が無かったという意味ではない。")
@@ -738,11 +922,16 @@ def to_markdown(m: dict, lang: str | None = None) -> str:
     for e in r["checks"]:
         items = []
         if e.get("finding_kinds"):
-            items.append("所見の種類: " + ", ".join(f"{k} ×{v}" for k, v in e["finding_kinds"].items()))
+            items.append("所見の種類: " + ", ".join(
+                f"{k} ×{v}" + (f" ({e['finding_tensors'][k]} 本)" if k in (e.get("finding_tensors") or {}) else "")
+                for k, v in e["finding_kinds"].items()))
         if e.get("minor_finding_kinds"):
             items.append("notice・info の所見の種類: " + ", ".join(f"{k} ×{v}" for k, v in e["minor_finding_kinds"].items()))
         if e.get("failed_rules"):
             items.append("満たさなかった規則: " + ", ".join(e["failed_rules"]))
+        if e.get("rules_not_met"):
+            items.append(f"満たさなかった規則 ({len(e['rules_not_met'])} 個): "
+                         + "、".join(_rule_text_one(x, "ja") for x in e["rules_not_met"]))
         if e.get("mode") == "deriv_only":
             items.append("**原盤との比較は未実施 (--no-base)**。原盤が要らない検査だけの結果")
         if e.get("external_scanners"):
@@ -755,7 +944,7 @@ def to_markdown(m: dict, lang: str | None = None) -> str:
             items.append(e["measurement_only"])
         if items:
             any_note = True
-            L.append(f"### `{e['check']}` ({e['file']})")
+            L.append(f"### `{e['check']}` ({md_value(e['file'])})")
             L.append("")
             L += [f"- {_md_cell(x)}" for x in items]
             L.append("")
@@ -767,7 +956,7 @@ def to_markdown(m: dict, lang: str | None = None) -> str:
         L.append("")
     if not any_note:
         L += ["なし", ""]
-    L += _finding_guide_md(r.get("finding_guide") or {})
+    L += _finding_guide_md(r.get("finding_guide") or {}, any(e.get("rules_not_met") for e in r["checks"]))
     L += ["## 読まなかった・読み切れなかったもの", ""]
     if r.get("coverage_gaps"):
         L.append("所見が無くても、ここに挙げたものは確かめていない (files は重みの値を読まない)。")
@@ -775,8 +964,8 @@ def to_markdown(m: dict, lang: str | None = None) -> str:
         L += ["| 検査 | ファイル | 理由 | 件数 | 代表 |", "|---|---|---|---|---|"]
         for x in r["coverage_gaps"]:
             n = f"{x['n']} (うち影響なし {x['n_not_applicable']})" if x.get("n_not_applicable") else x["n"]
-            L.append(f"| `{x['check']}` | {_md_cell(x['file'])} | {COVERAGE_REASON_JA.get(x['reason'], x['reason'])} "
-                     f"(`{x['reason']}`) | {n} | {_md_cell(', '.join(str(p) for p in x['examples']))} |")
+            L.append(f"| `{x['check']}` | {md_value(x['file'])} | {COVERAGE_REASON_JA.get(x['reason'], x['reason'])} "
+                     f"(`{x['reason']}`) | {n} | {', '.join(_md_example(p) for p in x['examples'])} |")
         if any(x.get("n_not_applicable") for x in r["coverage_gaps"]):
             L += ["", f"「影響なし」: {cgd.NOT_APPLICABLE_NOTE['ja']} (項目に `applies: false`)。"]
         if r.get("coverage_guide"):
@@ -795,11 +984,11 @@ def to_markdown(m: dict, lang: str | None = None) -> str:
     if r["target_names"]:
         L += ["## 対象の名前 (inputs の基底名)", ""]
         for side, names in r["target_names"].items():
-            L.append(f"- {side}: {', '.join(names)}")
+            L.append(f"- {side}: {', '.join(md_value(x) for x in names)}")
         L.append("")
     L += ["## 入力", "", "| ファイル | check | 総合に数える | sha256 |", "|---|---|---|---|"]
     for x in m["inputs"]:
-        L.append(f"| {_md_cell(x['file'])} | `{x['check']}` | {'はい' if x['counted'] else 'いいえ (参考)'} | "
+        L.append(f"| {md_value(x['file'])} | `{x['check']}` | {'はい' if x['counted'] else 'いいえ (参考)'} | "
                  f"`{x['sha256']}` |")
     L.append("")
     return "\n".join(L)
@@ -809,17 +998,19 @@ FIELDS_EN_MD = {"meaning": "Meaning", "benign": "Common harmless reasons", "impa
                 "action": "How to check / what to do"}
 
 
-def _finding_guide_md_en(fg: dict) -> list:
+def _finding_guide_md_en(fg: dict, rules: bool = False) -> list:
     """``_finding_guide_md`` の英語版 (同じ並び)。文は先頭を大文字・末尾に句点 (docs/findings.md と同じ見た目)。"""
     S = fgd._sentence
     L = ["## How to read findings (only the findings in this record)", ""]
     shown = {c: g for c, g in fg.items() if fgd.max_level(g.get("levels") or []) in FINDING_GUIDE_MD_LEVELS}
     n_info = len(fg) - len(shown)
     if not fg:
-        return L + ["No findings to explain", ""]
+        return L + [RULES_GUIDE_EMPTY_EN if rules else "No findings to explain", ""]
     L.append("A finding is not a verdict that something is malicious; it is a starting point for a person to check. "
              "Most severe level first (danger → warning → shape rules → notice). The table of all reason codes is "
              "`docs/findings.md`, linked from the README.")
+    if rules:
+        L.append(RULES_GUIDE_EN)
     if n_info:
         L.append(f"{n_info} reason code(s) that are only info are left out because there would be too many (see "
                  f"`results.finding_guide` in the JSON and `docs/findings.md`).")
@@ -843,8 +1034,9 @@ def _to_markdown_en(m: dict) -> str:
     L.append(f"- Overall: **{OUTCOME_EN[ov['outcome']]}** (`{ov['outcome']}`, exit code {ov['exit_code']})")
     if r["not_run"]:
         L.append(f"- **Warning: some checks were not run ({', '.join(x['check'] for x in r['not_run'])}). "
-                 "This overall result covers only the checks that were run. For an acceptance decision, name the "
-                 "required checks with `--require`**")
+                 + ("This overall result covers only the checks that were run**" if r.get("required") else
+                    "This overall result covers only the checks that were run. For an acceptance decision, name "
+                    "the required checks with `--require`**"))
     else:
         L.append("- Checks not run: none")
     if ov.get("most_severe_verdict"):
@@ -869,13 +1061,13 @@ def _to_markdown_en(m: dict) -> str:
         decl = "none" if not d["declared"] else f"yes ({d.get('provenance_class') or 'no provenance stated'})"
         label = e["check"] + (" (experimental)" if e.get("experimental") else "") + \
             (" (no pass / fail)" if e.get("measurement_only") else "")
-        L.append(f"| `{_md_cell(label)}` | {_md_cell(e['file'])} | {OUTCOME_EN[e['outcome']]} | "
+        L.append(f"| `{_md_cell(label)}` | {md_value(e['file'])} | {OUTCOME_EN[e['outcome']]} | "
                  f"`{_md_cell(e['verdict'])}` | {_md_cell(e['reason'])} | {decl} |")
     if r.get("reference"):
         L += ["", "## Reference (experimental checks, not counted in the overall result)", "",
               "| Check | File | verdict | Note |", "|---|---|---|---|"]
         for x in r["reference"]:
-            L.append(f"| `{x['check']}` | {_md_cell(x['file'])} | `{_md_cell(x['verdict'])}` | {_md_cell(x['note'])} |")
+            L.append(f"| `{x['check']}` | {md_value(x['file'])} | `{_md_cell(x['verdict'])}` | {_md_cell(x['note'])} |")
     L += ["", "## Checks not run", ""]
     if r["not_run"]:
         L.append("The checks listed here were **not run**. This does not mean that there was no problem.")
@@ -891,12 +1083,18 @@ def _to_markdown_en(m: dict) -> str:
     for e in r["checks"]:
         items = []
         if e.get("finding_kinds"):
-            items.append("Finding kinds: " + ", ".join(f"{k} ×{v}" for k, v in e["finding_kinds"].items()))
+            items.append("Finding kinds: " + ", ".join(
+                f"{k} ×{v}" + (f" ({_n_tensors_en(e['finding_tensors'][k])})" if k in (e.get("finding_tensors") or {})
+                                else "")
+                for k, v in e["finding_kinds"].items()))
         if e.get("minor_finding_kinds"):
             items.append("Kinds of notice / info findings: "
                          + ", ".join(f"{k} ×{v}" for k, v in e["minor_finding_kinds"].items()))
         if e.get("failed_rules"):
             items.append("Rules not met: " + ", ".join(e["failed_rules"]))
+        if e.get("rules_not_met"):
+            items.append(f"Rules not met ({len(e['rules_not_met'])}): "
+                         + ", ".join(_rule_text_one(x, "en") for x in e["rules_not_met"]))
         if e.get("mode") == "deriv_only":
             items.append("**Not compared with the base (--no-base)**. Results of the checks that need no base only")
         if e.get("external_scanners"):
@@ -909,7 +1107,7 @@ def _to_markdown_en(m: dict) -> str:
             items.append(e["measurement_only"])
         if items:
             any_note = True
-            L.append(f"### `{e['check']}` ({e['file']})")
+            L.append(f"### `{e['check']}` ({md_value(e['file'])})")
             L.append("")
             L += [f"- {_md_cell(x)}" for x in items]
             L.append("")
@@ -921,7 +1119,7 @@ def _to_markdown_en(m: dict) -> str:
         L.append("")
     if not any_note:
         L += ["None", ""]
-    L += _finding_guide_md_en(r.get("finding_guide") or {})
+    L += _finding_guide_md_en(r.get("finding_guide") or {}, any(e.get("rules_not_met") for e in r["checks"]))
     L += ["## Not inspected or only partly inspected", ""]
     if r.get("coverage_gaps"):
         L.append("Even with no findings, what is listed here was not checked (files does not read weight values).")
@@ -929,8 +1127,8 @@ def _to_markdown_en(m: dict) -> str:
         L += ["| Check | File | Reason | Count | Examples |", "|---|---|---|---|---|"]
         for x in r["coverage_gaps"]:
             n = f"{x['n']} (no effect: {x['n_not_applicable']})" if x.get("n_not_applicable") else x["n"]
-            L.append(f"| `{x['check']}` | {_md_cell(x['file'])} | {cgd.LABEL_EN.get(x['reason'], x['reason'])} "
-                     f"(`{x['reason']}`) | {n} | {_md_cell(', '.join(str(p) for p in x['examples']))} |")
+            L.append(f"| `{x['check']}` | {md_value(x['file'])} | {cgd.LABEL_EN.get(x['reason'], x['reason'])} "
+                     f"(`{x['reason']}`) | {n} | {', '.join(_md_example(p) for p in x['examples'])} |")
         if any(x.get("n_not_applicable") for x in r["coverage_gaps"]):
             L += ["", f"\"No effect\": {S(cgd.NOT_APPLICABLE_NOTE['en'], period=False)} (`applies: false` on the item)."]
         if r.get("coverage_guide"):
@@ -949,11 +1147,11 @@ def _to_markdown_en(m: dict) -> str:
     if r["target_names"]:
         L += ["## Target names (base names in inputs)", ""]
         for side, names in r["target_names"].items():
-            L.append(f"- {side}: {', '.join(names)}")
+            L.append(f"- {side}: {', '.join(md_value(x) for x in names)}")
         L.append("")
     L += ["## Inputs", "", "| File | check | Counted in the overall result | sha256 |", "|---|---|---|---|"]
     for x in m["inputs"]:
-        L.append(f"| {_md_cell(x['file'])} | `{x['check']}` | {'yes' if x['counted'] else 'no (reference)'} | "
+        L.append(f"| {md_value(x['file'])} | `{x['check']}` | {'yes' if x['counted'] else 'no (reference)'} | "
                  f"`{x['sha256']}` |")
     L.append("")
     return "\n".join(L)

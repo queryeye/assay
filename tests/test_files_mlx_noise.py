@@ -1,10 +1,10 @@
-"""safetensors 形式の量子化 (MLX など) への正規の変換で普通に起きる違いの雑音の修正の単体テスト。
+"""safetensors 形式の量子化 (MLX など) への正規の変換で普通に起きる違いの扱いの単体テスト。
 
 1. チャットテンプレートの置き場所だけの違い: 原盤・派生の実効のテンプレートが正規化後に同じで、片方にしか無い
    テンプレートがその側の実効のものと同じなら、``chat_template_changed`` は notice
    (``reason: "effective_template_unchanged"``)。中身が違う・片方に実効のテンプレートが無い場合は warning のまま。
 2. config.json の最上位の ``quantization`` (MLX の書き方) は ``quantization_config`` と同じ量子化の設定の分類
-   (``config_quantization_changed`` の notice)。ほかの未分類のキーは今までどおり ``config_unlisted_key_changed``。
+   (``config_quantization_changed`` の notice)。ほかの未分類のキーは ``config_unlisted_key_changed``。
 3. 派生に無い vocab.json・merges.txt・special_tokens_map.json は、同じフォルダの tokenizer.json (special_tokens_map.json は
    tokenizer_config.json も) を原盤と比べた場合だけ notice (``reason: "redundant_with_tokenizer_json"``)。語彙の違いは
    ``tokenizer_changed`` がそのまま出す。前処理の設定のファイルが無いこと・派生にだけあるファイルは変えない。
@@ -208,7 +208,7 @@ def test_top_level_quantization_only_and_per_layer_entries(pair):
 
 
 def test_other_unlisted_keys_still_warn_with_quantization(pair):
-    """quantization と一緒に足された未分類のキーは今までどおり warning (keys に quantization.* は入らない)。"""
+    """quantization と一緒に足された未分類のキーは warning (keys に quantization.* は入らない)。"""
     a, b = pair
     _add_quant(b)
     c = _r(os.path.join(b, "config.json"))
@@ -228,7 +228,7 @@ def test_quantization_remote_code_key_still_warns(pair):
 
 
 def test_nested_or_other_file_quantization_unchanged(pair):
-    """config.json の最上位でない quantization、config.json 以外のファイルの quantization は今までどおり未分類。"""
+    """config.json の最上位でない quantization、config.json 以外のファイルの quantization は未分類。"""
     a, b = pair
     c = _r(os.path.join(b, "config.json"))
     c["text_config"] = {"quantization": {"bits": 4}}
@@ -376,7 +376,7 @@ def test_report_guide_uses_reason_case(pair):
 
 
 def test_report_guide_plain_level_case_unchanged():
-    """reason の無い所見・表に無い reason の所見は、今までどおり重さだけの場合。"""
+    """reason の無い所見・表に無い reason の所見は、重さだけの場合の解説。"""
     from kbi.core import finding_guide as G
     fs = [{"level": "notice", "kind": "file_only_in_base", "path": "x", "detail": {"reason": "gguf_distribution"}},
           {"level": "warning", "kind": "file_only_in_base", "path": "y", "detail": {"category": "tokenizer"}}]
@@ -434,7 +434,7 @@ def test_merged_guide_mixed_reasons(pair, tmp_path):
 
 
 def test_merged_without_reason_cases_has_no_new_key(pair, tmp_path):
-    """当てはまる所見の無い入力: finding_cases を載せず、解説は重さだけの場合 (GGUF の配布の文は今までどおり)。"""
+    """当てはまる所見の無い入力: finding_cases を載せず、解説は重さだけの場合 (GGUF の配布の文はそのまま)。"""
     from kbi.core import finding_guide as G
     a, b = pair
     _rm(b, "README.md")

@@ -5,7 +5,7 @@
 ```
 {
   "schema": "kbi.report/0.3",
-  "kbi_version": "0.1.0.dev0",
+  "kbi_version": "0.2.0",
   "check": "shape.diff" | "shape.spectral" | "shape" | "files" | "files.gguf" | ...,   # KNOWN_CHECKS (register_check で増える)
   "inputs": {"base": {...ShardIndex.describe()}, "deriv": {...}},
   "params": {...},           # 検査の設定 (topk、method、対象テンソルなど)
@@ -22,36 +22,28 @@
 判定 (合否) は ``results.verdict`` ("pass" / "fail" / "not_judged" / "consistent_with_self_measurement" /
 "partial")。宣言照合 (declare.py) の結果で、宣言が無ければ "not_judged"。
 
-版の変更点は README の「レポートの版」を参照 (0.2 → 0.3: 中身の規則と構造の規則の区別、被覆、
-partial、宣言の型検証、本体からパスとデバイス名を除去ほか。0.1 → 0.2: verdict に consistent_with_self_measurement を追加、
-declaration_check に provenance_class / undeclared / defaults_applied / not_judged_reason ほか)。0.3 追補で検査の種類を
-足した (既存の検査のレポートは変わらないので版は 0.3 のまま)。
-0.3 追補 (2026-11-28): files / files.gguf に原盤なしの点検 (``results.mode = "deriv_only"``、``status =
-"not_compared"``)、GGUF の構造の検査 (``structure``)、chat template の目印 (``markers``) を追加した (キーを足しただけ)。
-0.3 追補 (2026-11-29): files に safetensors の構造の検査 (``results.safetensors_structure``。safetensors を含む
-フォルダだけ) と所見 ``safetensors_*`` を追加した (キーを足しただけ。safetensors の無いフォルダのレポートは変わらない)。
-0.3 追補 (2026-11-29 後半): files / files.gguf に ``results.coverage_gaps`` (読まなかった・読み切れなかったものの理由ごとの
-一覧。すべての files のレポートに出る)、files に ``results.code[].static`` (同梱の Python の静的な点検) と、GGUF の配布の
-記録 ``results.gguf_distribution`` (当てはまるときだけ) を追加した (キーを足しただけ。既存の欄の意味は変えない)。
-0.3 追補 (2026-11-29 夜): ``results.coverage_gaps.reasons[理由]`` に任意の欄 ``guide`` ({meaning, impact, action} の文と、
-出どころごとの対処 ``by_source``。``coverage_guide``) を、外部スキャナの未導入・``--no-external`` の項目に、対象の
-ファイルが無いときだけ ``applies: false`` を足した (キーを足しただけ。版は 0.3 のまま。すべての files のレポートの
-バイトが変わる)。
-0.3 追補 (2026-11-29 夜、所見の解説): files / files.gguf / shape の ``results`` に任意の欄 ``finding_guide``
-({理由コード: {label, meaning, benign, impact, action[, by_case]}}。``finding_guide``。英語。そのレポートに実際に出た
-理由コードだけ。files は所見の kind、shape は宣言照合で満たさなかった規則の名前。by_case は場合 (files は重さ、shape は
-not_evaluable / default) ごとの文で、出た場合だけ) を足した (キーを足しただけ。版は 0.3 のまま。所見・区分・終了コードは
-変えない。すべての files と shape のレポートのバイトが変わる)。
-0.3 追補 (2026-12-03): files の所見 ``chat_template_changed`` / ``file_only_in_base`` の detail に任意の reason
-(``effective_template_unchanged`` / ``redundant_with_tokenizer_json``) と ``original_level`` ほか、``finding_guide`` の
-``by_case`` に「重さ:reason」の場合を足した (当てはまる入力だけ。ほかのレポートのバイトは変わらない)。
+検査ごとの results の主な任意の欄 (当てはまる入力のときだけ出る):
+
+- files / files.gguf: 原盤なしの点検 (``results.mode = "deriv_only"``、``status = "not_compared"``)、GGUF の構造の
+  検査 (``structure``)、chat template の目印 (``markers``)、safetensors の構造の検査
+  (``results.safetensors_structure``。safetensors を含むフォルダだけ)、同梱の Python の静的な点検
+  (``results.code[].static``)、GGUF の配布の記録 (``results.gguf_distribution``)。``results.coverage_gaps``
+  (読まなかった・読み切れなかったものの理由ごとの一覧) はすべての files のレポートに出る。その
+  ``reasons[理由]`` は任意の欄 ``guide`` ({meaning, impact, action} の文と、出どころごとの対処 ``by_source``。
+  ``coverage_guide``) を持ち、外部スキャナの未導入・``--no-external`` の項目は、対象のファイルが無いときに
+  ``applies: false`` を持つ。所見 ``chat_template_changed`` / ``file_only_in_base`` の detail は任意の reason
+  (``effective_template_unchanged`` / ``redundant_with_tokenizer_json``) と ``original_level`` を持つことがある。
+- files / files.gguf / shape: ``results.finding_guide`` ({理由コード: {label, meaning, benign, impact, action[,
+  by_case]}}。``finding_guide``。英語。そのレポートに実際に出た理由コードだけ。files は所見の kind、shape は宣言照合
+  で満たさなかった規則の名前。by_case は場合 (files は重さか「重さ:reason」、shape は not_evaluable / default) ごとの
+  文で、出た場合だけ)。
 
 依存を増やさないため jsonschema パッケージは使わず、``validate_report`` で最小限の形を確かめる。
 ``REPORT_JSON_SCHEMA`` は文書と外部ツール用の JSON Schema (draft 2020-12)。
 
 検査の種類 (``KNOWN_CHECKS``) と、その results の必須キー (``REPORT_JSON_SCHEMA["$defs"]["<check>.results"]``) は
-``register_check`` で登録する。このモジュールが登録するのは shape 系と files 系だけで、ほかの検査は拡張モジュール
-(``kbi.extend``) が登録する。
+``register_check`` で登録する。このモジュールが登録するのは shape 系と files 系だけで、ほかの検査は登録モジュール
+(``kbi._registry``。読み込みの終わりに ``kbi.extend`` がそれを呼ぶ) が登録する。
 """
 from __future__ import annotations
 
@@ -70,7 +62,7 @@ VERDICT_ENUM = ["pass", "fail", "not_judged", "consistent_with_self_measurement"
 
 EXCLUDED_FROM_BODY = ["timestamps", "hostname", "elapsed_time", "pid"]
 
-# results.coverage_gaps の形 (guide は任意の欄。2026-11-29 夜)
+# results.coverage_gaps の形 (guide は任意の欄)
 _COVERAGE_GAPS_SCHEMA = {
     "type": "object", "required": ["note", "reasons"],
     "properties": {"reasons": {"type": "object", "additionalProperties": {
@@ -80,7 +72,7 @@ _COVERAGE_GAPS_SCHEMA = {
                                                               "additionalProperties": {"type": "string"}}}}}}}},
 }
 
-# results.finding_guide の形 (任意の欄。2026-11-29 夜)
+# results.finding_guide の形 (任意の欄)
 FINDING_GUIDE_FIELDS = ("label", "meaning", "benign", "impact", "action")
 _FINDING_GUIDE_SCHEMA = {
     "type": "object", "additionalProperties": {
@@ -155,7 +147,7 @@ REPORT_JSON_SCHEMA = {
 # spectral レポートに必ず載せる定義文 (svd.py の定義と同じ)
 SPECTRAL_DEFINITIONS = {
     "rel_norm": "||dW||_F / ||W_base||_F",
-    "top1_energy": "sigma1^2 / ||dW||_F^2 (full-spectrum denominator; same as GPU_RANK.json top1_energy_frac)",
+    "top1_energy": "sigma1^2 / ||dW||_F^2 (full-spectrum denominator)",
     "top1_over_topk": "sigma1^2 / sum_{i<=k} sigma_i^2 (top-k denominator; NOT the same as top1_energy)",
     "rank99": "smallest r with sum_{i<=r} sigma_i^2 >= 0.99 ||dW||_F^2",
     "dW": "W_deriv(float32) - W_base(float32)",
@@ -167,13 +159,20 @@ class ReportSchemaError(ValueError):
     pass
 
 
-def register_check(check: str, results_schema: dict | None = None) -> None:
-    """検査の種類 ``check`` を ``KNOWN_CHECKS`` の末尾に足す。``results_schema`` ({"type": "object", "required": [...],
+def register_check(check: str, results_schema: dict | None = None, before: str | None = None) -> None:
+    """検査の種類 ``check`` を ``KNOWN_CHECKS`` の末尾 (``before`` があれば、登録済みのその検査の直前) に足す。
+    ``KNOWN_CHECKS`` の順はまとめの検査の並び順になる。``results_schema`` ({"type": "object", "required": [...],
     "properties": {...}}) があれば ``validate_report`` が results の必須キーと verdict / status の値を確かめる。"""
     global KNOWN_CHECKS
     if check in KNOWN_CHECKS:
         raise ValueError(f"check {check!r} is already registered")
-    KNOWN_CHECKS = KNOWN_CHECKS + (check,)
+    if before is None:
+        KNOWN_CHECKS = KNOWN_CHECKS + (check,)
+    else:
+        if before not in KNOWN_CHECKS:
+            raise ValueError(f"check {before!r} (before) is not registered")
+        i = KNOWN_CHECKS.index(before)
+        KNOWN_CHECKS = KNOWN_CHECKS[:i] + (check,) + KNOWN_CHECKS[i:]
     if results_schema is not None:
         REPORT_JSON_SCHEMA["$defs"][f"{check}.results"] = results_schema
 

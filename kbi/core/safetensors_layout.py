@@ -16,6 +16,7 @@ safetensors の形式: 先頭 8 バイト (リトルエンディアンの u64) �
 
 - ``inspect(path)``: 構造の要約 (本文は返さない。位置・バイト数・sha256・すべて 0 か・形式の分類・件数だけ)。
   読めなければ ``{"readable": False, "reason": 理由コード}``。例外は出さない (OSError も理由コードにする)。
+  次元数が ``limits.MAX_SAFETENSORS_NDIM`` を超えるテンソルは、形の合わない項目 (``bad_tensor_entry``) に数える。
 """
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ import os
 import struct
 
 from . import gguf_layout as _gl
+from . import limits
 
 # 公式の実装の上限 (MAX_HEADER_SIZE = 100_000_000。100MiB ではない)
 MAX_HEADER_BYTES = 100_000_000
@@ -121,7 +123,8 @@ def _inspect(path: str) -> dict:
             bad_entry += 1
             continue
         dt, shp, offs = info.get("dtype"), info.get("shape"), info.get("data_offsets")
-        if (not isinstance(dt, str) or not isinstance(shp, list) or not all(_is_int(x) and x >= 0 for x in shp)
+        if (not isinstance(dt, str) or not isinstance(shp, list) or len(shp) > limits.MAX_SAFETENSORS_NDIM
+                or not all(_is_int(x) and x >= 0 for x in shp)
                 or not isinstance(offs, list) or len(offs) != 2
                 or not all(_is_int(x) and x >= 0 for x in offs)):
             bad_entry += 1
@@ -136,10 +139,17 @@ def _inspect(path: str) -> dict:
             n_unknown += 1
             unknown.add(dt if len(dt) <= 32 else dt[:32] + "...")
             continue
-        ne = 1
-        for x in shp:
-            ne *= x
-        if ne * bits % 8 or ne * bits // 8 != e - b:
+        # 要素数の積は、範囲のバイト数から見て合いえない大きさを超えた時点で打ち切る (1 要素は 4 ビット以上なので、
+        # cap を超えれば大きさは必ず合わない。巨大な整数の掛け算を続けない)
+        ne, cap = 1, (e - b) * 8 + 8
+        if 0 not in shp:
+            for x in shp:
+                ne *= x
+                if ne > cap:
+                    break
+        else:
+            ne = 0
+        if ne > cap or ne * bits % 8 or ne * bits // 8 != e - b:
             n_size += 1
     out["n_tensors"] = sum(1 for k in obj if k != "__metadata__")
     if bad_entry:

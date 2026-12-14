@@ -5,7 +5,8 @@
 ``kbi files`` と ``kbi shape`` (method numpy) は numpy と picklescan だけで動く。
 
 サブコマンドは ``register_subcommand`` で登録する。このモジュールが登録するのは files・shape・report だけで、ほかの
-サブコマンドは拡張モジュール (``kbi.extend``) が登録する (report は常に最後に並ぶ)。
+サブコマンドは登録モジュール (``kbi._registry``。読み込みの終わりに ``kbi.extend`` がそれを呼ぶ) が登録する
+(report は常に最後に並ぶ)。
 
 終了コード (``kbi.reporting``):
 
@@ -17,23 +18,26 @@
 - 4: 検査の途中で想定外の失敗 (例外。メッセージを確認する)
 
 人が読む出力 (画面の文・ヘルプ・エラー文と、``report`` のまとめの文) の言語は ``--lang ja|en`` (既定 ja)。
-``assay --lang en files ...`` と ``assay files ... --lang en`` のどちらでもよい。既定の出力は言語を足す前と同じ
-バイト。区分・終了コード・レポートの形式名は言語によらない。files・shape の JSON レポートは言語で変えない。
+``assay --lang en files ...`` と ``assay files ... --lang en`` のどちらでもよい。区分・終了コード・レポートの
+形式名は言語によらない。files・shape の JSON レポートは言語で変えない。
 """
 from __future__ import annotations
 
 import argparse
 import importlib.util
 import os
+import re
 import sys
 import time
 
 from . import __version__, extend as _extend
 from . import reporting
+from .core import limits as _limits
+from .core.safetext import screen
 
 EXIT_USAGE, EXIT_ERROR = reporting.EXIT_USAGE, reporting.EXIT_ERROR
 
-# 追加依存: import 名 → (pip の名前, extras)。拡張モジュールが足す・書き換える
+# 追加依存: import 名 → (pip の名前, extras)。登録モジュールが足す・書き換える
 _DEPS = {"torch": ("torch", "torch"), "gguf": ("gguf", "gguf")}
 SUBCOMMAND_HELP = {
     "files": "補助経路検査 (tokenizer・chat template・設定・同梱コード・pickle)",
@@ -56,7 +60,7 @@ SUBCOMMAND_HELP_EN = {
              "declaration check)",
     "report": "merge the reports of the checks (kbi.report/0.3) into one decision record (JSON and Markdown)",
 }
-# 表示の文言のうち、拡張モジュールが書き換えるもの
+# 表示の文言のうち、登録モジュールが書き換えるもの
 TEXTS = {
     "shape.vectors_out": "u/v ベクトルの npz の書き出し先",      # shape --vectors-out のヘルプ
     "shape.vectors_line": "ベクトル",                             # shape の画面の「ベクトル: <パス>」の見出し
@@ -69,7 +73,7 @@ LIB_MESSAGES_EN = {
     "per_tensor.components_max は廃止 (K を rank99 から決めなくなったため)。当てはめる成分数は per_tensor.fit_components "
     "で宣言する": "per_tensor.components_max is no longer supported (K is no longer derived from rank99); declare the "
                  "number of components to fit with per_tensor.fit_components",
-    "YAML の宣言には PyYAML が必要 (JSON なら不要)": "a YAML declaration needs PyYAML (not needed for JSON)",
+    "YAML の宣言には PyYAML が必要 (JSON なら不要。pip install '.[yaml]')": "a YAML declaration needs PyYAML (not needed for JSON; pip install '.[yaml]')",
     "GGUF の読み込みには gguf パッケージが必要 (pip install gguf)": "reading GGUF needs the gguf package (pip install gguf)",
 }
 WHAT_EN = {"原盤": "base", "派生": "derivative", "宣言": "declaration"}
@@ -87,6 +91,12 @@ def _h(ja: str, en: str) -> str:
 
 def _lib_msg(msg: str, lang: str) -> str:
     return LIB_MESSAGES_EN.get(msg, msg) if lang == "en" else msg
+
+
+def _err_text(e: BaseException, lang: str) -> str:
+    """例外の文 (--lang en なら、例外が英語の文 ``en`` を持っていればそれ、無ければ LIB_MESSAGES_EN の置き換え)。"""
+    en = getattr(e, "en", None) if lang == "en" else None
+    return en if isinstance(en, str) and en else _lib_msg(str(e), lang)
 # 終了コード 2 (使い方や環境の誤り) で終える例外の型を返す関数 (型か None を返す。例外が起きたときに呼ぶ)
 USAGE_ERROR_TYPES: list = []
 _PKG_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -103,11 +113,13 @@ def available_subcommands() -> tuple:
     return tuple(s for s in SUBCOMMAND_HELP if all(_module_file_exists(m) for m in SUBCOMMAND_MODULES[s]))
 
 
-def register_subcommand(name: str, help: str, modules: tuple, setup) -> None:
+def register_subcommand(name: str, help: str, modules: tuple, setup, help_en: str | None = None,
+                        lang: bool = False) -> None:
     """サブコマンド ``name`` を足す (report の前に並ぶ)。modules: 要る kbi のモジュール (パッケージからの相対名。
     ファイルが無ければ登録しない)。setup: 解析器を受け取り、引数と ``set_defaults(fn=...)`` を足す関数
-    (fn は ``fn(引数, argv) -> 終了コード``)。"""
-    global SUBCOMMAND_HELP, SUBCOMMAND_MODULES
+    (fn は ``fn(引数, argv) -> 終了コード``)。help_en: ``--lang en`` のヘルプの文。lang: 真ならサブコマンドの後ろにも
+    ``--lang`` を書ける (``LANG_SUBCOMMANDS`` に足す)。"""
+    global SUBCOMMAND_HELP, SUBCOMMAND_MODULES, LANG_SUBCOMMANDS
     if name in SUBCOMMAND_HELP:
         raise ValueError(f"subcommand {name!r} is already registered")
 
@@ -120,22 +132,30 @@ def register_subcommand(name: str, help: str, modules: tuple, setup) -> None:
     SUBCOMMAND_HELP = before_report(SUBCOMMAND_HELP, help)
     SUBCOMMAND_MODULES = before_report(SUBCOMMAND_MODULES, tuple(modules))
     SUBCOMMAND_SETUP[name] = setup
+    if help_en is not None:
+        SUBCOMMAND_HELP_EN[name] = help_en
+    if lang and name not in LANG_SUBCOMMANDS:
+        LANG_SUBCOMMANDS = LANG_SUBCOMMANDS + (name,)
 
 
 class UsageError(Exception):
     """CLI の終了コード 2 で終える誤り (メッセージは 1 行。既定は日本語、--lang en で英語)。"""
 
 
-def _need(sub: str, mods, lang: str = DEFAULT_LANG) -> None:
-    """import 名の一覧のうち無いものがあれば、要る追加依存を 1 行で示して終了コード 2。"""
+def _need(sub: str, mods, lang: str = DEFAULT_LANG, deps: dict | None = None) -> None:
+    """import 名の一覧のうち無いものがあれば、要る追加依存を 1 行で示して終了コード 2。
+
+    ``deps`` (import 名 → (pip の名前, extras)) は、その呼び出しだけ ``_DEPS`` に重ねる (同じモジュールでも
+    サブコマンドによって案内する extras が違う場合。例: torch は shape では torch、transformers で実行する検査では hf)。"""
+    table = _DEPS if not deps else {**_DEPS, **deps}
     missing = [m for m in mods if importlib.util.find_spec(m) is None]
     if missing:
-        pkgs = [_DEPS.get(m, (m, None))[0] for m in missing]
-        extras = sorted({_DEPS[m][1] for m in missing if m in _DEPS and _DEPS[m][1]})
+        pkgs = [table.get(m, (m, None))[0] for m in missing]
+        extras = sorted({table[m][1] for m in missing if m in table and table[m][1]})
         if lang == "en":
-            hint = f" (e.g. pip install 'queryeye-assay[{','.join(extras)}]')" if extras else ""
+            hint = f" (e.g. pip install '.[{','.join(extras)}]')" if extras else ""
             raise UsageError(f"kbi {sub} needs additional dependencies: {', '.join(pkgs)}{hint}")
-        hint = f" (例: pip install 'queryeye-assay[{','.join(extras)}]')" if extras else ""
+        hint = f" (例: pip install '.[{','.join(extras)}]')" if extras else ""
         raise UsageError(f"kbi {sub} には追加の依存が要ります: {', '.join(pkgs)}{hint}")
 
 
@@ -179,35 +199,47 @@ def _write(path: str, rep: dict, runinfo: dict) -> None:
     determinism.write_report(path, rep, runinfo=runinfo, sig=sig)
 
 
-def _summary(sub: str, out: str, rep: dict, extra_lines=(), lang: str = DEFAULT_LANG) -> int:
-    if lang == "en":
-        return _summary_en(sub, out, rep, extra_lines)
-    cl = reporting.classify(rep)
-    print(f"kbi {sub}: {reporting.OUTCOME_JA[cl['outcome']]} (終了コード {cl['exit_code']})")
-    print(f"  check: {rep.get('check')}  verdict: {cl['verdict']}")
-    print(f"  理由: {cl['reason']}")
-    res = rep.get("results") or {}
+# 画面に出す verdict の注記の件数 (先頭から。レポートとまとめには全部残る)
+SCREEN_NOTES = 5
+
+
+def _screen_notes(res: dict, skip_notes=()) -> list:
+    """画面に出す verdict の注記 (先頭 SCREEN_NOTES 件)。skip_notes は、同じ中身を画面の専用の行 (extra_lines) で出す
+    注記で、画面の注記からは外す (同じ中身を 2 回出さない。外した分、後ろの注記が画面に入る)。"""
     notes = res.get("verdict_notes") or (res.get("declaration_check") or {}).get("verdict_notes") or []
-    for n in notes[:5]:
-        print(f"  注記: {n}")
+    skip = set(skip_notes or ())
+    return [n for n in notes if n not in skip][:SCREEN_NOTES]
+
+
+def _summary(sub: str, out: str, rep: dict, extra_lines=(), lang: str = DEFAULT_LANG, skip_notes=()) -> int:
+    if lang == "en":
+        return _summary_en(sub, out, rep, extra_lines, skip_notes)
+    cl = reporting.classify(rep)
+    _say(f"kbi {sub}: {reporting.OUTCOME_JA[cl['outcome']]} (終了コード {cl['exit_code']})")
+    _say(f"  check: {rep.get('check')}  verdict: {cl['verdict']}")
+    _say(f"  理由: {cl['reason']}")
+    for ln in reporting.detail_lines(rep):         # 満たさなかった規則・所見・判定なしの内訳 (files 系と shape は無し)
+        _say(f"  {ln}")
+    for n in _screen_notes(rep.get("results") or {}, skip_notes):
+        _say(f"  注記: {n}")
     for ln in extra_lines:
-        print("  " + ln)
-    print(f"  レポート: {out}  (実行環境と所要時間は {os.path.splitext(out)[0]}.runinfo.json)")
+        _say("  " + ln)
+    _say(f"  レポート: {out}  (実行環境と所要時間は {os.path.splitext(out)[0]}.runinfo.json)")
     return cl["exit_code"]
 
 
-def _summary_en(sub: str, out: str, rep: dict, extra_lines=()) -> int:
+def _summary_en(sub: str, out: str, rep: dict, extra_lines=(), skip_notes=()) -> int:
     cl = reporting.classify(rep, "en")
-    print(f"kbi {sub}: {reporting.OUTCOME_EN[cl['outcome']]} (exit code {cl['exit_code']})")
-    print(f"  check: {rep.get('check')}  verdict: {cl['verdict']}")
-    print(f"  Reason: {cl['reason']}")
-    res = rep.get("results") or {}
-    notes = res.get("verdict_notes") or (res.get("declaration_check") or {}).get("verdict_notes") or []
-    for n in notes[:5]:
-        print(f"  Note: {n}")
+    _say(f"kbi {sub}: {reporting.OUTCOME_EN[cl['outcome']]} (exit code {cl['exit_code']})")
+    _say(f"  check: {rep.get('check')}  verdict: {cl['verdict']}")
+    _say(f"  Reason: {cl['reason']}")
+    for ln in reporting.detail_lines(rep, "en"):
+        _say(f"  {ln}")
+    for n in _screen_notes(rep.get("results") or {}, skip_notes):
+        _say(f"  Note: {n}")
     for ln in extra_lines:
-        print("  " + ln)
-    print(f"  Report: {out}  (environment and run time in {os.path.splitext(out)[0]}.runinfo.json)")
+        _say("  " + ln)
+    _say(f"  Report: {out}  (environment and run time in {os.path.splitext(out)[0]}.runinfo.json)")
     return cl["exit_code"]
 
 
@@ -225,7 +257,7 @@ def _guide_hints(rep: dict, quiet: bool, lang: str = DEFAULT_LANG) -> list:
     out = []
     if has_f:
         out.append(f"所見の読み方 ({what}): まとめ ({prog} report) の「所見の読み方」の節と、README の"
-                   f"「所見の読み方」(docs/findings.md) を参照")
+                   f"「所見の読み方」(docs/findings.ja.md) を参照")
     if has_g:
         out.append("読まなかった・読み切れなかったものの解説も同じ (まとめの同名の節と README)" if has_f else
                    f"読まなかった・読み切れなかったものの解説: まとめ ({prog} report) の同名の節と README を参照")
@@ -258,12 +290,17 @@ def _runinfo(t0: float, argv, **kw) -> dict:
     return ri
 
 
+def _say(line: str = "", **kw) -> None:
+    """画面に 1 行出す。入力に由来する名前を含みうるので、制御文字と双方向の制御文字を表記に直す (safetext.screen)。"""
+    print(screen(line, None), **kw)
+
+
 def _progress(quiet: bool):
     if quiet:
         return None
 
     def p(*a):
-        print("  … " + " ".join(str(x) for x in a), file=sys.stderr, flush=True)
+        print("  … " + " ".join(screen(x) for x in a), file=sys.stderr, flush=True)
     return p
 
 
@@ -363,62 +400,66 @@ def cmd_report(a, argv) -> int:
     if lang == "en":
         return _report_screen_en(a, merged, md)
     ov = merged["results"]["overall"]
-    print(f"kbi report: 総合 {reporting.OUTCOME_JA[ov['outcome']]} (終了コード {ov['exit_code']})")
+    _say(f"kbi report: 総合 {reporting.OUTCOME_JA[ov['outcome']]} (終了コード {ov['exit_code']})")
     for e in merged["results"]["checks"]:
-        print(f"  {e['check']:<14} {reporting.OUTCOME_JA[e['outcome']]:<10} verdict {e['verdict']}  "
+        _say(f"  {e['check']:<14} {reporting.OUTCOME_JA[e['outcome']]:<10} verdict {e['verdict']}  "
               f"({e['file']})")
     for x in merged["results"].get("reference") or []:
-        print(f"  [参考・総合に数えない] {x['check']:<14} verdict {x['verdict']}  ({x['file']})  {x['note']}")
+        _say(f"  [参考・総合に数えない] {x['check']:<14} verdict {x['verdict']}  ({x['file']})  {x['note']}")
     nr = merged["results"]["not_run"]
-    print("  実施していない検査: " + (", ".join(x["check"] for x in nr) if nr else "なし"))
+    _say("  実施していない検査: " + (", ".join(x["check"] for x in nr) if nr else "なし"))
     if nr and not a.require:
-        print("  注意: この総合は実施した検査の範囲に限る。受入の判断には --require で必要な検査を指定する")
+        _say("  注意: この総合は実施した検査の範囲に限る。受入の判断には --require で必要な検査を指定する")
     for r in ov.get("reasons") or []:
-        print(f"  理由: {r}")
-    print(f"  判定資料: {a.out} / {md}")
+        _say(f"  理由: {r}")
+    _say(f"  判定資料: {a.out} / {md}")
     if merged["results"].get("finding_guide"):
-        print(f"  所見の読み方: 判定資料 {os.path.basename(md)} の「所見の読み方」の節 (この資料に出た所見だけ) と、"
-              f"README の「所見の読み方」(docs/findings.md) を参照")
+        _say(f"  所見の読み方: 判定資料 {os.path.basename(md)} の「所見の読み方」の節 (この資料に出た所見だけ) と、"
+              f"README の「所見の読み方」(docs/findings.ja.md) を参照")
     if merged["results"].get("coverage_gaps"):
-        print("  読まなかった・読み切れなかったものの解説: 同じ資料の「読まなかった・読み切れなかったもの」の節")
+        _say("  読まなかった・読み切れなかったものの解説: 同じ資料の「読まなかった・読み切れなかったもの」の節")
     return ov["exit_code"]
 
 
 def _report_screen_en(a, merged: dict, md: str) -> int:
     ov = merged["results"]["overall"]
-    print(f"kbi report: overall {reporting.OUTCOME_EN[ov['outcome']]} (exit code {ov['exit_code']})")
+    _say(f"kbi report: overall {reporting.OUTCOME_EN[ov['outcome']]} (exit code {ov['exit_code']})")
     for e in merged["results"]["checks"]:
-        print(f"  {e['check']:<14} {reporting.OUTCOME_EN[e['outcome']]:<27} verdict {e['verdict']}  "
+        _say(f"  {e['check']:<14} {reporting.OUTCOME_EN[e['outcome']]:<27} verdict {e['verdict']}  "
               f"({e['file']})")
     for x in merged["results"].get("reference") or []:
-        print(f"  [reference, not counted] {x['check']:<14} verdict {x['verdict']}  ({x['file']})  {x['note']}")
+        _say(f"  [reference, not counted] {x['check']:<14} verdict {x['verdict']}  ({x['file']})  {x['note']}")
     nr = merged["results"]["not_run"]
-    print("  Checks not run: " + (", ".join(x["check"] for x in nr) if nr else "none"))
+    _say("  Checks not run: " + (", ".join(x["check"] for x in nr) if nr else "none"))
     if nr and not a.require:
-        print("  Note: this overall result covers only the checks that were run. For an acceptance decision, name the "
+        _say("  Note: this overall result covers only the checks that were run. For an acceptance decision, name the "
               "required checks with --require")
     for r in ov.get("reasons") or []:
-        print(f"  Reason: {r}")
-    print(f"  Decision record: {a.out} / {md}")
+        _say(f"  Reason: {r}")
+    _say(f"  Decision record: {a.out} / {md}")
     if merged["results"].get("finding_guide"):
-        print(f"  How to read findings: the \"How to read findings\" section of the decision record "
+        _say(f"  How to read findings: the \"How to read findings\" section of the decision record "
               f"{os.path.basename(md)} (only the findings in this record) and \"How to read findings\" in the "
               f"README (docs/findings.md)")
     if merged["results"].get("coverage_gaps"):
-        print("  Explanations of what was not inspected or only partly inspected: the \"Not inspected or only partly "
+        _say("  Explanations of what was not inspected or only partly inspected: the \"Not inspected or only partly "
               "inspected\" section of the same record")
     return ov["exit_code"]
 
 
 # --------------------------------------------------------------------------- 引数
 
+# ヘルプの末尾の合否の文 (終了コードの説明の後ろ。登録モジュールが検査ごとの文に差し替えることがある)
+EPILOG_JUDGE = "合否は宣言ファイル (--decl) の節で決まる。各節の fail 側の既定のほかには、測った値に既定の閾値を持たない。"
+EPILOG_JUDGE_EN = ("Pass or fail is decided by the sections of the declaration file (--decl). Apart from the fail-side\n"
+                   "defaults of each section, kbi has no built-in thresholds on the measured values.")
 EPILOG = """終了コード:
   0  完了し、要調査の所見なし (verdict pass / consistent_with_self_measurement。files は danger・warning 0 件)
   1  要調査の所見あり (verdict fail。files は danger か warning が 1 件以上)
   2  使い方や環境の誤り (引数、入力が無い、追加依存が無い、宣言ファイルの誤り、safetensors の重みが無い)
   3  判定できない (verdict not_judged / partial。宣言なしを含む。files --no-base で所見が無い場合も)
   4  検査の途中で想定外の失敗
-合否は宣言ファイル (--decl) の節で決まる。kbi は既定の閾値を持たない。"""
+""" + EPILOG_JUDGE
 EPILOG_EN = """Exit codes:
   0  completed, no findings to investigate (verdict pass / consistent_with_self_measurement; for files, zero danger
      and zero warning)
@@ -427,7 +468,7 @@ EPILOG_EN = """Exit codes:
      file, no safetensors weights)
   3  undetermined (verdict not_judged / partial, including no declaration; also files --no-base with no findings)
   4  unexpected failure during a check
-Pass or fail is decided by the sections of the declaration file (--decl). kbi has no built-in thresholds."""
+""" + EPILOG_JUDGE_EN
 LANG_HELP = ("人が読む出力 (画面の文とまとめの文) の言語: ja (既定) か en",
              "language of the human-readable output (screen and merged report): ja (default) or en")
 
@@ -435,8 +476,10 @@ LANG_HELP = ("人が読む出力 (画面の文とまとめの文) の言語: ja 
 def _common(p, decl=True):
     p.add_argument("-o", "--out", required=True, help=_h("レポート (JSON) の書き出し先", "where to write the report (JSON)"))
     if decl:
-        p.add_argument("--decl", help=_h("宣言ファイル (JSON)。無ければ verdict は not_judged",
-                                         "declaration file (JSON); without it the verdict is not_judged"))
+        p.add_argument("--decl", help=_h("宣言ファイル (JSON か YAML。YAML は追加依存 yaml が要る)。無ければ verdict は "
+                                         "not_judged",
+                                         "declaration file (JSON, or YAML with the yaml extra); without it the "
+                                         "verdict is not_judged"))
     p.add_argument("-q", "--quiet", action="store_true", help=_h("途中経過を出さない", "do not show progress"))
 
 
@@ -463,7 +506,12 @@ def _setup_files(p) -> None:
                    help=_h("重みファイルも sha256 を取る", "also compute the sha256 of weight files"))
     p.add_argument("--no-external", action="store_true",
                    help=_h("picklescan / ModelScan を使わない", "do not use picklescan / ModelScan"))
-    p.add_argument("--max-pickle-bytes", type=int, default=1 << 30)
+    p.add_argument("--max-pickle-bytes", type=int, default=_limits.DEFAULT_MAX_PICKLE_BYTES,
+                   help=_h("pickle の走査で読むバイト数の上限 (既定 256MiB。1 つのファイル、zip なら 1 つの要素ごと。超えた部分は"
+                           "読まず、読み切れなかったことを所見と被覆に出す。外部スキャナには効かない)",
+                           "limit on the bytes read by the pickle scan (default 256MiB, per file or per zip member); "
+                           "the part beyond it is not read, and this is reported as a finding and in the coverage "
+                           "(it does not apply to the external scanners)"))
     p.set_defaults(fn=cmd_files)
 
 
@@ -477,7 +525,10 @@ def _setup_shape(p) -> None:
     p.add_argument("--fit-components", type=int,
                    help=_h("当てはめる成分数 K (既定は宣言、無ければ 1)",
                            "number of components K to fit (default from the declaration, otherwise 1)"))
-    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--workers", type=int, default=4,
+                   help=_h("テンソルの sha256 を同時に計算する数 (スレッド。既定 4。レポートはこの数によらない)",
+                           "number of tensors hashed (sha256) at the same time (threads; default 4); the report "
+                           "does not depend on this number"))
     p.add_argument("--adapter", help=_h("アダプタ名 (既定は config から自動)",
                                         "adapter name (default: chosen automatically from config)"))
     p.add_argument("--only", nargs="*", help=_h("解析するテンソル名を限定 (部分実行 → partial)",
@@ -510,8 +561,14 @@ def _setup_report(p) -> None:
 
 
 SUBCOMMAND_SETUP.update({"files": _setup_files, "shape": _setup_shape, "report": _setup_report})
-# --lang を受け付けるサブコマンド (画面とまとめの文を英語にできるもの)。拡張モジュールのサブコマンドは足さない
+# --lang を受け付けるサブコマンド (画面とまとめの文を英語にできるもの)。登録モジュールのサブコマンドは
+# register_subcommand(..., lang=True) で足す (サブコマンドの下にさらに分かれるものは、その下の解析器に _lang_option を付ける)
 LANG_SUBCOMMANDS = ("files", "shape", "report")
+
+
+def _lang_option(p) -> None:
+    """サブコマンドの後ろに書ける --lang (既定は付けない。最上位の --lang の値を上書きしないため)。"""
+    p.add_argument("--lang", choices=LANGS, default=argparse.SUPPRESS, help=_h(*LANG_HELP))
 
 
 def _subcommand_help(name: str) -> str:
@@ -552,8 +609,7 @@ def build_parser(available=None, lang: str = DEFAULT_LANG) -> argparse.ArgumentP
                               formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
             SUBCOMMAND_SETUP[name](p)
             if name in LANG_SUBCOMMANDS:
-                # 既定は付けない (最上位の --lang の値を上書きしないため)
-                p.add_argument("--lang", choices=LANGS, default=argparse.SUPPRESS, help=_h(*LANG_HELP))
+                _lang_option(p)
     finally:
         _HELP_LANG = DEFAULT_LANG
     return ap
@@ -576,6 +632,52 @@ def _usage_error_types() -> tuple:
     return tuple(t for t in (f() for f in USAGE_ERROR_TYPES) if t is not None)
 
 
+# gguf パッケージが知らない型の番号で GGUF を開いたときの例外の文 (例 "np.uint32(42) is not a valid
+# GGMLQuantizationType")。番号を拾って言い換えの 1 行を足す (元の例外の文も出す。終了コードは 4 のまま)
+_UNKNOWN_GGML_TYPE = re.compile(r"(\d+)\)? is not a valid GGMLQuantizationType")
+
+
+# 入力の大きさの上限・形式の誤りで読むのを止めたときの理由コードの言い換え (GGUFLayoutError の reason → (日, 英))
+_LAYOUT_HINTS = {
+    "too_many_tensors": ("この GGUF のテンソルの数が、読む上限を超える (正当なモデルでは届かない数)",
+                         "this GGUF declares more tensors than the limit Assay reads (legitimate models do not "
+                         "reach it)"),
+    "too_many_kv": ("この GGUF のメタデータ (KV) の数が、読む上限を超える",
+                    "this GGUF declares more metadata (KV) entries than the limit Assay reads"),
+    "kv_array_too_long": ("この GGUF のメタデータ (KV) の配列 1 つの要素数が上限を超える (正当な語彙の配列では届かない)",
+                          "a metadata (KV) array in this GGUF has more elements than the limit (vocabulary arrays of "
+                          "legitimate models do not reach it)"),
+    "kv_arrays_too_large": ("この GGUF のメタデータ (KV) の配列の要素数の合計が上限を超える",
+                            "the metadata (KV) arrays of this GGUF have more elements in total than the limit"),
+    "kv_string_too_long": ("この GGUF のメタデータ (KV) の文字列 1 つの長さが上限を超える",
+                           "a metadata (KV) string in this GGUF is longer than the limit"),
+}
+
+
+def _exception_hint(e: BaseException, lang: str = DEFAULT_LANG) -> str | None:
+    """想定外の失敗の文の下に足す言い換え (当てはまらなければ None)。"""
+    if type(e).__name__ == "GGUFLayoutError" and getattr(e, "reason", None) in _LAYOUT_HINTS:
+        ja, en = _LAYOUT_HINTS[e.reason]
+        return _tr(lang, ja + "ので、読むのを止めた。files でこのファイルを確かめる",
+                   en + ", so Assay stopped reading it; check the file with files")
+    if type(e).__name__ == "SafetensorsFormatError" and str(e).endswith(" overlap"):
+        return _tr(lang, "この safetensors のファイルの中で、2 つのテンソルのバイト範囲が重なっている (公式の読み手も"
+                         "拒む形) ので、読むのを止めた。files でこのファイルを確かめる",
+                   "two tensors in this safetensors file have overlapping byte ranges (the official reader also "
+                   "rejects this), so Assay stopped reading it; check the file with files")
+    m = _UNKNOWN_GGML_TYPE.search(str(e)) if isinstance(e, ValueError) else None
+    if not m:
+        return None
+    try:
+        from importlib.metadata import version
+        ver = version("gguf")
+    except Exception:                    # noqa: BLE001 - 版が分からなくても言い換えは出す
+        ver = None
+    v_ja, v_en = (f" (版 {ver}) ", f" (version {ver})") if ver else ("", "")
+    return _tr(lang, f"この GGUF のテンソルの型の番号 {m.group(1)} を、入っている gguf パッケージ{v_ja}が知らない",
+               f"the installed gguf package{v_en} does not know the tensor type number {m.group(1)} in this GGUF")
+
+
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     hl = _argv_lang(argv)
@@ -588,7 +690,7 @@ def main(argv=None) -> int:
     try:
         return int(a.fn(a, argv))
     except UsageError as e:
-        print(f"kbi: {e}", file=sys.stderr)
+        print(f"kbi: {screen(e, _limits.SCREEN_ERROR_MAX_CHARS)}", file=sys.stderr)
         return EXIT_USAGE
     except KeyboardInterrupt:
         print(_tr(lang, "kbi: 中断しました", "kbi: interrupted"), file=sys.stderr)
@@ -596,15 +698,20 @@ def main(argv=None) -> int:
     except Exception as e:               # noqa: BLE001 - 想定外の失敗は 4 で終える
         types = _usage_error_types()
         if types and isinstance(e, types):          # 検査に進む前の入力の事前確認の失敗は 2
-            print(f"kbi: {_lib_msg(str(e), lang)}", file=sys.stderr)
+            print(f"kbi: {screen(_err_text(e, lang), _limits.SCREEN_ERROR_MAX_CHARS)}", file=sys.stderr)
             return EXIT_USAGE
         if lang == "en":
-            print(f"kbi {a.cmd}: failed during the check: {type(e).__name__}: {_lib_msg(str(e), lang)}",
-                  file=sys.stderr)
+            print(f"kbi {a.cmd}: failed during the check: {type(e).__name__}: "
+                  f"{screen(_err_text(e, lang), _limits.SCREEN_ERROR_MAX_CHARS)}", file=sys.stderr)
         else:
-            print(f"kbi {a.cmd}: 検査の途中で失敗しました: {type(e).__name__}: {e}", file=sys.stderr)
-        if os.environ.get("KBI_TRACEBACK"):
-            raise
+            print(f"kbi {a.cmd}: 検査の途中で失敗しました: {type(e).__name__}: {screen(e, _limits.SCREEN_ERROR_MAX_CHARS)}",
+                  file=sys.stderr)
+        hint = _exception_hint(e, lang)
+        if hint:
+            print(f"  {hint}", file=sys.stderr)
+        if os.environ.get("KBI_TRACEBACK"):         # トレースバックを標準エラーに出す (終了コードは 4 のまま)
+            import traceback
+            traceback.print_exc(file=sys.stderr)
         return EXIT_ERROR
 
 

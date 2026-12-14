@@ -1,4 +1,4 @@
-"""出力の言語 (``--lang ja|en``) の単体テスト (2026-12-02)。
+"""出力の言語 (``--lang ja|en``) の単体テスト。
 
 - 既定 (指定なし) と ``--lang ja`` は同じ画面・同じバイトのレポート。既定のまとめには言語のキーを足さない。
 - ``--lang en`` の画面とまとめ (Markdown・JSON の人が読む文) に日本語の文字が残らない。
@@ -17,7 +17,9 @@ from _synth import make_pair
 from kbi import cli, reporting
 
 CJK = re.compile(r"[぀-ヿ㐀-鿿！-～]")
-PUBLIC_SUBS = {"files", "shape", "report"}
+CORE_SUBS = {"files", "shape", "report"}
+# このパッケージが登録する検査のサブコマンド
+BUNDLED_SUBS = CORE_SUBS | {"quant", "behavior"}
 AVAIL = set(cli.available_subcommands())
 TEMPLATE = "{% for m in messages %}<|{{ m['role'] }}|>{{ m['content'] }}\n{% endfor %}"
 
@@ -107,7 +109,7 @@ def test_english_output_has_no_japanese(work, capsys, monkeypatch):
             assert m["results"]["overall"]["outcome"] == ref["results"]["overall"]["outcome"]
             assert [c["outcome"] for c in m["results"]["checks"]] == [c["outcome"] for c in ref["results"]["checks"]]
             assert sorted(m["results"]) == sorted(ref["results"])          # 欄は同じ (文だけが違う)
-            if AVAIL <= PUBLIC_SUBS:          # 拡張の検査 (未実施の一覧の注記など) が無い配布物では全部英語
+            if AVAIL <= BUNDLED_SUBS:         # 登録されているのがこのパッケージの検査だけなら、まとめは全部英語
                 assert _cjk_lines(e[k]["data"].decode()) == [], k
                 assert _cjk_lines(e[k]["md"].decode()) == [], k
             for key in ("finding_guide", "coverage_guide", "notes"):
@@ -147,7 +149,7 @@ def test_english_usage_errors(work, capsys):
 
 
 def test_english_help(capsys):
-    for sub in sorted(PUBLIC_SUBS & AVAIL):
+    for sub in sorted(CORE_SUBS & AVAIL):
         assert cli.main(["--lang", "en", sub, "--help"]) == 0
         out = capsys.readouterr().out
         assert "Exit codes:" in out and _cjk_lines(out) == [], sub

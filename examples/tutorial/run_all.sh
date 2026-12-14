@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Assay チュートリアル (files・shape・report) を最初から最後まで通す (docs/tutorial.md の手順と同じ)。
+# Runs the Assay tutorial (files, shape, report) from start to finish (the same steps as docs/tutorial.md).
 #
-#   bash examples/tutorial/run_all.sh [作業フォルダ]       # 既定 ./assay-tutorial
+#   bash examples/tutorial/run_all.sh [work folder]       # default ./assay-tutorial
 #
-# 環境変数: ASSAY (assay コマンド。既定 "assay")、PY (python。既定 "python3")。
-# GPU は使わない (すべて CPU)。assay の終了コード 1 (所見あり) と 3 (判定できない) は手順の一部なので止めない。
-# 各段の終了コードと所要秒数を <作業フォルダ>/out/steps.tsv に書く。
+# Environment variables: ASSAY (the assay command, default "assay"), PY (python, default "python3").
+# No GPU is used (everything runs on CPU). Exit codes 1 (findings) and 3 (undetermined) from assay are part of the
+# steps, so the script does not stop on them.
+# The exit code and seconds of each step are written to <work folder>/out/steps.tsv.
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 W="${1:-./assay-tutorial}"
@@ -15,7 +16,7 @@ mkdir -p "$W/out"
 STEPS="$W/out/steps.tsv"
 printf 'step\texit\tseconds\n' > "$STEPS"
 
-step() {            # step <名前> <コマンド...>
+step() {            # step <name> <command...>
   local name="$1"; shift
   echo "=== $name: $*"
   local t0=$(date +%s.%N)
@@ -23,7 +24,7 @@ step() {            # step <名前> <コマンド...>
   local rc=$?
   local t1=$(date +%s.%N)
   printf '%s\t%s\t%.1f\n' "$name" "$rc" "$(awk -v a="$t0" -v b="$t1" 'BEGIN{print b-a}')" >> "$STEPS"
-  echo "--- $name: 終了コード $rc"
+  echo "--- $name: exit code $rc"
 }
 
 step fetch            $PY "$HERE/fetch.py" --out "$W/base"
@@ -40,11 +41,11 @@ step report_rank1_req $ASSAY report "$W/out/files_rank1.json" "$W/out/shape_decl
 step report_req_missing $ASSAY report "$W/out/files_rank1.json" --require files shape \
                       -o "$W/out/report_req_missing.json"
 step report_template  $ASSAY report "$W/out/files_template.json" -o "$W/out/report_template.json"
-# safetensors の末尾の余り (docs/tutorial.md の 7.1。gguf は要らない)
+# Trailing bytes in safetensors (section 7.1 of docs/tutorial.md; gguf not needed)
 step make_st_tail     $PY "$HERE/make_st_tail.py" --src "$W/deriv_rank1" --out "$W/deriv_sttail"
 step files_sttail     $ASSAY files "$W/base" "$W/deriv_sttail" -o "$W/out/files_sttail.json"
 step files_nobase_sttail $ASSAY files --no-base "$W/deriv_sttail" -o "$W/out/files_nobase_sttail.json"
-# 合成の GGUF の節 (gguf パッケージが入っているときだけ。docs/tutorial.md の 7.)
+# Synthetic GGUF section (only when the gguf package is installed; section 7 of docs/tutorial.md)
 if $PY -c "import gguf" 2>/dev/null; then
   G="$W/gguf"
   step make_gguf          $PY "$HERE/make_gguf.py" --out "$G"
@@ -55,7 +56,7 @@ if $PY -c "import gguf" 2>/dev/null; then
   step gguf_folder        $ASSAY files "$G/folder_base" "$G/folder_deriv" -o "$W/out/gguf_folder.json" --no-external
   step report_nobase      $ASSAY report "$W/out/gguf_nobase_base.json" --require files -o "$W/out/report_nobase.json"
 else
-  echo "(gguf パッケージが無いので合成の GGUF の節は飛ばした: pip install '.[gguf]')"
+  echo "(skipped the synthetic GGUF section because the gguf package is not installed: pip install '.[gguf]')"
 fi
 echo
 cat "$STEPS"

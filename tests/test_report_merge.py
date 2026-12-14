@@ -26,7 +26,7 @@ def _fake(check, verdict, **res):
                                                               "verdict_notes": [],
                                                               "provenance_class": "self_measured"}})
     results.update(res)
-    rep = {"schema": json_schema.SCHEMA_ID, "kbi_version": "0.1.0.dev0", "check": check,
+    rep = {"schema": json_schema.SCHEMA_ID, "kbi_version": "0.2.0", "check": check,
            "inputs": {"base": {"path": "base_model"}, "deriv": {"path": "deriv_model"}},
            "params": {}, "results": results,
            "determinism": {"float_sig_digits": 10, "excluded": []}, "notes": []}
@@ -203,7 +203,7 @@ def test_mixed_targets_noted(tmp_path):
 
 
 def test_files_external_scanners_shown(tmp_path):
-    """(2026-11-26) files を --no-external (external=False) で実行したことが、まとめの JSON・
+    """files を --no-external (external=False) で実行したことが、まとめの JSON・
     Markdown に出る。区分は変えない。files のレポート自身は変えない (既にある params / results の値を写すだけ)。"""
     b, d, changed, _ = make_pair(tmp_path)
     rep_off = F.run_files(b, d, external=False)

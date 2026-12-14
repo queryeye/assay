@@ -5,7 +5,7 @@
 - ``rel_norm``        = ‖ΔW‖_F / ‖W_base‖_F
 - ``sigma2_over_sigma1`` = σ2 / σ1
 - ``top1_energy``     = σ1² / ‖ΔW‖_F²  (**全スペクトル分母**)
-- ``top1_over_topk``  = σ1² / Σ_{i≤k} σi²  (上位 k 分母。v2.0 の「CPU 再計測」値はこちら。判定には使わない別名)
+- ``top1_over_topk``  = σ1² / Σ_{i≤k} σi²  (上位 k 分母。判定には使わない別の指標)
 - ``topk_energy``     = Σ_{i≤k} σi² / ‖ΔW‖_F²、``tail_energy`` = 1 − topk_energy
 - ``rank99``          = 累積エネルギーが 0.99·‖ΔW‖_F² に達する最小の成分数 (累積和に対する searchsorted の規則)
 
@@ -14,15 +14,15 @@
 - ``method="numpy"`` (必須経路、GPU 不要): ΔW を float64 にし、短い側の Gram 行列
   (ΔWΔWᵀ または ΔWᵀΔW) を ``numpy.linalg.eigh`` で固有分解する。σi = sqrt(固有値)。
   u1 / v1 は固有ベクトルと ΔWᵀu1/σ1 (または ΔWv1/σ1) から求める。
-- ``method="torch"``: numpy 経路と同じ算法 (float64 の Gram + ``torch.linalg.eigh``) を device 上で行う。
-  RTX 3070 の float64 は遅いが、5376×21504 で 1 テンソル数秒〜十数秒。
+- ``method="torch"``: numpy 経路と同じ算法 (float64 の Gram + ``torch.linalg.eigh``) を device 上で行う
+  (float64 の演算が遅い GPU でも使える)。
 - ``method="torch_svd_f32"``: float32 の ``torch.linalg.svd``。**突合専用**。
   float32 の SVD は σ1 の相対誤差が 1e-4〜1e-2 程度あり (細長い行列ほど悪い。単体テストで確認)、
   float64 のノルムと組み合わせると top1_energy が 1 を超えることもあるので判定には使わない。
 
 精度の規則: ノルム・二乗和・エネルギー比・累積エネルギーは**必ず float64 で積算する** (両経路)。
-単精度の二乗和は 1 億要素規模で桁落ちし、numpy の版や環境で結果が変わる (開発の初期に
-rel_norm が CPU と GPU で食い違った原因。単精度の np.linalg.norm を使っていた)。
+単精度の二乗和は 1 億要素規模で桁落ちし、numpy の版や環境で結果が変わる (単精度の np.linalg.norm では
+rel_norm が CPU と GPU で食い違いうる)。
 
 u1 / v1 の符号は SVD では不定なので、記録用に「u1 の絶対値最大の成分が正」になるよう
 (u1, v1) を同時に反転して正規化する。**判定には使わない** (direction.py の符号に依存しない量を使う)。
@@ -132,7 +132,7 @@ def spectral(W_base: np.ndarray, W_deriv: np.ndarray, topk: int = DEFAULT_TOPK,
             if not _is_cuda_oom(e):
                 raise
         # 大きいテンソル (埋め込みなど) が GPU に載らない: 同じ算法 (float64 の Gram の固有分解) の
-        # numpy 経路で計算し、その旨を残す (2026-11-24 修正。以前は shape 検査全体が落ちていた)。
+        # numpy 経路で計算し、その旨を残す (検査全体を止めない)。
         # 解放は except 節の外で (例外の traceback が GPU のテンソルを参照しているため)
         _free_cuda()
         res = _spectral_numpy(W_base, W_deriv, topk, want_vectors, n_vectors)
@@ -327,7 +327,7 @@ def top_singular_values(M: np.ndarray, k: int = 3, method: str = "numpy",
             if not _is_cuda_oom(e):
                 raise
             oom = True
-        if oom:                                   # GPU に載らない: 同じ算法の numpy 経路 (2026-11-24 修正)
+        if oom:                                   # GPU に載らない: 同じ算法の numpy 経路
             _free_cuda()
             use_torch = False
     if not use_torch:

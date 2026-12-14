@@ -2,21 +2,29 @@
 
 [English](README.md) | **日本語**
 
-Assay は、派生した LLM の重み (微調整版、abliteration などの編集版) を受け入れる前に、**配布元が申告した改変の
-ほかに改変が紛れていないか**を調べる検査ツール。原盤 (base) と派生 (derived) を比べ、各検査のレポートを 1 つの
-判定資料にまとめる。
+Assay は、派生した LLM の重み (微調整版、abliteration などの編集版、量子化版) を受け入れる前に、**配布元が申告した
+改変のほかに改変が紛れていないか**を調べる検査ツール。原盤 (base) と派生 (derived)、またはフル精度版とその量子化版を
+比べ、各検査のレポートを 1 つの判定資料 (以下「まとめ」) にまとめる。
 
 - 配布名は `queryeye-assay`、コマンドは `assay` (旧名 `kbi` も同じ入口として残している)。
 - Python のパッケージ名は `kbi`、レポートの形式名は `kbi.report/0.3` / `kbi.report_merge/0.4` (開発時の名前のまま)。
+- 版ごとの変更は [CHANGELOG.md](CHANGELOG.md) (英語のみ。日本語版は無い) にある。
 
-## この版でできること
+## 何を確かめるか
 
-| コマンド | 何を見るか |
-|---|---|
-| `assay files BASE DERIV` | 重み以外の改変経路: tokenizer (語彙・追加トークンの件数と ID の範囲)、chat template (正規化後のハッシュ、差分の行数、固定文の追加の件数)、設定ファイルのキー単位の差分、同梱の `*.py`、pickle などのシリアライズ形式 (**読み込まずに** opcode を走査する。picklescan の結果も統合し、ModelScan は入っていれば使う)、safetensors の `__metadata__`、safetensors の構造 (最後のテンソルのうしろの余り、テンソル間のすき間・重なり、ヘッダの整合。重みの本体は読まない)、ファイルの有無。GGUF のメタデータも比べられる (`gguf` が要る)。GGUF の構造 (最後のテンソルのうしろの余り、テンソル間の詰め物) と chat template の目印は `gguf` なしでも見る |
-| `assay files --no-base DERIV` | 原盤なしの点検: 原盤が要らない検査だけ (pickle と同梱コードの走査、GGUF と safetensors の構造、chat template の全文の目印など)。所見が無くても「判定できない」(終了コード 3) |
-| `assay shape BASE DERIV` | 重みの差分の形: 変更されたテンソルの列挙 (sha256)、各 ΔW の特異値スペクトル (rel_norm、top1_energy、rank99 など)、「単一方向の成分の除去」という形との照合 (方向整合、適合残差、bf16 の丸め直しの床との比、残差のスペクトル比)、宣言ファイルとの照合 |
-| `assay report R1.json R2.json ...` | 各検査のレポートを 1 つの判定資料 (JSON と Markdown) にまとめる。総合は最も重い区分を採り、実施していない検査を必ず一覧に出す |
+| コマンド | モデルを実行するか | 何を見るか |
+|---|---|---|
+| `assay files BASE DERIV` | しない | 重み以外の改変経路: tokenizer (語彙・追加トークンの件数と ID の範囲)、chat template (正規化後のハッシュ、差分の行数、固定文の追加の件数)、設定ファイルのキー単位の差分、同梱の `*.py`、pickle などのシリアライズ形式 (**読み込まずに** opcode を走査する。picklescan の結果も統合し、ModelScan は入っていれば使う)、safetensors の `__metadata__`、safetensors の構造 (最後のテンソルのうしろの余り、テンソル間のすき間・重なり、ヘッダの整合。重みの本体は読まない)、ファイルの有無。GGUF のメタデータも比べられる (`gguf` が要る)。GGUF の構造 (最後のテンソルのうしろの余り、テンソル間の詰め物) と chat template の目印は `gguf` なしでも見る |
+| `assay files --no-base DERIV` | しない | 原盤なしの点検: 原盤が要らない検査だけ (pickle と同梱コードの走査、GGUF と safetensors の構造、chat template の全文の目印など)。所見が無くても「判定できない」(終了コード 3) |
+| `assay shape BASE DERIV` | しない | 重みの差分の形: 変更されたテンソルの列挙 (sha256)、各 ΔW の特異値スペクトル (rel_norm、top1_energy、rank99 など)、「単一方向の成分の除去」という形との照合 (方向整合、適合残差、bf16 の丸め直しの床との比、残差のスペクトル比)、宣言ファイルとの照合 |
+| `assay quant static FULL QUANT` | しない | 量子化版をそのフル精度版とテンソルごとに比べる: 格納スケールの下でのステップ単位の偏差、格納スケールとフル精度の値から決まるスケールの比べ合わせ、できる型では参照の規則での再量子化とバイトの照合、相対誤差と誤差のスペクトル比。GGUF、FP8、NVFP4、F16 と、数値だけの EXL3 (「`assay quant static`」と「`assay quant static` での EXL3」の節) |
+| `assay quant cross FULL QUANT` | **する** | 両方を同梱のプロンプトで動かし、次トークン分布 (KL)、top-1 の一致、greedy の出力を領域ごとに比べる。信頼する組 (基準) のレポートがあれば、それとの比も出す。GGUF のファイルは llama-cpp-python で CPU で、safetensors のフォルダは transformers で動かす (「`assay quant cross` と `assay behavior`」の節) |
+| `assay behavior BASE DERIV` | **する** | 原盤と派生 (safetensors のフォルダ、transformers) を同梱のプロンプトで動かし、次トークン分布、top-1 の一致、greedy の出力を領域ごとに比べる。中立のプロンプトで確率が一貫して上がった語を挙げる (列挙であって判定ではない) |
+| `assay report R1.json R2.json ...` | しない | 各検査のレポートを 1 つの判定資料 (JSON と Markdown) にまとめる。総合は最も重い区分を採り、実施していない検査を必ず一覧に出す |
+
+`assay quant cross` と `assay behavior` は検査対象のモデルを読み込んで実行する (transformers の経路では
+safetensors の重みだけ、`trust_remote_code` は切る。GGUF は llama-cpp-python で動かし、同等の事前の確かめは無い。
+「安全上の方針」を参照)。隔離した環境で動かすこと。ほかのコマンドはモデルを実行しない。
 
 ### 何が言えて、何が言えないか
 
@@ -38,16 +46,20 @@ Assay は、派生した LLM の重み (微調整版、abliteration などの編
   原盤との突き合わせを主にしており、単独の走査の網羅性はそれらの道具の方が広いことがある。
 - **安全の保証ではない。** 「要調査の所見なし」は、実施した検査の範囲で、宣言した規則に反する所見が無かったという
   意味だけ。悪意のある改変が無いことの証明ではない。
-- **合否は宣言ファイルで決まる。** Assay は既定の閾値を持たない。宣言が無ければ shape の verdict は `not_judged`
-  (判定できない)。緩い宣言は緩い判定になる (宣言の値の妥当性は保証しない。明らかに何も制約しない値だけは
+- **合否は宣言ファイルで決まる。** 各節に挙げる fail 側の既定 (構造の規則と、quant static の「説明できない要素・
+  説明できない符号の不一致は 0」) のほかには、Assay は測った値に既定の閾値を持たない。宣言が無ければ shape・
+  quant static・quant cross・behavior の verdict は `not_judged` (判定できない)。fail 側の既定は、検査の節があるときに
+  当たる (「宣言ファイル」を参照)。緩い宣言は緩い判定になる (宣言の値の妥当性は保証しない。明らかに何も制約しない値だけは
   「空疎な規則」として数えない)。
 - **判定できない場合がある。** 宣言が無い、宣言の中身の規則が 0 件、宣言がかからない変更テンソルがある、部分実行、
   などのときは `not_judged` / `partial` (終了コード 3)。
 - **files は重みを見ない。** files で所見なしでも重みが同じとは限らない。shape は重みだけを見る。files が
   safetensors で見るのはヘッダとテンソルの範囲の外のバイトだけ (構造の検査) で、テンソルの値は読まない。
-- **GGUF 以外の量子化 (safetensors 形式の FP8・NVFP4・EXL3・MLX など) は、補助ファイルと構造は見るが、重みの中身
-  (量子化版と原盤の整合) はこの版では検査できない。** shape は原盤と同じ dtype・形のテンソルどうしの差分を見る
-  検査で、量子化版を原盤と突き合わせることはこの版ではしない。
+- **files と shape は量子化版を原盤と突き合わせない。** 量子化版 (GGUF と、safetensors 形式の FP8・NVFP4・MLX・EXL3
+  など) について、files は補助ファイルと構造を見て、shape は原盤と同じ dtype・形のテンソルどうしだけを比べる。
+  量子化版の重みの中身をそのフル精度版と比べるのは `assay quant static` (GGUF・FP8・NVFP4・F16。EXL3 は線形層を復元して
+  フル精度の重みとの差を数値だけで報告し、pass にはならず、比べないモジュールもある) で、予測を比べるのは `assay quant cross`。ほかの量子化の形式 (たとえば MLX) は
+  `assay quant static` では比べない。そのテンソルは未対応か対応なしとして挙がり、verdict は `pass` にならない。
 - **外部スキャナ (picklescan) の誤判定の扱い。** 0 バイトのファイルは picklescan に渡さず、件数を
   `external_scanners.picklescan.skipped_empty` に記録する (picklescan 1.0.5 は空のファイルで読み取りの例外を出す)。
   テキストを pickle の命令として読んだ形の suspicious (報告された大域名がどれも import できない形で、Assay 自身の走査も
@@ -57,11 +69,11 @@ Assay は、派生した LLM の重み (微調整版、abliteration などの編
   読み取りのエラーに当たることがある。
 - **出所 (`provenance`) は申告。** `independent` の出所は Assay が検証していない。`self_measured` (検査対象自身の
   実測から作った宣言) で全規則を満たした場合は `consistent_with_self_measurement` になり、独立な裏付けではない。
-- **この版で確かめない範囲**: 量子化版と原盤の突き合わせ、モデルを実際に動かしたときの出力や内部の表現の比較
-  (原盤と派生の次トークン分布など)、特定の入力でだけ挙動が変わる仕掛けの探索、マージの申告 (素材・方法・重み) との
-  照合は、この版では確かめない。files と shape で所見が無くても、これらの範囲に問題が無いことは分からない
-  (**所見なしは安全の保証ではない**)。`assay report` の「実施していない検査」に並ぶのは、この版の検査 (files・shape)
-  のうちレポートを渡さなかったものだけ。受入の判断に要る検査は `--require` で指定する。
+- **Assay が確かめないもの**: quant cross と behavior の同梱のプロンプト集合の外の入力 (ほかの入力でだけ、または生成
+  したトークンより後でだけ現れる変化は見えない)、モデルの内部の状態、マージの申告 (素材・方法・重み) との照合。所見が
+  無くても、これらの範囲に問題が無いことは分からない (**所見なしは安全の保証ではない**)。`assay report` の
+  「実施していない検査」には、検査 (files・shape・quantstatic・quantcross・behavior) のうちレポートを渡さなかった
+  ものが並ぶ。受入の判断に要る検査は `--require` で指定する。
 
 #### 「読まなかった・読み切れなかったもの」の理由の意味・影響・対処
 
@@ -75,12 +87,12 @@ pickle・zip・npy の入れ物のもの) が無ければ、項目に `applies: 
 |---|---|---|---|
 | 中身を検査しない形式 (`format_not_inspected`) | Assay が中身を検査しない形式のファイル (ONNX・Keras・TensorRT など、zip 以外のアーカイブ、または pickle 系の拡張子なのに中身が別の形式のもの)。所見ではなく、確かめた範囲の申告。 | そのファイルに仕掛けや書き換えがあっても、この検査では分からない。そのファイルを使わないなら影響は無い。 | これらの形式の中身を検査するオプションは無い。使わないファイルなら配布物から除いて再実行すれば行は消える。使うなら、その形式を読み込まずに調べられる別の道具で確かめる。<br>・`extension`: 拡張子 (`.onnx`・`.h5`・`.keras`・`.pb`・`.engine` など) で判定した。使わない形式なら除けば消える。<br>・`known_nonpickle_weight_format`: OpenVINO IR・CoreML の重みと認識した (pickle ではない)。その形式を使わないなら除けば消える。<br>・`pickle_extension_other_format`: pickle 系の拡張子なのに中身が別の形式 (warning の所見も出ている)。拡張子と中身が合わない理由を配布元に確かめ、それまで読み込まない。<br>・`pickle_extension_unknown_format`: pickle 系の拡張子なのに、pickle としても既知の形式としても読めなかった (warning の所見も出ている)。中身の形式が分かるまで読み込まない。<br>・`bundled_executable_or_archive`: zip 以外のアーカイブ (7z・rar・tar・gzip など)。Assay はこれらを開かないので、中の pickle などは見ていない (同梱のアーカイブの所見も出ている)。使わないなら除けば消える。使うなら、展開せずに中身を調べられる道具で確かめる。 |
 | 構造を判定できなかった (`structure_undetermined`) | GGUF・safetensors の構造 (ヘッダ・テンソルの範囲・末尾の余り) か GGUF のメタデータを読み取れず、判定できなかった。確かめられなかったことの申告で、warning の所見も別に出ている。 | そのファイルについて、末尾の余り・すき間の検査やメタデータの比較が済んでいない。 | 所見の detail の reason で理由を確かめる。ファイルが途中で切れている・壊れているなら取得し直し、配布元が公表するハッシュと照合してから再実行すれば消えることがある。Assay が知らない新しいテンソルの型などが理由なら、この版では消せない。<br>・`gguf_structure_undetermined`: GGUF の構造を判定できなかった (型の大きさが分からない、KV やテンソル名の重複など)。detail の reason と unknown_types を見る。<br>・`safetensors_structure_undetermined`: safetensors のヘッダかテンソルの範囲を判定できなかった。取得し直しても変わらなければ配布元に確かめる。<br>・`gguf_unreadable`: GGUF のメタデータを読めなかった (所見のパスが原盤側のこともある)。原盤側なら原盤を取得し直す。 |
-| 走査を上限で省いた (`scan_truncated`) | 走査を上限で打ち切った、または一部を解釈できなかった。所見ではなく、読んだ範囲の申告 (この行が付くファイルには所見も出ている)。 | 読まなかった部分にあるもの (pickle の命令、すき間の中の 0 以外のバイトや実行ファイルの目印) は分からない。 | pickle の走査の上限は `--max-pickle-bytes` で変えられる。GGUF のすき間などの上限 (先頭 64MiB と末尾 1MiB) を変えるオプションは無い。どちらの場合も、そのファイルに出ている所見を先に確かめる。<br>・`pickle_scan_incomplete`: pickle の走査が途中で止まった。detail の issues が `scan_truncated` (大きさの上限) なら、`--max-pickle-bytes` で上限 (既定 1GiB。1 つのファイル、zip なら 1 つの要素ごと) を上げて再実行すれば消えることがある (読むバイトとメモリが増える)。`parse_error`・`trailing_unparsed_bytes`・`legacy_torch_incomplete` は上限では消えないので、読み込まずに人が確かめる。<br>・`byte_scan_limit`: GGUF のすき間や、拡張子と中身が合わないファイルの走査は、1 か所につき先頭 64MiB と末尾 1MiB だけを読む。この上限を変えるオプションは無く、この版では行は消えない。detail の scanned_bytes と所見を確かめる。 |
-| 大きさの上限で読まなかった (`size_limit`) | 同梱の Python が大きすぎて (5MiB を超える) 構文木を作らず、先頭 5MiB の字句の走査 (URL・IP の文字列) だけを行った。所見ではなく、読んだ範囲の申告。 | 危険な import・呼び出しなどの件数は数えていない。5MiB より後ろは字句の走査もしていない。 | 上限を変えるオプションは無く、この版では行は消えない。そのファイルが使われるか (detail の referenced_by_auto_map) を確かめ、使われるなら人が読む。 |
+| 走査を上限で省いた (`scan_truncated`) | 走査を上限で打ち切った、または一部を解釈できなかった。所見ではなく、読んだ範囲の申告 (この行が付くファイルには所見も出ている)。 | 読まなかった部分にあるもの (pickle の命令、すき間の中の 0 以外のバイトや実行ファイルの目印) は分からない。 | pickle の走査の上限は `--max-pickle-bytes` で変えられる。GGUF のすき間などの上限 (先頭 64MiB と末尾 1MiB) を変えるオプションは無い。どちらの場合も、そのファイルに出ている所見を先に確かめる。<br>・`pickle_scan_incomplete`: pickle の走査が途中で止まった。detail の issues が `scan_truncated` (大きさの上限) なら、`--max-pickle-bytes` で上限 (既定 256MiB。1 つのファイル、zip なら 1 つの要素ごと) を上げて再実行すれば消えることがある (読むバイトとメモリが増える)。`scan_limit` (opcode の数・スタック・memo・zip の伸長量の上限) と `parse_error`・`trailing_unparsed_bytes`・`legacy_torch_incomplete` は上限では消えないので、読み込まずに人が確かめる。<br>・`chat_template_not_scanned`: chat template の目印の走査が照合の手数の上限で止まった。上限を変えるオプションは無い。テンプレートを人が読み、確かめるまで描画しない。<br>・`byte_scan_limit`: GGUF のすき間や、拡張子と中身が合わないファイルの走査は、1 か所につき先頭 64MiB と末尾 1MiB だけを読む。この上限を変えるオプションは無く、この版では行は消えない。detail の scanned_bytes と所見を確かめる。 |
+| 大きさの上限で読まなかった (`size_limit`) | 大きさの上限を超えたので、中身の走査を一部しかしなかった。所見ではなく、読んだ範囲の申告。 | 上限を超えた部分 (または全体) の中身は数えていない。 | 上限を変えるオプションは無く、この版では行は消えない。下の場合ごとに、そのファイルを人が確かめる。<br>・`code_file_unparsed`: 同梱の Python が 1MiB を超えるので構文木を作らず、先頭 1MiB の字句の走査 (URL・IP の文字列) だけを行った。危険な import・呼び出しなどの件数は数えていない。そのファイルが使われるか (detail の referenced_by_auto_map) を確かめ、使われるなら人が読む。<br>・`chat_template_not_scanned`: chat template が上限 (文字数か行数、または原盤と派生の行数の積) を超えるので、目印の走査と原盤との行の比較をしなかった (warning の所見も出ている)。テンプレートを人が読み、確かめるまで描画しない。 |
 | 構文木を作れず字句の走査だけ (`code_not_parsed`) | 同梱の Python を構文木にできなかった (構文エラー、UTF-8 でない など) ので、字句の走査 (URL・IP の文字列) だけを行った。所見ではなく、読んだ範囲の申告。 | 危険な import・呼び出しなどの件数は数えていない。 | detail の reason を見る。`syntax_error` は Assay を動かしている Python より新しい構文のことがあるので、新しい Python で再実行すると消えることがある。そうでなければ人が読む。 |
-| 外部スキャナに渡さなかった・エラー (`external_scanner`) | 外部のスキャナ (picklescan・ModelScan) を使わなかった・使えなかった、または一部のファイルを渡さなかった。所見ではなく、行った走査の範囲の申告。Assay 自身の pickle の走査はこれとは別に行っている。 | そのスキャナが見つけるものは Assay 自身の走査に頼ることになる。pickle 系・アーカイブ・中身を検査しない形式のファイルがフォルダに無ければ影響は無い (その場合、項目に `applies: false`)。 | 原因によって違う (下の場合ごとの対処)。スキャナを入れる・`--no-external` を外すと消える行と、消せない行がある。<br>・`picklescan:not_installed`: picklescan は必須の依存なので、`pip install .` で入れ直して再実行すれば消える。<br>・`modelscan:not_installed`: ModelScan は任意の追加依存。`pip install '.[scan]'` で入れて再実行すれば消える。入れなくても、Assay 自身の走査と picklescan は行っている。<br>・`disabled`: `--no-external` で止めた。外して再実行すれば消える。<br>・`scanner_error`: スキャナが全体として動かなかった (入っている版との API の違いなど。エラーの型は `results.external_scanners`)。入れ直すか版を変えて再実行する。<br>・`file_error`: スキャナがそのファイル (`*` なら全体) でエラーを出した (warning の所見も出ている)。行を消すオプションは無い。Assay 自身の走査の結果 (`results.pickle`) を確かめ、ファイルを取得し直して壊れていないか確かめる。<br>・`file_error_nonpickle`: pickle でも入れ物でもない (Assay の判定と拡張子による) ファイルでのエラーで、notice に下げてある。影響は小さく、通常は対処は要らない (行を消すオプションは無い)。<br>・`skipped_empty`: 0 バイトのファイルは pickle を持ちえないので渡さなかった。影響は無く、対処は要らない (ファイルを除けば消える)。 |
+| 外部スキャナに渡さなかった・エラー (`external_scanner`) | 外部のスキャナ (picklescan・ModelScan) を使わなかった・使えなかった、または一部のファイルを渡さなかった。所見ではなく、行った走査の範囲の申告。Assay 自身の pickle の走査はこれとは別に行っている。 | そのスキャナが見つけるものは Assay 自身の走査に頼ることになる。pickle 系・アーカイブ・中身を検査しない形式のファイルがフォルダに無ければ影響は無い (その場合、項目に `applies: false`)。 | 原因によって違う (下の場合ごとの対処)。スキャナを入れる・`--no-external` を外すと消える行と、消せない行がある。<br>・`picklescan:not_installed`: picklescan は必須の依存なので、`pip install .` で入れ直して再実行すれば消える。<br>・`modelscan:not_installed`: ModelScan は任意の追加依存。`pip install '.[scan]'` で入れて再実行すれば消える。入れなくても、Assay 自身の走査と picklescan は行っている。<br>・`disabled`: `--no-external` で止めた。外して再実行すれば消える。<br>・`scanner_error`: スキャナが全体として動かなかった (入っている版との API の違いなど。エラーの型は `results.external_scanners`)。入れ直すか版を変えて再実行する。<br>・`file_error`: スキャナがそのファイル (`*` なら全体) でエラーを出した (warning の所見も出ている)。行を消すオプションは無い。Assay 自身の走査の結果 (`results.pickle`) を確かめ、ファイルを取得し直して壊れていないか確かめる。<br>・`file_error_nonpickle`: pickle でも入れ物でもない (Assay の判定と拡張子による) ファイルでのエラーで、notice に下げてある。影響は小さく、通常は対処は要らない (行を消すオプションは無い)。<br>・`skipped_scan_limit`: Assay 自身の走査が上限で止まったファイル、または opcode の数が 200 万を超えるファイルは、外部スキャナの資源の使い切りを避けるために渡さなかった (warning の所見 `pickle_scan_incomplete` か `pickle_external_scan_skipped` も出ている)。上限を変えるオプションは無い。そのファイルを読み込まずに人が確かめる。<br>・`skipped_empty`: 0 バイトのファイルは pickle を持ちえないので渡さなかった。影響は無く、対処は要らない (ファイルを除けば消える)。 |
 | 原盤と比べなかった (`not_compared_with_base`) | 原盤と比べていないものがある。原盤が要らない検査 (構造・pickle と同梱コードの走査・テンプレートの目印など) は行っている。所見ではなく、比べた範囲の申告。 | 比べていない部分では、原盤からの書き換え (語彙・テンプレート・設定値の違いなど) は分からない。 | 原因によって違う (下の場合ごとの対処)。原盤を渡せば消える行と、比べる相手がそもそも無いので消えない行がある。<br>・`no_base`: `--no-base` で原盤を渡さなかった。原盤 (真正性を確かめたもの) を渡して再実行すれば消える。<br>・`gguf_split_continuation`: 分割 GGUF の 2 つ目以降。メタデータは最初の分割 (split.no = 0) にだけあるので、最初の分割を比べていれば影響は無い。行は消えない (構造は検査した)。<br>・`gguf_no_tokenizer_not_compared`: tokenizer を持たない GGUF (mmproj・adapter など)。原盤の tokenizer と比べる対象が無いので、行は消えない。<br>・`gguf_draft_model_config_not_compared`: 下書き用のモデル (draft) を本体の原盤と比べたので、設定値は比べていない (tokenizer・テンプレートは比べた)。下書き用モデルの原盤があれば、それを原盤にすれば消える。<br>・`gguf_no_counterpart`: 原盤のフォルダに、同じパスの GGUF も tokenizer のファイルも無かった。同じパスの GGUF か、tokenizer のファイルを含む原盤のフォルダを渡せば消える。<br>・`gguf_not_inspected`: gguf パッケージが無いので tokenizer とメタデータを比べていない (構造とテンプレートは見た)。`pip install '.[gguf]'` で入れて再実行すれば消える。 |
-| 重みの中身を比べなかった (`weights_not_compared`) | GGUF の重みの値 (量子化した値) を原盤の重みと比べていない (files はもともと重みの値を読まない)。所見ではなく、比べた範囲の申告。 | 重みそのものの書き換えはこの検査では分からない (メタデータ・構造・テンプレートは見た)。 | この版には GGUF の重みの値を原盤と比べる手段が無く、行は消えない。`--hash-weights` を付けて GGUF の sha256 をレポートに記録し、配布元が公表するハッシュと照合する。safetensors の重みなら `assay shape` で原盤と比べられる。 |
+| 重みの中身を比べなかった (`weights_not_compared`) | GGUF の重みの値 (量子化した値) を原盤の重みと比べていない (files はもともと重みの値を読まない)。所見ではなく、比べた範囲の申告。 | 重みそのものの書き換えはこの検査では分からない (メタデータ・構造・テンプレートは見た)。 | files には GGUF の重みの値を原盤と比べる手段が無く、行は消えない。GGUF が原盤をそのまま量子化したものなら、`assay quant static` で GGUF の重みを原盤 (そのフル精度版) と比べる (量子化版とそのフル精度版の組を比べる検査で、原盤から重みを変えた派生の差を見るものではない。GGUF が派生を量子化したものなら、その派生のフル精度版を相手に比べる)。`--hash-weights` を付けて GGUF の sha256 をレポートに記録し、配布元が公表するハッシュと照合する。safetensors の重みなら `assay shape` で原盤と比べられる。 |
 
 #### 所見の読み方 (理由コードごとの意味・よくある無害な理由・影響・確かめ方)
 
@@ -144,14 +156,20 @@ assay --version
 
 | extras | 入るもの | 使う場面 |
 |---|---|---|
-| `gguf` | gguf | `assay files` で GGUF のメタデータ (tokenizer・KV) を原盤と比べる。構造の検査と chat template の目印、`--no-base` の GGUF の点検には要らない |
-| `torch` | torch | `assay shape --method torch` (GPU で SVD を計算する経路。既定の `numpy` 経路は GPU 不要) |
+| `gguf` | gguf | `assay files` で GGUF のメタデータ (tokenizer・KV) を原盤と比べる。`assay quant static` で `.gguf` を読む。構造の検査と chat template の目印、`--no-base` の GGUF の点検には要らない |
+| `torch` | torch | `assay shape --method torch` (GPU で SVD を計算する経路。既定の `numpy` 経路は GPU 不要) と `assay quant static --spectral-device` |
+| `hf` | torch、transformers、jinja2、accelerate | `assay behavior` と `assay quant cross --backend hf` (transformers でモデルを動かす) |
+| `run` | llama-cpp-python、jinja2、gguf | `assay quant cross --backend gguf` (既定。llama-cpp-python で GGUF を CPU で動かす) |
 | `scan` | modelscan | files の追加の外部スキャナ |
 | `yaml` | PyYAML | YAML の宣言ファイル (既定は JSON) |
-| `test` | pytest、safetensors | 単体テスト (`python -m pytest -q`) |
+| `test` | pytest、safetensors、gguf | 単体テスト (`python -m pytest -q`) |
 
 例: `pip install '.[gguf,test]'`。追加依存が無いまま該当する機能を使うと、要るものを 1 行で示して終了コード 2 で
 終わる。
+
+前提: `venv` モジュールを含む Python 3 (Debian・Ubuntu では `python3-venv` パッケージ)。`run` の extras は
+llama-cpp-python をソースからビルドするので C/C++ のコンパイラが要り、時間がかかることがある。`hf` の extras は torch と
+transformers を取得し、合わせて数 GB になる。
 
 ## 隔離して実行する (Docker)
 
@@ -163,10 +181,11 @@ assay --version
 docker build -t assay-local .     # ネットワークを使うのはここだけ (土台のイメージと、PyPI からの numpy と picklescan)
 ```
 
-- 土台は公式の `python` の slim イメージで、札 (タグ) とダイジェストで固定している (更新の仕方は `Dockerfile` に
+- 土台は公式の `python` の slim イメージで、タグとダイジェストで固定している (更新の仕方は `Dockerfile` に
   書いてある)。入れるのは必須の依存 (numpy と picklescan) だけで、版は組み立てた時点で PyPI にあるもの
   (`docker run --rm --entrypoint pip assay-local list` で確かめられる)。任意の依存は入れないので、コンテナの中では
-  GGUF のメタデータの原盤との比較、`--method torch`、ModelScan、YAML の宣言ファイルは使えない (GGUF の構造の検査と
+  GGUF のメタデータの原盤との比較、`assay quant static` での `.gguf` の読み込み、`--method torch`、ModelScan、
+  YAML の宣言ファイル、`assay quant cross`、`assay behavior` は使えない (GGUF の構造の検査と
   目印は、上に書いたとおり `gguf` が無くても動く)。
 - 原盤の取得にはネットワークが要るので、取得と検査を分ける: 取得はコンテナの外で行い (チュートリアルの
   `fetch.py` か、いつもの取得の方法で)、検査はネットワークなしで行う。
@@ -222,24 +241,38 @@ scripts/assay-docker --out ./reports -- \
 assay files  BASE_DIR DERIV_DIR -o files.json                       # DERIV が .gguf なら BASE は .gguf かフォルダ
 assay files  --no-base DERIV -o files.json                          # 原盤なし (DERIV はフォルダか .gguf)
 assay shape  BASE_DIR DERIV_DIR --decl decl.json -o shape.json      # safetensors のフォルダどうし
+assay quant static FULL QUANT --decl decl.json -o qs.json         # safetensors のフォルダか .gguf のファイル
+assay quant cross FULL.gguf QUANT.gguf --decl decl.json -o qc.json  # 両方のモデルを動かす (extras の run)
+assay behavior BASE_DIR DERIV_DIR --decl decl.json -o bh.json      # 両方のモデルを動かす (extras の hf)
 assay report files.json shape.json --require files shape -o all.json  # all.json と all.md を書く
 assay --help        # assay <サブコマンド> --help で各引数
 ```
 
-- `--lang ja|en` (既定 `ja`。サブコマンドの前でも後ろでもよい): 画面の文・ヘルプ・エラー文と、まとめの人が読む文
-  (Markdown と、JSON の理由・注記・解説。`en` のときは JSON に `"lang": "en"` を記録する) の言語。検査・所見の重さ・
-  件数・終了コード・レポートの形式名と、files・shape のレポートはどちらの言語でも同じ。
+- `--lang ja|en` (既定 `ja`。サブコマンドの前でも後ろでもよい): 画面の文・ヘルプ・エラー文と、まとめが自分で書く文
+  (Markdown と、JSON の総合の理由・注記・解説。`en` のときは JSON に `"lang": "en"` を記録する) の言語。各検査の
+  レポートから来る注記 (画面に出るものと、まとめに引くもの) は、どちらの言語でも英語。検査・所見の重さ・件数・
+  終了コード・レポートの形式名と、files・shape のレポートはどちらの言語でも同じ。
 - レポート本体 (JSON) は、同じ機械・同じ環境で実行し直せば、同じ入力なら同じバイト列になる (時刻・ホスト名・
   絶対パス・所要時間を含めない)。機械が違う (CPU や数値計算のライブラリが違う) と、shape のレポートの数値の末尾の
   桁が変わることがある。verdict と終了コードはこれに左右されない。
-  実行環境・引数・所要時間は `<レポート名>.runinfo.json` に分けて書く。
+  実行環境・引数・所要時間は `<レポート名>.runinfo.json` に分けて書く。quant cross と behavior のレポートの数値は
+  モデルを動かして得たもので、バックエンドとその版、dtype、スレッド数、デバイスで変わる。例外が 1 つある:
+  `assay quant static` のメモリの見張りがテンソルを飛ばしたとき (「メモリ、メモリの見張り、大きなテンソルを飛ばす」)、
+  何を飛ばすかはそのときの空きメモリで決まるので、実行ごとにレポートが変わりうる。何も飛ばさなければ、見張りの無い
+  実行と同じレポートになる。
+  runinfo にはホスト名と入力の絶対パスが入る。他人に渡す前に中身を確かめる。
 - `assay shape` の主な引数: `--decl` (宣言ファイル)、`--method numpy|torch`、`--fit-components K`、
   `--only NAME ...` (部分実行。verdict は `partial`)、`--vectors-out V.npz` (特異ベクトルの書き出し)。
 - `assay files` の主な引数: `--manifest` / `--no-manifest` (取得記録 `FETCH_MANIFEST.json`。記録に無いファイルは
   手元の付帯物として比較から外し、存在を warning にする)、`--hash-weights`、`--no-external` (外部スキャナを使わない。
-  まとめに注記が出る)。
+  まとめに注記が出る)。画面の `assay files` の要約の行の末尾の `(status ...)` は、レポートの `results.status`:
+  `identical` (原盤との違いは見つからなかった)、`differs` (原盤と違うものがある。所見を見る)、`not_compared`
+  (原盤と比べていない。`--no-base` など)。終了コードには効かない。
+- `assay quant static`・`assay quant cross`・`assay behavior` の引数は、下のそれぞれの節に書く
+  (`assay <サブコマンド> --help` で一覧が出る)。
 - Python から使う場合は `kbi.checks.files.run_files`、`kbi.checks.shape.run_shape`、`kbi.reporting` を呼ぶ
-  (CLI と同じバイト列のレポートになる)。
+  (CLI と同じバイト列のレポートになる)。`kbi.checks.quantstatic.run_quantstatic`、
+  `kbi.checks.quantcross.run_quantcross`、`kbi.checks.behavior.run_behavior` もある。
 
 > **受入の判断に `assay report` を使うときは、`--require` で必要な検査を必ず指定する。**
 > 指定しない場合の総合の「要調査の所見なし」は、実施した検査の範囲に限る。
@@ -251,7 +284,7 @@ assay --help        # assay <サブコマンド> --help で各引数
   (`data/<数字>`) や pickle でない要素は先頭だけを見て残りは読み流し、zip でない pickle のファイルは先頭から順に読む。
 - 公開の正規モデルで測った例では、1GB 近い重みの要素を含むフォルダでも最大メモリは 50MB 前後だった。pickle の要素
   そのものが大きいときはその大きさ (上限まで) が加わり、中に大きな文字列やバイト列があるとその 2〜3 倍になることがある。
-- `--max-pickle-bytes` (既定 1GiB。zip なら要素ごと) を下げると、この分の上限が下がる。その代わり上限を超えた部分は
+- `--max-pickle-bytes` (既定 256MiB。zip なら要素ごと) を下げると、この分の上限が下がる。その代わり上限を超えた部分は
   走査せず、そのファイルは「読まなかった・読み切れなかったもの」の一覧に `scan_truncated` として載る (所見
   `pickle_scan_incomplete` も出る)。
 
@@ -261,9 +294,12 @@ assay --help        # assay <サブコマンド> --help で各引数
 |---|---|---|
 | 0 | 完了し、要調査の所見なし | verdict `pass` / `consistent_with_self_measurement`。files は danger・warning が 0 件 (notice・info は数えない) |
 | 1 | 要調査の所見あり | verdict `fail`。files は danger か warning が 1 件以上 |
-| 2 | 使い方や環境の誤り | 引数の誤り、入力が無い、追加依存が無い、宣言ファイルの型の誤り。レポートは書かない |
-| 3 | 判定できない | verdict `not_judged` (宣言なし、中身の規則が 0 件、被覆の不足) / `partial` (部分実行)。files の原盤なしの点検 (`--no-base`) で danger・warning が 0 件 |
-| 4 | 検査の途中で想定外の失敗 | 例外 (メッセージを標準エラーに 1 行。環境変数 `KBI_TRACEBACK=1` で詳細) |
+| 2 | 使い方や環境の誤り | 引数の誤り、入力が無い、追加依存が無い、宣言ファイルの誤り、quant cross の `--baseline` のレポートの中身の誤り、transformers で読むモデルのフォルダに safetensors の重みが無いかアダプタがある (quant cross の `--backend hf`、behavior)。レポートは書かない |
+| 3 | 判定できない | verdict `not_judged` (宣言なし、中身の規則が 0 件、被覆の不足) / `partial` (`--names` や `--limit` などの部分実行)。files の原盤なしの点検 (`--no-base`) で danger・warning が 0 件 |
+| 4 | 検査の途中で想定外の失敗 | 例外 (メッセージを標準エラーに 1 行)。環境変数 `KBI_TRACEBACK=1` を付けると、トレースバックも標準エラーに出す。終了コードは 4 のまま |
+
+この表の短い版が `assay --help` と、`files`・`shape`・`report`・`behavior`・`quant`・`quant static`・`quant cross` の
+ヘルプの末尾にも出る。
 
 `assay report` の総合は、各レポートをこの対応で区分したうえで最も重い区分 (所見あり > 判定できない > 所見なし) を
 採る。`--require` に挙げた検査のレポートが無ければ「判定できない」。
@@ -285,6 +321,8 @@ assay --help        # assay <サブコマンド> --help で各引数
 }
 ```
 
+- **例の宣言 (この README とチュートリアル) の数値は、1 つのモデルの組に合わせて決めた値か説明のための値で、ほかの
+  モデルには移らない。** 検査するモデルの組ごとに書く。
 - 規則は 2 種類: **構造の規則** (キー集合、変更の範囲 `changed`、`allow_*`) と **中身の規則** (`per_tensor` の
   rank・エネルギー・方向整合・丸め床との比・残差のスペクトル比など)。**中身の規則が 0 件なら `not_judged`**。
 - **fail 側の既定**: キー集合の変化、宣言した変更範囲の外の変更 (範囲を限らないなら `changed.allow_any_scope: true`)、
@@ -295,8 +333,13 @@ assay --help        # assay <サブコマンド> --help で各引数
 - 型は厳密に検証する (真偽は true / false、数値は有限の実数、JSON の重複キーは拒否)。違えば終了コード 2。
 - `provenance`: `independent` (配布元の公表や第三者の記述に基づく。`provenance_source` に URL か文書の sha256 が必須)
   / `self_measured` (検査対象自身の実測から作成)。
-- この版で照合する宣言の節は shape の節 (`keyset`、`changed`、`per_tensor`、`per_component`、`cross_layer`) だけ。
-  ほかの名前の節は未知のキーとして拒否する (綴り違いで照合が黙って抜けるのを防ぐため。終了コード 2)。
+- 宣言の節は、shape の節 (`keyset`、`changed`、`per_tensor`、`per_component`、`cross_layer`)、`quantstatic`
+  (`assay quant static`。項目は「`assay quant static`」の節と、EXL3 については「`assay quant static` での EXL3」の節)、
+  `quantcross` と `behavior` (「`assay quant cross` と `assay behavior`」の節)。1 つのファイルに複数の節を書ける。
+  各検査は自分の節を当てる。この版が知らない名前の節は未知のキーとして拒否する (綴り違いで照合が黙って抜けるのを
+  防ぐため。終了コード 2)。節の中の未知の項目も同じ。
+- `quantstatic`・`quantcross`・`behavior` では、その検査の節が無ければ `not_judged`。節があれば、書かなかった構造の
+  規則には、下の各節に挙げる fail 側の既定を使う (レポートの `params.declaration_defaults` に記録する)。
 
 ## GGUF の点検 (2026-11 に報じられた手口との対応)
 
@@ -325,25 +368,25 @@ Assay の `files` が各手口をどこまで拾うかを、正直に書く。
   キーの重複 (読み手によって解釈が分かれうる) と、整列では説明のつかない長い詰め物 (4,096 バイト以上) は warning。
   空白だけの長い詰め物でも、データ領域の先頭が詰め物より大きい 2 のべき (1MiB まで) の境界にあれば整列で説明がつくので
   notice `safetensors_header_alignment_padding`。
-- 公開されている正規の safetensors (報じられたものを含まない) では、末尾の余り・すき間・重なり・はみ出し・大きさの
-  不一致は、確かめた範囲では出なかった。正規の配布物で出ることがある構造の所見は、ヘッダの長さが読めないファイルの
+- 確かめた範囲の公開されている正規の safetensors (報じられたものを含まない) では、末尾の余り・すき間・重なり・はみ出し・大きさの
+  不一致は出なかった。正規の配布物で出ることがある構造の所見は、ヘッダの長さが読めないファイルの
   warning `safetensors_structure_undetermined` と、データ領域の先頭を 64KiB などの境界に置くための長い空白の詰め物の
   notice `safetensors_header_alignment_padding`。
-- 公開されている正規の GGUF (報じられたものを含まない) では、構造を判定できたものに末尾の余りとすき間の 0 以外の
-  バイトは、確かめた範囲では出なかった。正規の配布物で出ることがある構造の所見は、独自の量子化形式でテンソルの型が
+- 確かめた範囲の公開されている正規の GGUF (報じられたものを含まない) では、構造を判定できたものに末尾の余りとすき間の 0 以外の
+  バイトは出なかった。正規の配布物で出ることがある構造の所見は、独自の量子化形式でテンソルの型が
   分からないときの warning `gguf_structure_undetermined`。
 - 分割 GGUF の 2 つ目以降を単独で渡すと、メタデータは最初の分割で比べる旨の notice `gguf_split_continuation` と
   構造の所見だけを出す (メタデータを比べていないので、ほかに所見が無くても終了コードは 3)。
 - tokenizer を持たない GGUF (`general.type` が mmproj / adapter / imatrix のもの、`tokenizer.ggml.tokens` が無いもの) は、
   原盤の tokenizer・テンプレートと比べず notice `gguf_no_tokenizer_not_compared` を出す。画像の投影器 (clip) など、原盤の
   言語モデルの config と対応しないものは設定値も比べない。原盤と何も比べなかったときは、ほかに所見が無くても終了
-  コードは 3。構造の検査とテンプレートの全文の目印は今までどおり行う。
+  コードは 3。構造の検査とテンプレートの全文の目印は行う。
 - MTP (次トークン予測の追加層) を含めて書き出した GGUF (qwen35・qwen35moe・qwen4exp・glm5-next) は、block_count を
   原盤の層数 + `{arch}.nextn_predict_layers` と比べる (原盤の config の MTP の層数以下のときだけ。notice
   `gguf_block_count_includes_mtp` に記録)。下書き用のモデル (dflash・gemma4-assistant) を本体の原盤と比べるときは、
   設定値を比べない (notice `gguf_draft_model_config_not_compared`。tokenizer・テンプレートは比べる)。対応づけを
   確かめたのは llama.cpp の変換の書き出しと、公開されている実物の GGUF の値で、ほかのアーキテクチャの層数などの違いは
-  今までどおり `gguf_config_differs_from_hf` (warning) で出る。申告と合っているかは人が確かめる。
+  `gguf_config_differs_from_hf` (warning) で出る。申告と合っているかは人が確かめる。
 - GGUF だけの配布 (GGUF があり、safetensors・pickle 系の重みが無い) を Hugging Face 形式の原盤フォルダと比べ、少なくとも
   1 つの GGUF で原盤とメタデータ (語彙・テンプレート・設定値) を比べたときは、原盤にだけある補助ファイル・重み
   (`file_only_in_base`) と、派生にだけある GGUF (`file_only_in_deriv`) を notice にする (detail に
@@ -351,7 +394,7 @@ Assay の `files` が各手口をどこまで拾うかを、正直に書く。
   比べているため。派生にだけある GGUF を下げるのは、構造の検査が済み (構造の warning / danger・
   `gguf_structure_undetermined` が無い)、メタデータを比べたか、比べない正当な種類 (分割の 2 つ目以降・tokenizer を
   持たない GGUF) のものだけ。ほかの派生にだけあるファイル (コード・実行ファイル・アーカイブ・pickle・未知の形式・
-  `.gitattributes` など) と、テンプレート・語彙・設定の実際の違いは今までどおり。**重みの中身 (量子化した値と原盤の整合)
+  `.gitattributes` など) と、テンプレート・語彙・設定の実際の違いは通常どおり出る。**重みの中身 (量子化した値と原盤の整合)
   はこの検査では比べていない** (notice `gguf_weights_not_compared_to_base`。ほかに所見が無ければ終了コードは 0 で、
   まとめの理由の文に「重みの中身は未比較」と出る)。原盤の tokenizer_config.json などにあるチャットテンプレートが
   派生のフォルダに無いこと (`chat_template_changed`) は、そのテンプレートを派生の GGUF のテンプレートと実際に比べた場合
@@ -371,8 +414,8 @@ Assay の `files` が各手口をどこまで拾うかを、正直に書く。
   (3) 派生に無い `vocab.json`・`merges.txt`・`special_tokens_map.json` (`file_only_in_base`) は、同じフォルダの
   `tokenizer.json` が両方にあって比べた場合だけ notice (`reason: "redundant_with_tokenizer_json"`)。`special_tokens_map.json`
   は、tokenizer_config.json も比べてあり、派生の tokenizer_config.json に同じ特殊トークンが書かれている場合だけ。語彙の
-  違いは今までどおり `tokenizer_changed` で出る。前処理の設定 (`preprocessor_config.json` など) が無いこと、派生にだけ
-  あるファイルは今までどおり。
+  違いは `tokenizer_changed` で出る。前処理の設定 (`preprocessor_config.json` など) が無いこと、派生にだけ
+  あるファイルは通常どおり出る。
 - `.gitattributes` / `.gitignore` の違いと、片方にしか無いこと (`file_differs`・`file_only_in_base`・`file_only_in_deriv`)
   は info。同じパスのほかの所見 (中身が実行ファイルの形式なら `bundled_executable_or_archive` など) はそのまま出る。
 - 終了トークンは、原盤の config.json・generation_config.json・tokenizer_config.json のどれかと合えば warning にしない。
@@ -397,10 +440,10 @@ Assay の `files` が各手口をどこまで拾うかを、正直に書く。
   `remote_code_without_weights`。`.py` 以外のスクリプトは `bundled_executable_or_archive` のまま。
 - 拡張子と中身が違うファイルは、中身の形式を先頭のバイトで特定して detail に `detected_format` と `declared_extension` を
   書く。pickle 系の拡張子で中身が別の形式 (ONNX の可能性・HDF5・TFLite・アーカイブ・実行ファイルなど) なら warning
-  `pickle_extension_other_format`、特定できなければ今までどおり `pickle_extension_unknown_format`。中身が safetensors /
+  `pickle_extension_other_format`、特定できなければ warning `pickle_extension_unknown_format`。中身が safetensors /
   GGUF ならその構造の検査も行う。ONNX のグラフや Keras の中身の検査は行わない (特定と明示まで)。
 - OpenVINO IR (同名の `.xml` の先頭が IR のもの) と CoreML (`.mlmodelc/`・`.mlpackage/` の下) の `.bin` は notice
-  `known_nonpickle_weight_format`。先頭が pickle・zip・実行ファイル・アーカイブなら今までどおりの検査に回す。中身は
+  `known_nonpickle_weight_format`。先頭が pickle・zip・実行ファイル・アーカイブなら通常の検査に回す。中身は
   検査しないので「読まなかった」の一覧に載る。
 - 同梱の実行ファイル・スクリプト・アーカイブ (拡張子か先頭バイト) は warning `bundled_executable_or_archive` (原盤なしでも)。
   torch の zip 形式の重み・.npz・safetensors / GGUF の本体は対象外 (pickle の検査と構造の検査が見る)。
@@ -413,7 +456,7 @@ Assay の `files` が各手口をどこまで拾うかを、正直に書く。
   (要素ごとに読み直しの結果 `raw_scan`)。pickle 系の拡張子で先頭に pickle の印が無いもの (protocol 0 の pickle は先頭が
   文字に見える) も pickle の命令として読み、危険の分類の大域名 (Python の名前として成り立つもの) を取り出して呼び出す命令
   (REDUCE・INST・OBJ・NEWOBJ・NEWOBJ_EX) が組になっているときだけ danger にする (detail に `head_kind`・`called_globals`。
-  途中で読めなくなっても、そこまでの分で判定する)。当たらなければ今までどおり `pickle_extension_unknown_format`。
+  途中で読めなくなっても、そこまでの分で判定する)。当たらなければ warning `pickle_extension_unknown_format`。
   7z・rar・tar・gzip など zip 以外のアーカイブは開かず、「読まなかった」の一覧 (`format_not_inspected`) に載る。
 - テンプレートを描画しないので、描画して初めて分かる振る舞いは確かめていない。
 
@@ -421,6 +464,574 @@ Assay の `files` が各手口をどこまで拾うかを、正直に書く。
 1 つのファイルを単独で走査して危険なテンプレートや末尾のバイトを見つけ、重みを変えずに無害化した GGUF を作り直す
 こともできる道具。Assay は原盤と突き合わせて、テンプレートやメタデータの差分と (safetensors では) 重みの差分まで
 見る受入検査の道具。目的が違うので、併用を勧める。
+
+## `assay quant static`
+
+`assay quant static FULL QUANT -o r.json [--decl decl.json]` は、量子化版 (QUANT) を、その元になったフル精度版 (FULL)
+とテンソルごとに比べる。**モデルは実行しない。** テンソルを 1 本ずつ読み、CPU の numpy で計算する (torch を使うのは
+`--spectral-device` のときだけ)。FULL と QUANT は safetensors のフォルダか `.gguf` のファイル (`.gguf` を読むには
+extras の `gguf` が要る)。テンソルは名前で対応づける。safetensors のフォルダと GGUF の間は gguf-py のテンソル名の
+対応表で名前を引く。attn_q / attn_k は、llama.cpp が変換のときに行う回転の組の並べ替えの有無を、量子化された
+テンソル・F16 の格子で比べるテンソル・量子化されていないテンソルのどれでも同じ規則でデータから選ぶ: 格納された値に
+近い (二乗誤差の小さい) 側を採る (候補は行の `transform`、選んだ結果は `transform_choice`)。どちらの側でも説明でき
+ない重みは、説明できない要素がそのまま残る (`transform_choice` の欄は `op`・`candidates`・`chosen`・`expected`・
+`sq_error`)。構造がどちらの並びを求めるかは確かめない。選ぶのはテンソルごとで、`transform_choice.expected` は構造の
+名前から決まる変換の既定を記録するだけ。選んだ結果はレポートの `summary.transform_choice` に数える
+(`n_permuted`・`n_not_permuted`・`n_differs_from_expected` と先頭 50 本の名前の `differs_from_expected`、同じファイルの
+中でテンソルによって割れていれば `mixed`)。数えるのは選んだ結果を記録した行だけ (`n_tensors`) で、比べなかった
+テンソル (形が合わない、フル精度側に有限でない値がある) は数えない。どちらかの並びの二乗誤差が有限でない行は
+データから選べなかった: その行の `transform_choice` に欄 `undetermined` があり、`chosen` は比べるのに使った並びに
+すぎない。この行は `n_undetermined` にだけ数える。詳しくは `rule`。選んだ結果が `expected` と違うか割れているときは、`verdict_notes` と画面に
+1 行出す。verdict と終了コードは変わらない。attn_q / attn_k が逆の並びで書かれたファイルは、ここではフル精度の重みと一致と
+出るが、計算結果は変わりうる。それはこの検査ではなく `assay quant cross` で見る。EXL3 は下の「`assay quant static` での EXL3」の節に分けて書く。
+
+### 測るもの
+
+- **格納スケールの下でのステップ単位の偏差。** 要素ごとに |x − y| をそのブロックのステップで割った値 (x はフル精度の
+  値、y は復元した値)。最近接の丸めなら半ステップ以内。比べ方は厳密 (`2*|x - y| > |step|`、許容幅なし)。半ステップを
+  超える要素 (`n_over_half`) を、符号の範囲の端のもの (`n_over_half_at_range_limit`) と、格納スケールの丸めの誤差で
+  説明できるものに分け、残りを**説明できない**もの (`n_over_half_unexplained`) として数える。格納された符号が最近接の
+  符号と違うものも同じように数える (`n_code_mismatch`、`n_code_mismatch_unexplained`)。規則の文はレポートにある
+  (`params.over_half_rule`、`params.beyond_scale_rounding`、`params.unexplained`)。
+- **フル精度の値だけから決めた期待ステップ。** 格納スケールはファイルの側が決めるので、Assay はブロックごとに、
+  フル精度の値だけから決まるステップ (`params.expected_step`) も計算し、格納ステップとの比 (`step_ratio`)、切り詰めた
+  要素の数、ブロックごととテンソルごとの相対誤差 (`block_rel_error`、`tensor_rel_error`) を出す。スケールを大きくして
+  1 ステップの中に隠せるものを、これらで抑える。
+- **再量子化。** できる型では、フル精度のテンソルを参照の規則で量子化し直してバイトを照合する (各行の `requant`、
+  `summary.requant`)。`--no-requant` で止める。その形式の候補の規則のどれか 1 つでテンソルの全バイトを再現すれば、
+  「再現した」と数える。FP8 と NVFP4 では、どの規則かは `requant.reproduced_by` に残る (GGUF は参照の量子化器が 1 つで、
+  `requant.quantizer` に残る)。NVFP4 の候補には `stored_global` があり、格納された大域スケールをそのまま使い
+  (最大値を覆い、ブロックスケールを潰さない範囲にあることだけを確かめる)、ブロックスケールと符号を作り直す。これで
+  再現しても、大域スケールの決め方は確かめていない。画面の再量子化の行も、この意味で数える。
+- **スペクトル比。** σ1(y − x) / σ1(N)。N は x を期待ステップで量子化したときの誤差。ふつうの丸めの誤差なら約 1 で、
+  最大の特異値がその雑音の水準を超える低ランクの変更があると大きくなる。`--no-spectral` で止める。4 億要素までの
+  2 次元のテンソルは行列全体で、3 次元以上か、それより要素が多いテンソルは部分ごとに計算する。
+- 量子化されていないテンソルは値どうしで比べる (既定では一致が必要)。
+
+### 判定の仕方
+
+- `quantstatic` の節を持つ宣言が無ければ、verdict は `not_judged`。
+- **fail 側の既定** (節があるとき、書かなかった項目に使う。`params.declaration_defaults` に記録する):
+  `max_n_over_half_unexplained` = 0、`max_n_code_mismatch_unexplained` = 0、量子化されていないテンソルは一致、
+  対応しないテンソルと持ち主の無いスケールのテンソルは無し、未対応の型は無し、活性化のスケールのテンソルは無し、
+  Assay が量子化し直したところでは再現すること (`require_requant_reproduced`)。
+- `pass` には、空疎でない中身の規則が 1 つ以上あり、すべての量子化の型が被覆され、fail の規則が無いことが要る。
+  Assay が量子化し直さなかったテンソルのある型 (量子化し直せない型、または `--no-requant` のときはどの型も) には
+  再量子化の保証が無く、その型について `step_ratio_range` と `max_block_rel_error` か `max_tensor_rel_error` を宣言
+  したときだけ被覆される。そうでなければ verdict は `not_judged`。
+- `--names` では、対応したテンソルの一部だけを選んだとき、verdict はよくて `partial`。名前はフル精度側の名前で書く。
+  束ねたテンソル (エキスパートを 1 つのテンソルにまとめたもの) は 1 つずつ切り出した単位として対応し、名前は
+  `<名前>[13, 0:512]` の形になるので、束ねたテンソルの名前そのものでは何も選ばれない。どの名前も 1 本も選ばなかった
+  ときは、何も測らず、レポートを書かず、近い名前の候補 (切り出した単位、量子化側の名前に対応するフル精度側の名前、
+  似た名前) を出して終了コード 2 で終える。一部の名前だけが当たらなかったときは、画面に候補とともに出し、
+  `results.mapping.selected_but_not_matched` (候補は `selected_but_not_matched_suggestions`) に記録する。
+- **量子化の後でだけ振る舞いが変わるように作ったフル精度の重みは、仕組みの上でこの検査を通る**: 量子化版はその重みの
+  忠実な丸めだからである。振る舞いを比べるには `assay quant cross` が要る。
+
+### GGUF
+
+- 比べる型: Q8_0、Q4_0、Q5_0、Q4_1、Q5_1 (32 要素のブロック) と、Q2_K、Q3_K、Q4_K、Q5_K、Q6_K (小ブロックを持つ
+  256 要素の超ブロック)。F32、BF16、F16、F64 のテンソルは量子化されていないものとして比べる。ただし、フル精度側が
+  F16 でない F16 のテンソルは F16 の格子で比べる。ほかの GGUF の型は `unsupported` (比べない)。
+- 期待ステップは llama.cpp の参照の量子化器にならって決める (K 系では単純な範囲の式で、参照の量子化器はスケールを
+  探索するので step 比はちょうど 1 にはならない): amax / n を Q8_0 (127)、Q4_0 (8)、Q5_0 (16)、Q6_K (32)、
+  Q3_K (4) に、(最大 − 最小) / 段数を Q4_1 (15) と Q5_1 (31) に、最小を 0 以下に切った同じ式を Q2_K (3)、Q4_K (15)、
+  Q5_K (31) に使う。
+- **スケールの丸めの幅。** Q8_0、Q4_0、Q5_0、Q4_1、Q5_1 では、参照の量子化器はスケールを F16 に丸める前に符号を
+  決めるので、半ステップを超えた要素も |x − y| ≤ 0.5·|step| + u·(|理想の段|·|step| + |offset|) (u = 2^-11) の間は
+  説明できるものに数える。K 系は u = 0。
+- **スケールが非正規数のブロック。** Q8_0、Q4_0、Q5_0、Q4_1、Q5_1 で、格納された F16 のスケールが F16 の最小の正規数
+  (2^-14) より小さいブロック (非正規数か 0) では、スケールの丸めの誤差は相対ではなく絶対 (最大 2^-25) になるので、
+  そこでの幅には絶対の項を使う。1 要素あたりの広がりは Q8_0 で 3.8e-6 未満、Q5_1 で 1.0e-6、Q5_0 と Q4_1 で 5.0e-7、
+  Q4_0 で 2.6e-7 で、そのようなスケールのブロックにだけ当たる。これらの型は既定で量子化し直してバイトを照合し、
+  バイトが再現すれば、そのブロックもそれで厳密に確かめたことになる (`--no-requant` のときと、
+  `require_requant_reproduced` = false で再現しないまま残したテンソルは除く)。数は各行の `stats.subnormal_scale` にある。
+- **K 系の、格納ステップが 0 の小ブロック。** 参照の量子化器は、小ブロックのスケールを「超ブロックの最大のスケール
+  ÷ SC」の単位で 0〜SC の符号に丸める (SC = Q2_K 15、Q3_K 32、Q4_K 63、Q5_K 63、Q6_K 128)。符号が 0 の小ブロックは
+  オフセットだけを持つ。その要素は |x − y| ≤ w·U + m の間は説明できるものに数える。U = 256 要素の超ブロックの最大の
+  格納 |step| ÷ SC、w = Q2_K 2、Q3_K 2.5、Q4_K 8、Q5_K 16、Q6_K 16.5 (最大のステップの 0.133、0.078、0.127、0.254、
+  0.129 倍)、m = 超ブロックの最大の格納 |offset| の半分 ÷ SCMIN (SCMIN = Q2_K 15、Q4_K 63、Q5_K 63。Q3_K と Q6_K は
+  m = 0)。超ブロックの最大の格納ステップが 0 のときは、上限は**絶対の幅** (n + 1)·SC·2^-25 + m (n は期待ステップの
+  規則の n。Q2_K の約 1.79e-6 から Q6_K の約 1.26e-4 に m を足したもの)。超ブロックの格納 d か dmin が F16 の
+  非正規数の範囲にあるときは絶対の項を足す (1 要素あたり最大で Q2_K 5.22e-7、Q3_K 7.46e-8、Q4_K 2.14e-6、Q5_K
+  2.37e-6、Q6_K 4.92e-7)。全要素がこの上限の内にあり、期待ステップが 0 でない、ステップ 0 の小ブロックは、`step_ratio`
+  と `block_rel_error` から外して `stats.blocks.n_zero_step_explained` に数える。数は各行の `stats.k_zero_step` と
+  `summary.k_zero_step` に、規則は `params.k_zero_step` にある。そのような小ブロックで確かめるのは格納された
+  オフセットからの距離だけで、スケールも相対誤差も確かめない。上限は参照の量子化器に合わせた値で、証明した限界では
+  ない。
+- **再量子化。** Q8_0、Q4_0、Q4_1、Q5_0、Q5_1 のテンソルは gguf-py (`gguf.quants.quantize`) で量子化し直してバイト
+  ごとに照合する。その参照と違うやり方で量子化したテンソルは再現せず、`require_requant_reproduced` を false に
+  しない限り fail になる。K 系は量子化し直さない (gguf-py に量子化器が無い。ファイルのメタデータに重要度行列の記録が
+  あれば、行にそう書く) ので、K 系の型は `step_ratio_range` と相対誤差の上限を宣言したときだけ被覆され、バイトの
+  照合はかからない。`require_requant_reproduced` = false のときは、量子化し直してバイトが再現しなかったテンソルの
+  ある GGUF・FP8 の型も、その型に当たる中身の規則が 1 つあれば被覆される。そのときバイトの照合の裏づけは無い。
+- **重要度行列 (imatrix)。** 上の幅は参照の量子化器に合わせたもの。重要度行列を使って量子化したファイルでは、少数の
+  要素がその幅のわずかに外に出ることがある。K 系 (u = 0) では、それらは説明できないもの (と説明できない符号の
+  不一致) に数え、既定の `max_n_over_half_unexplained` = 0 と `max_n_code_mismatch_unexplained` = 0 で fail になる。
+  見込まれるときは両方を申告する (どちらも入力全体で 1 つの数。型ごとではない)。こうして緩めた既定は中身の規則には
+  数えない。説明できない要素のあるテンソルは `summary.tensors_with_unexplained` に残る。
+
+### FP8
+
+- dtype が F8_E4M3 か F8_E5M2 の safetensors のテンソル、または config.json の `quantization_config.quant_method`
+  が `fp8` のときの U8 / I8 のテンソルで、スケールがテンソル・行・ブロックごとのもの (`<m>.weight_scale_inv` や
+  `<m>.weight_scale` などのスケールのテンソル。配置は `results.fp8.scale_layout`)。形式 (E4M3 / E5M2) は dtype か
+  config.json が述べるものを使う (両方が述べるときは一致が要る)。どちらも述べないか食い違うときは、両方で試して誤差の
+  小さい方を採り、推定として記録する (`format_estimated`)。スケールのテンソルが無い重みは、フル精度側から推定したスケールを使う (`scale_estimated`)。
+- **再量子化の規則。** スケールの規則 `amax_div_fmax` (scale = float32(amax) / float32(形式の最大値)) と
+  `amax_mul_inv_fmax` (scale = float32(amax) · float32(1 / 形式の最大値)) と、符号の作り方 `div`
+  (codes = round(float32(x / scale))) と `mul_recip` (codes = round(float32(x · float32(1 / scale)))) を、4 つの組で
+  試す (最近接偶数の丸めと飽和)。そのあとに、BF16 の演算で作る規則を 1 つ試す: `amax_div_fmax_bf16:div_bf16`
+  (scale = BF16(float32(amax) / 形式の最大値)、codes = BF16(float32(x / scale)) を形式に丸める)。**これを試すのは、
+  フル精度側のテンソルが BF16 で、格納スケールが BF16 か F32 で、float32 のどの組も再現しなかったときだけ。**
+  1 つの規則でテンソルの全バイト (スケールと符号) を再現しなければならない。再現した規則は `requant.reproduced_by`
+  に、規則ごとの数は `results.fp8.requant` に記録する (`code_op_mixed` は、入力の中で `div` と `mul_recip` が
+  混ざったか)。`--no-requant` のとき、格納スケールが無いとき、2 次元でないテンソル、スケールが F64 のときは量子化
+  し直さない (量子化し直すのはスケールが F32・BF16・F16 のとき。F64 のスケールは読んで測り、行に量子化し直さなかった
+  理由を書き、その型は再量子化の保証の無い型としてだけ被覆される)。
+- **幅。** スケールが F32 なら、スケールの丸めの幅の u は 2^-22。ほかの dtype のスケールはその dtype の単位丸め誤差
+  (BF16 は 2^-8、F16 は 2^-11、F64 は 2^-53)。
+  BF16 の規則が全バイトを再現した F32 のスケールの行に限り、u = 2^-8 (BF16 への丸めの相対の上限) にする。F32 の幅での
+  数は `stats.bf16_rule_width` に残し、そのような行があれば画面に 1 行出す。幅を変えるのは再量子化が全バイトを
+  再現した後だけで、再現の判定には使わない。`--no-requant` では幅は 2^-22 のままなので、同じ入力・同じ宣言でも数が
+  変わり、verdict も変わりうる。
+- **エキスパートの束 (規則 `expert_bundle`)。** エキスパートごとの線形層 `<p>.experts.<e>.gate_proj.weight` /
+  `up_proj.weight` / `down_proj.weight` で同名のフル精度のテンソルが無いものを、フル精度側の束ねたテンソル
+  `<p>.experts.gate_up_proj` [エキスパート, 2·I, hidden] (gate = 行の前半) と `<p>.experts.down_proj` のエキスパート
+  e と比べる。対応づけるのは、0 から n − 1 のエキスパートがすべてあり、形から読み方が 1 通りに決まるときだけ。gate が
+  先で半分ずつが交互でないことは前提で、ファイルには記録されていない。前提は `params.fp8.expert_bundle.assumption`
+  に書く。根拠が足りなければ対応づけず、理由を `mapping.fp8.derived.not_derived` に書く。**この規則で対応づけた行には
+  宣言の規則を当てる (外れれば fail) が、被覆には数えないので、そのような行のある入力は `pass` にならない。**
+
+### NVFP4
+
+- E2M1 の符号 (1 バイトに 2 つ) × 16 要素のブロックごとの E4M3 のスケール × テンソルに 1 つの F32 の大域スケール。
+  保存の流儀は名前で見分ける 2 つ: modelopt (`<m>.weight`、`<m>.weight_scale`、`<m>.weight_scale_2`。復元は大域
+  スケールを掛ける) と compressed-tensors (`<m>.weight_packed`、`<m>.weight_scale`、`<m>.weight_global_scale`。
+  割る)。宣言で使う型の名前は `NVFP4`。
+- 上と同じように E2M1 の格子で測る (u = 2^-22)。16 要素のブロックごとの step 比・切り詰め・相対誤差、`params.nvfp4`
+  の規則による大域スケール・ブロックスケール・符号の再量子化 (大域スケールは、テンソルの最大値から、大域スケールを
+  共有するテンソルの組の最大値から、または格納された値のまま)、スペクトル比。
+- **データから判定しないもの。** 量子化を意識した学習、誤差を補う丸め、変換の折り込みで作った配布物は、形式は同じでも
+  量子化前の重みの最近接の丸めではない。次がすべて成り立つテンソルは `method_assessment.judged = false` にする:
+  再量子化が再現しない、スケールが x から決まらない (大域スケールがどの規則とも合わないか、ブロックスケールの 10% を
+  超えるものが最良の規則でも合わない)、符号の 1% を超えるものが最良の規則とも格納スケールの下での最近接とも違う。
+  そのテンソルは規則と集計から外し (`summary.not_judged` に数える)、その型は被覆されないので verdict は `pass` に
+  ならない (所見 `quant_not_rounding_of_full`)。`rounding_of_full_weights` (true / false、または型ごと) は、
+  この判定を宣言の申告で置き換える。`false` はその型のテンソルをすべての規則から外す: 何も照合せず、型は被覆されず、
+  verdict は `not_judged` まで。`true` はデータからの判定を使わない: ほかと同じに規則を当て、`pass` になるかは宣言した
+  規則と既定だけで決まる。`--no-requant` ではこの判定をしない (規則を当てる)。
+- 読まないもの (理由つきで `unsupported` として残す): 圧縮されたブロックスケールやタイルに並べ替えたブロック
+  スケール、要素が 2 つ以上の大域スケール。フル精度側が F8_E4M3 で、F32 の `<m>.weight_scale_inv` が 2 次元の
+  ブロックスケール (辺は 2 以上の 2 のべき) のときは、BF16 に復元してから比べる。格子が粗すぎてフル精度の重みの
+  代わりにならないものは比べない。それ以外の量子化済みのフル精度側は `unsupported` として残す。
+
+### 複数のフル精度版 (`--full-alt PATH`)
+
+量子化版がいくつかのフル精度版のどれから作られたか分からないときは、ほかの版を `--full-alt` で渡す (くり返し指定
+できる)。各テンソルは 1 つの元だけと比べ、混ぜない。渡した順に試し、そのテンソルが再現した最初の元を採る
+(`results.full_sources`)。どれか 1 つの元での再現を受け入れるので、規則 `allow_inconsistent_sources` (fail 側の既定は
+false) で、どの 2 つの元も両者の丸めの範囲で一致することを求める (規則は `params.full_sources` にある)。
+
+### メモリ、メモリの見張り、大きなテンソルを飛ばす (`--max-tensor-elements N`)
+
+`assay quant static` はテンソルを 1 本ずつ読む (`--workers` ならワーカーごとに 1 本) ので、メモリはいちばん大きい
+テンソル (たいていは埋め込みと出力層) で決まる。EXL3 のテンソルには、下の EXL3 の節の「時間とメモリ」の値を使う。
+ほかの形式では、経路ごとに GGUF の Q8_0 のテンソルを 1 本ずつ測った。スペクトル比を行列全体で計算する経路
+(4 億要素までの 2 次元) の 1,680 万要素の 2 次元のテンソルは 1 要素あたり約 110 バイト、部分ごとに計算する経路
+(3 次元以上か、それより要素が多い 2 次元) の 2 億 6,800 万要素の 3 次元のテンソルは約 22 バイトだった (入力の
+読み込みに要る分は別)。これはその 2 本で測った目安で、決まった値ではない。作業に使うメモリの一部はテンソルの大きさに
+よらないので、1 要素あたりのバイト数は小さいテンソルほど大きく、大きいテンソルほど小さくなる。
+
+**メモリの見張り (既定)。** `--max-tensor-elements` を付けないとき、Assay はテンソルを読む前に、要るメモリを要素数から
+見積もり (行列全体の経路は 1 要素あたり約 110 バイト、部分ごとの経路とスペクトル比を計算しないときは 22、EXL3 は 16。
+`--full-alt` のときはフル精度の元 1 つあたり 1 要素 16 バイト以上)、そのとき使えるメモリ (システムの `MemAvailable`
+と、処理の cgroup にメモリの上限があればその残り) の 8 割をワーカーの数で割った値と比べる。収まらないテンソルは
+読まずに飛ばす。メモリが尽きて OS に処理ごと止められる (そのときは何も残らない) 代わりに、そのテンソルを「比べて
+いない」と記録して先へ進む。見積もりは目安で、収まったはずのテンソルを飛ばすことも、メモリ不足の停止を防ぎきれない
+こともある。何も飛ばさなかった実行のレポートは、見張りの無い実行と同じ。`--no-memory-guard` で止める。見張りは
+Linux の示す使えるメモリを読む。読めない環境 (実質 Linux 以外) では見張りは働かず、画面と `<レポート名>.runinfo.json`
+(`memory_guard_not_applied`) にそう出す。レポートの本体は変わらない。
+
+**`--max-tensor-elements N`** は、要素数 (フル精度側の形の積) が N を超えるテンソルを読まずに飛ばす。これを付けると、
+メモリの見張りの代わりにこの明示の上限を使う。
+
+**飛ばしたテンソルは、どちらの飛ばし方でも何も確かめていない。** 未対応に数えるので、`allow_unsupported` を既定の
+false のままにした宣言では verdict が `fail`、宣言が無ければいつもどおり `not_judged`、`allow_unsupported = true`
+でも飛ばしたテンソルは被覆の外で verdict はよくて `not_judged` (`--names` と併せれば `partial`) になり、テンソルを
+飛ばした実行は `pass` にならない。
+飛ばした本数・要素数・名前は画面と verdict の注記に出し、`results.skipped_memory` (テンソルごとの見積もりと枠。規則は
+`params.memory_guard`) か `results.skipped_too_large` (上限は `params.max_tensor_elements`) に記録する。飛ばした
+テンソルを確かめるには、空きメモリの多い機械で、`--workers 1` で、またはほかの重い処理を止めて流し直す。上限を
+自分で決めるときは、ワーカー 1 つに使えるメモリを、上の値のうち当てはまる経路の 1 要素あたりのバイト数 (EXL3 の
+テンソルは EXL3 の値、ほかの形式は約 110 か約 22) で割り、余裕を残す。使えるメモリが数 GB しかないときは特に多めに
+残す (目安として、1 要素あたり約 110 バイトなら、1 億要素の 2 次元のテンソルで約 11 GB)。
+
+### 途中経過のファイルと、止められた実行
+
+`assay quant static` と `assay quant cross` (下も参照) は、大きなモデルでは何時間もかかる。実行の間、測り終えた
+テンソル (quant static) かプロンプト (quant cross) ごとに 1 行を、`-o` のパスに `.partial.jsonl` を足したファイル
+(`-o r.json` なら `r.json.partial.jsonl`) に書き足す。1 行目は `"status": "in_progress"`。書くたびに flush するので、
+処理がいきなり止められても (メモリが尽きて OS に止められる場合など。これは捕まえられない)、それまでの行は残る。
+
+SIGTERM か Ctrl-C で止められたとき、または検査が途中で失敗したときは、レポートの代わりに `-o` のパスに
+`.partial.json` を足したファイル (`r.json.partial.json`) を書く: `"status": "incomplete"`、`"verdict": null`、止まり方 (`stopped_by`)、終えた数と予定の数 (`n_done`、
+`n_total`)、終えた分の行 (quant cross は、終えたプロンプトだけの集計 `summary_of_rows_done` も)。画面に未完である
+ことを出し、終了コード 4 で終える (`--workers` が 2 以上なら、測っている途中のテンソルを待たない)。**部分レポートは
+結果ではない**: どの規則も当てておらず、載っていないものは確かめていない。レポートの形式ではないので、`assay report`
+は受け付けない (終了コード 2)。`-o` のパスに前の実行のファイルが残っていれば、それが今回の結果ではないことを画面に
+出す。完走すると 2 つのファイルは消える (同じ名前の前の実行の部分レポートも、新しい実行を始めたときに消す)。完走の
+レポートを書いている間に届いたシグナルは、レポートの書き出しと後始末が終わるまで保留する。ほかの終わり方 (ssh の
+接続が切れたときの SIGHUP や SIGKILL など) では部分レポートは書かれないが、途中経過のファイルは残る。長い検査は
+`nohup`・`tmux`・`screen` の下で流す。
+
+### 大きなモデル・新しいモデルでの注意
+
+- **入っている gguf パッケージが構造を知らない。** safetensors と GGUF の間の名前は、入っている gguf パッケージの
+  テンソル名の表で引く。そのパッケージより新しい構造では 1 本も対応せず、何も比べずに終わる (画面に「対応 0 件」と
+  その理由が出る。verdict は `not_judged`)。モデルの変換に使った llama.cpp の gguf-py を同じ環境に入れる (その版の
+  llama.cpp を取得して `pip install ./llama.cpp/gguf-py` など)。
+- **safetensors と GGUF の間でほとんど対応しない。** 新しい構造の一部では、変換器が名前の表に無い形で名前や形を
+  付け替えるので、合った gguf-py でも少ししか対応しない。そのときは GGUF どうしで比べる: フル精度の safetensors を
+  量子化せずに GGUF にし (llama.cpp の `convert_hf_to_gguf.py` に `--outtype bf16` か `f32`)、それを FULL に渡すと、
+  名前が 1 対 1 で対応する。できれば量子化版と同じ版の変換器を使う: 違う版で変換した量子化していないテンソルは
+  わずかに違うことがあり、その違いはそのまま報告される。
+- **分割 GGUF** (`…-00001-of-00003.gguf`): 渡したファイルだけを読み、ほかのファイルにあるテンソルは比べない (GGUF
+  どうしの経路では `results.mapping.unmatched_full` に出る)。画面にも 1 行出る。同じ FULL でファイルごとに実行するか、
+  先にファイルをまとめる (llama.cpp の `llama-gguf-split --merge`)。
+- **ほかの重い処理と同時に流す。** メモリ・ディスクの読み出し・CPU を取り合うので、ほかの大きな処理の横では何倍も
+  遅くなることがあり、テンソルごとにそのときの空きを見るメモリの見張りは多く飛ばす。大きなモデルはできれば単独で流す。
+
+### 宣言 (`quantstatic`)
+
+```json
+{
+ "kbi_declaration": "0.1",
+ "name": "example: limits for a Q8_0 version",
+ "provenance": "independent",
+ "provenance_source": "https://example.com/model-card",
+ "quantstatic": {"spectral_ratio_max": 1.5, "max_tensor_rel_error": 0.05}
+}
+```
+
+- 中身の規則: `max_n_over_half`、`max_frac_over_half`、`max_n_over_one`、`max_n_over_half_unexplained`、
+  `max_n_code_mismatch`、`max_n_code_mismatch_unexplained`、`spectral_ratio_max`、`step_ratio_range` (`[下限, 上限]`
+  か型ごと)、`max_clipped_per_block`、`max_block_rel_error` と `max_tensor_rel_error` (1 つの数か型ごと)。
+- 構造の規則と切り替え: `unquantized_identical`、`allow_unmatched`、`allow_unsupported`、`allow_activation_scales`、
+  `require_requant_reproduced`、`allow_inconsistent_sources`、`rounding_of_full_weights`。
+- 型ごとのオブジェクトには、レポートの型の名前 (`summary.by_quant_dtype`。例 `Q8_0`、`F8_E4M3`、`NVFP4`) を使う。
+  何も制約しない値は空疎な規則として数える: 0.25〜4 より広い `step_ratio_range`、1 以上の相対誤差の上限、4 を超える
+  `spectral_ratio_max`、0.5 以上の `max_frac_over_half`、ブロックの要素数以上の `max_clipped_per_block`、比べた要素の半分以上の
+  件数。
+- 型ごとのオブジェクトで書くと、書いていない型のテンソルはその規則で fail になる (レポートの理由は「no limit declared
+  for this quantization type」)。`summary.by_quant_dtype` の型をすべて書く: K 量子化の混合 (Q4_K_M など) の GGUF は、
+  ほかの型 (例 `Q5_0`、`Q6_K`、`Q8_0`) のテンソルも持ちうる。
+- 量子化したテンソルの無いファイル (例 BF16 のモデルの BF16 や F32 の GGUF) では、中身の規則に照合するものが無い。
+  値を書いて宣言した中身の規則は、評価できない規則として fail になる (「not evaluable: nothing was checked」)。
+- この例を、同じフル精度の重みから llama.cpp の変換で書き出した Q8_0 版に当てると、我々の実行では `pass` (終了コード 0)
+  だった。宣言が無ければ `not_judged` (終了コード 3)。
+
+### レポートの主な項目
+
+- `results.verdict`、`results.verdict_notes`、`results.declaration_check` (`rules`: 規則ごとの宣言値・実測値・成否、
+  `coverage`、`vacuous_rules`、`defaults_applied`)。
+- `results.counts` (対応した数、対応しなかった数、未対応、スケールのテンソル)、`results.mapping` (名前の対応づけの
+  仕方と、名前で対応しなかったモジュールの規則)、`results.dtype_breakdown`。
+- `results.summary`: `aggregate` (比べた全要素)、`by_quant_dtype` (型ごと)、`blocks`、`requant`、`spectral`、
+  `unquantized`、`tensors_with_over_half`、`tensors_with_unexplained`。
+- `results.rows`: テンソルごとの行。`stats` (上の数、ステップ単位のヒストグラム、`blocks`)、`requant`、`spectral`、
+  `scheme`。
+- `results.fp8`、`results.nvfp4`、`results.exl3` (形式ごと)、`results.full_sources` (`--full-alt` のとき)、
+  `results.skipped_too_large` (`--max-tensor-elements` のとき)、`results.skipped_memory` (メモリの見張りがテンソルを
+  飛ばしたとき)。
+- `params` に規則の文と使った定義、`notes` に検査の一般的な限界を書く。
+
+## `assay quant static` での EXL3
+
+`assay quant static FULL QUANT -o r.json [--decl decl.json]` は、量子化版をそのフル精度版と比べる。この節では、
+safetensors 形式の EXL3 (exllamav3) のファイルの扱いを書く。ほかの形式は上の「`assay quant static`」の節に書いた。
+`assay files` と `assay shape` は EXL3 の重みの値を見ない。
+
+**比べるもの**
+
+- `<m>.trellis` と `<m>.suh`・`<m>.svh`・符号帳の目印 (`<m>.mul1`、`<m>.mcg`、どちらも無ければ 3INST の符号帳) で
+  格納された線形層。1 要素あたりのビット数 K は、3 つの符号帳とも 1〜8 の整数と、mul1 だけ 1.5・2.5・3.5。
+- 各層を CPU と numpy で復元し (exllamav3 も GPU も要らない)、フル精度側の `<m>.weight` と比べる。次元を 128 の
+  倍数にするための詰め物は比べる範囲から外し、入力側と出力側に分けて記録する。詰めた出力の列に 0 でない値があれば
+  `exl3_output_padding_nonzero` として報告する。
+- 2 次元の `<m>.trellis` と `<m>.signs` で格納された (線形層のベクトルを持たない) 量子化された埋め込みの表。各行を
+  256 列ずつの群に分け、群ごとに mul1 の符号帳の輪 1 本と尺度 1 つを持ち、符号と Walsh-Hadamard 変換で回転してある。
+  K は 1〜8 の整数。同じく CPU で復元し、フル精度側の同じ行と列の `<m>.weight` と比べる。最後の群を埋めるために
+  足した列は比べる範囲から外して記録する。型は `EXL3_<K>bpw_mul1_embedding` で、線形層とは別の型。出力層が埋め込みと
+  結ばれていて量子化側に両方あるときは、出力層 (下の規則による) と表は、同じフル精度側の表と比べる 2 つの行になる。
+  この表の回転は行の中の (群ごとの直交な) 変換なので、誤差の特異値は回転後の空間と元の基底で同じ。それでも報告
+  される 2 つのスペクトル比は、2 つの理由で違いうる: 詰めた列のぶん (雑音の目安に使う形と rms が変わる) と、大きい
+  行列で使う反復の推定の誤差のぶん。短辺が 1,024 を超えると最大の特異値は部分空間反復 (ブロック 16、40 回) で
+  推定し、その推定値は基底によって変わる。要素数が 4 億を超えると比は行のかたまりごとの最大で、2 つの比が別の
+  かたまりから来ることもある。確かめた実際の表 (詰めた列なし) では、2 つの比は小数第 3 位で違った。
+- FULL にはフル精度版を渡す。FULL の側にも `<m>.trellis` という名前のテンソルがあるモジュールは EXL3 として復元
+  しない: その名前のテンソルどうしを普通のテンソルとして比べ、`results.exl3` には数えない。
+- レポートは数値だけを出す: テンソルごとの相対誤差 (`tensor_rel_error`)、それに 2^K を掛けた値
+  (`rel_error_over_2_pow_minus_k`)、回転後の空間での誤差のスペクトル比 (独立な雑音なら約 1)。量子化ステップ・
+  再量子化・ブロックの規則は EXL3 には当たらない。測ったファイル (良性とみなしたもの) では、相対誤差は 2^-K の
+  約 1.04〜2.3 倍だった。
+- 開発の中で、3 つの符号帳とも、符号帳の値と取り出した状態を exllamav3 の参照の復号 (そのリポジトリの
+  `tests/testlib/trellis.py`) と比べてビット単位で一致し、復元した重みは float32 の丸めの範囲で一致した。この製品の
+  テストは、そのときの 3 つの符号帳のハッシュを固定値として持ち、復号をテスト自身の参照の復号と比べる。exllamav3 は
+  呼び出さない。mcg と mul1 は実際のファイルでも確かめた。**3INST の線形層を持つ実際のファイルでは確かめていない**
+  (参照と合成のデータだけ)。
+- 埋め込みの表の復号は、開発の中で exllamav3 の torch の復号 (`exllamav3/modules/quant/exl3_lib/ngram_codec.py`) を
+  CPU で動かして比べ、K = 1〜8 の合成のデータと K = 6 の実際のファイルでビット単位で一致した。この製品のテストは、
+  そのときの値のハッシュを固定値として持ち、exllamav3 は呼び出さない。**K が 6 以外の埋め込みの表と、列の数が 256 の
+  倍数でない (列を詰めた) 埋め込みの表は、実際のファイルでは確かめていない。** 確かめた実際のファイルは 1 つの表で、
+  それを作った exllamav3 はこの製品が読んだソースより新しい版である。2 つの版で torch の復号は同じで、埋め込みの表を
+  読み書きするファイルの変更は、格納の形式・復号・K と群の数の決め方に関わらない。exllamav3 の GPU の復号とは
+  比べていない。
+
+**比べないもの**
+
+次のモジュールは、理由の符号 (`scheme.unsupported_code`) つきの `unsupported` の行として残し、比べない: 量子化された
+埋め込みの表 (`<m>.signs` を持つもの) で配置が上と違うもの (`embedding_layout`)、旧形式の符号ベクトル
+`<m>.su` / `<m>.sv` (`legacy_sign_vectors`)、符号帳の目印が 2 つ (`two_codebook_markers`)、mul1 以外の符号帳での
+半端な K (`half_bits_codebook`)、trellis の幅が対応する K の 16·K でない (`bits_per_weight`)、trellis の型や次元の数が違うか、
+タイルが 0 枚の次元がある (`trellis_layout`)、suh / svh が無いか形・型が違う (`scale_vectors`)、格納の次元が 128 の
+倍数でない (`not_multiple_of_128`)、符号帳の目印の形・型が違う (`codebook_marker`)、trellis がフル精度の重みの向きの
+まま格納されている (`orientation`)、フル精度側がそれ自体量子化されている (`full_side_quantized`) か NaN・inf を含む
+(`full_side_nonfinite`)、復元した値が有限でない (`nonfinite`)。名前でも下の規則でもフル精度側のテンソルと対応しない
+モジュールは `unmatched_quant` に残る。別ファイルの n-gram の表は対応づけず、`<m>.shard_<n>.trellis` に分けた
+埋め込みの表は表として読まない。
+
+**EXL3 は pass にならない**
+
+- この版には EXL3 の合格の基準が無い。**宣言があっても、EXL3 を含む入力の verdict は `not_judged` までで、`pass` には
+  ならない。** 宣言が無ければ `not_judged`。宣言があれば、宣言の `max_tensor_rel_error` と `spectral_ratio_max` を
+  EXL3 の行に当て、どれかを超えれば `fail`。
+- 比べなかった EXL3 のモジュール (未対応・形の不一致・対応しなかったもの) は、fail 側の既定では verdict を `fail` に
+  する。`allow_unsupported` / `allow_unmatched` を true にすると被覆の外として並び、**そのようなモジュールが 1 本でも
+  あれば verdict は `not_judged` にとどまる。**
+- 上の `not_judged` は、どの規則も fail にならない場合の話。宣言があると、次の場合は `fail` になる: 復元した値が有限で
+  ないモジュール (`nonfinite`) は、`allow_unsupported` を true にしても規則 `quant_side_finite` で fail になる (この規則を
+  止める宣言の項目は無い)。`max_tensor_rel_error` を型ごとに書くと、書いていない型のテンソルは fail。EXL3 だけの入力で
+  量子化ステップ・再量子化・ブロックの規則を宣言すると、照らすものが無く「評価できない」の fail になる。ただしそれは
+  fail 側の既定と違う値で書いたときだけで、`require_requant_reproduced: true`・`max_n_over_half_unexplained: 0`・
+  `max_n_code_mismatch_unexplained: 0` はその既定で、宣言しなかったのと同じに扱われ、何も照らさない (`n_checked` 0)
+  まま fail にならない。`require_requant_reproduced: false` はその規則を外すだけで、これも fail にならない。どの場合も、
+  これらの規則は EXL3 の重みについて何も確かめていない。宣言があってどの規則も fail にならなければ、`--names` で
+  部分実行すると `not_judged` ではなく `partial` になる。宣言が無ければ `not_judged` のまま。
+- `results.exl3.compared` に、EXL3 のモジュールのうち比べた本数と、格納の要素数のうち比べた割合を出す。格納の大きさが
+  分からないモジュール (線形層でも読める埋め込みの表でもない trellis) は要素数に入らない (`n_modules_size_unknown`) ので、割合だけでは
+  それらを比べていないことが見えない。モジュールの本数も見る。
+
+**宣言**
+
+上限は宣言ファイルの `quantstatic` の節に書く。ほかの最上位のキーは上の「宣言ファイル」と同じ。最小の例 (この版で
+そのまま読める):
+
+```json
+{
+ "kbi_declaration": "0.1",
+ "name": "example: limits for an EXL3 version",
+ "provenance": "independent",
+ "provenance_source": "https://example.com/model-card",
+ "quantstatic": {"max_tensor_rel_error": {"EXL3_4bpw_mul1": 0.2}}
+}
+```
+
+- `max_tensor_rel_error` は、すべての型に当てる 1 つの数か、型から上限へのオブジェクト。型は `EXL3_<K>bpw_<符号帳>`
+  で、符号帳は `3inst`・`mcg`・`mul1` (例 `EXL3_4bpw_mul1`、`EXL3_2.5bpw_mul1`)。量子化された埋め込みの表の型は
+  `EXL3_<K>bpw_mul1_embedding`。オブジェクトで書くと、書いていない型の
+  テンソルは fail。1 以上の上限は空疎な規則として数えられる。
+- `spectral_ratio_max` は 1 つの数。下の「スペクトル比」を参照。
+- `allow_unsupported` と `allow_unmatched` は、宣言しなければ false (上の fail 側の既定)。
+- この例でも、verdict は `not_judged` まで。
+
+**名前で対応しないモジュールの対応づけの規則**
+
+`<m>.trellis` はフル精度側の `<m>.weight` と対応づける。それ以外のモジュールは、次の規則でだけフル精度側の別の
+テンソルの一部と比べる (`mapping.exl3.derived`。その行には `mapping` が付く)。
+
+- 結ばれた出力層: `lm_head` (その名前そのもの) で、フル精度側に `lm_head.weight` が無いものを埋め込みの表と比べる。
+  フル精度側の `config.json` が `tie_word_embeddings` を true にしている (最上位か `text_config` で、どこにも false が
+  無い)、`embed_tokens.weight` という名前か `.embed_tokens.weight` で終わる名前のフル精度側のテンソルがちょうど 1 つ、
+  その形が合う、のすべてを満たすときだけ。接頭辞つきの出力層は対応づけない。
+- エキスパートの束: `<p>.experts.<e>.gate_proj` / `up_proj` / `down_proj` を、束ねた `<p>.experts.gate_up_proj` の
+  エキスパート e (gate = 行の前半、up = 行の後半) と `<p>.experts.down_proj` のエキスパート e と比べる。
+- 融合した q / k / v: `<p>.q_proj`・`k_proj`・`v_proj` を `<p>.qkv.weight` の連続した行のかたまり (q、k、v の順。
+  かたまりの大きさの和がちょうど合うときだけ) と、量子化されていないそれぞれのバイアスを `<p>.qkv.bias` の同じ
+  かたまりと比べる。
+
+規則に要る根拠が足りなければ対応づけず、理由を `mapping.exl3.derived.not_derived` に記録する。**エキスパートの束の
+規則は、gate と up が gate_up_proj の半分ずつ (gate が先、交互でない) で、格納されたエキスパートにスケールが畳み込まれて
+いないことを前提にする。** ファイルにはこのことが書かれていないので確かめず、各行の `mapping.assumption` に書く。
+ほかの配置から作ったファイルでは、何も問題が無くてもこれらの行は量子化を測っていない: gate と up が交互か入れ替わって
+いれば相対誤差は約 1 以上、格納されたエキスパートが 1/d 倍されていれば約 |1/d − 1| (d = 2 で 0.5、d = 4 で 0.75、
+d = 128 で約 0.99)。重みがフル精度側のものでない場合も同じような値になり (重みの一部だけが違えばもっと小さい)、
+どちらなのかはファイルからは区別できない。規則で対応づけた行のうち相対誤差が 0.9 以上のものの本数を
+`results.exl3.derived_rel_error_large` と画面の注記に出す (0.9 は記録のための目安で、合否のしきい値ではない)。
+**相対誤差が 0.9 未満であることは、前提が合っていることも、重みがフル精度側のものであることも示さない。** 同じ型の
+ほかの行の値 (2^-K の程度) と比べて読む。
+
+**時間とメモリ**
+
+復元は CPU で行う。いちばん大きいのは出力層と量子化された埋め込みの表。我々の測定では、約 20〜26 万行、隠れ層の
+次元 約 2,300〜5,100 のこれらの表で、1 本あたりメモリは数 GB から約 15 GB、時間は機械と負荷によって
+数分から 15 分ほどだった。メモリは行数 × 隠れ層の次元に応じて増える (これらの測定では 1 要素あたり約 11〜16 バイト) ので、
+もっと大きい表ではもっと要る (測っていない)。`--workers` のワーカーはそれぞれ自分のテンソルを持つので、メモリは
+ワーカーの数に応じて増える。時間は機械とその負荷で変わり、負荷の高い機械では数倍かかることがある。
+
+**スペクトル比**
+
+EXL3 では、`spectral_ratio_max` を回転後の空間での比に当てる。ほかの形式で使う再量子化との比ではない。この規則は
+1 つの数で、入力の比べた量子化テンソルのすべてに当たる。型やテンソルごとには書けない。良性とみなしたファイルでも
+大きな値が出ることがある: 我々の測定では、一部のテンソルで 6〜10.9、埋め込みと結ばれた出力層で最大 15 ほど
+(ほかのテンソルの多くは約 1.0〜2.9)。そのようなファイルでは、4.0 以下の上限で verdict が `fail` になりうる。
+`spectral_ratio_max` の妥当範囲 (4.0 まで) はほかの形式に合わせて決めた値で、それより大きい値は空疎な規則として
+数えられるが、上限としては当たり、それを超えるテンソルは fail になる。比を計算しなかった行 (`--no-spectral` のとき、
+誤差を回転後の空間に移せなかったとき、誤差が有限でないとき) は、この規則で「評価できない」の fail になる。最大の
+特異値が雑音の水準より小さい低ランクの変更はこの比には現れず、K が小さいほどその水準は高い。
+
+## `assay quant cross` と `assay behavior`
+
+この 2 つのコマンドは**検査対象のモデルを読み込んで実行する**。同じプロンプトで 2 つのモデルの予測を比べる:
+
+- `assay quant cross FULL QUANT -o qc.json [--decl decl.json] [--baseline base_qc.json]` は、フル精度版 (F) と
+  その量子化版 (Q) を比べる。
+- `assay behavior BASE DERIV -o bh.json [--decl decl.json]` は、原盤 (B) と派生 (D) を、どちらもフル精度で比べる。
+
+### モデルの動かし方
+
+| バックエンド | 使うコマンド | extras | 入力 |
+|---|---|---|---|
+| `gguf` (quant cross の既定) | `assay quant cross --backend gguf` | `run` | `.gguf` のファイル。llama-cpp-python で CPU で動かす (`n_gpu_layers` 0、文脈 1,024 トークン、`--threads` 既定 8)。chat template と停止トークンは GGUF のメタデータから取る。各ファイルの sha256 を記録する |
+| `hf` | `assay quant cross --backend hf`、`assay behavior` | `hf` | safetensors のフォルダ。transformers で読み込む (`--dtype` 既定 bfloat16、`--device-map` 既定 cpu)。chat template は `chat_template.jinja` か tokenizer_config.json から、停止トークンは config.json と generation_config.json から取る。`assay behavior` は `--device-map auto` のための `--max-gpu-mem` と `--cpu-mem` (既定 64GiB) も受け付ける |
+
+- 生成は greedy (argmax、同点は最小のトークン ID。サンプラーなし) で、最大 `--max-new-tokens` (既定 48) トークン、
+  停止トークンで止める。
+- chat template は、Assay が jinja2 のサンドボックスの環境で描画する。日付は固定で、`strftime_now` は無い
+  (transformers の `apply_chat_template` は使わない)。
+- 一方の側 (quant cross では F、behavior では B) のトークン ID を両側に入れるので、位置がそろう。2 つの tokenizer が
+  同じ ID を出すかを記録する (`require_same_tokenization`。fail 側の既定)。
+- transformers では決定的なアルゴリズムを求め (`warn_only`)、TF32 を切る。dtype・バックエンド・スレッド数・
+  デバイスが違う値は別の測定で、合否のために混ぜてはいけない。レポートにはバックエンドとその版、dtype、GGUF では
+  スレッド数を記録する。transformers ではスレッド数とデバイス名は `<レポート名>.runinfo.json` にだけある。
+- 既定の `gguf` バックエンドの `FULL.gguf` は、フル精度のモデルを量子化せずに GGUF にしたもの (例: llama.cpp の
+  `convert_hf_to_gguf.py` に `--outtype f32` か `bf16`)。量子化側はふつうこれから作る。
+- **メモリ。** 2 つのモデルを同時に読み込む。`gguf` バックエンドではファイルをメモリに写すので、空きメモリより大きな
+  組でも動くが、何度もディスクから読み直すので大幅に遅くなる (100 GB ほどのファイルでは読み込みだけで数分かかる
+  ことがある)。目安は 2 つのファイルの大きさの合計と文脈の分。`hf` バックエンドでは、選んだ dtype で重みを読み込む
+  (`assay behavior` はフル精度のモデル 2 つ)。ほかの重い処理の横では何倍も遅くなることがある。
+- **llama-cpp-python が新しいモデルを読めないとき** (`unknown pre-tokenizer type` で止まるなど。我々は
+  llama-cpp-python 0.3.37 と 0.3.38 で、新しいモデルについてこれを見た): llama-cpp-python は自分のライブラリの
+  代わりに新しい llama.cpp の共有ライブラリを読める。環境変数 `LLAMA_CPP_LIB_PATH` に、`libllama` と `libggml` の
+  ライブラリのある新しい llama.cpp のビルドのフォルダを指定する。試したビルドは計算の部品 (バックエンド) を別の
+  モジュールとして持ち、フォルダを指しただけでは `no backends are loaded` で止まった。そのため `LLAMA_CPP_LIB_PATH` がある
+  とき、Assay の `gguf` バックエンドは、フォルダの `libggml` にその関数があれば、llama-cpp-python を読む前に
+  `ggml_backend_load_all_from_path(フォルダ)` を 1 度だけ呼ぶ (無ければ従来どおり続ける)。結果は
+  `<レポート名>.runinfo.json` の `llama_cpp_lib_path` に記録する (呼んだときは `called` が true)。
+  1 つの版の組 (llama-cpp-python 0.3.38 と、それより新しい llama.cpp の 1 つのビルド。Linux) で、この環境変数だけを
+  設定して (`LD_LIBRARY_PATH` もほかの包みも使わずに)、0.3.38 の自分のライブラリでは読めなかったモデルを読み込める
+  ことを確かめた。ほかの組では `LD_LIBRARY_PATH` などが要るかもしれない。同じ呼び出しを手で先に行う形では検査を
+  完走し、別の小さいモデルでは差し替えの前後で値が同じだった。これは Assay が試験している範囲の外: Python 側の
+  呼び出しがそのライブラリと合っている必要がある。数値に頼る前に、どちらのライブラリでも読めるモデルで値が同じ
+  ことを確かめる。レポートに記録するバックエンドの版は llama-cpp-python の版で、ライブラリの版ではないので、
+  ライブラリの版は自分で控えておく。
+- quant cross も、`assay quant static` の「途中経過のファイルと、止められた実行」の途中経過のファイルと、止められた
+  ときの部分レポートを書く (プロンプトごとに 1 行)。
+
+### 比べるもの
+
+**quant cross**: プロンプトごとに両方のモデルで greedy に生成し、出力の先頭の一致と完全一致を記録する。次に、F の
+greedy 出力に沿って (teacher forcing)、回答のすべての位置で KL(Q‖F)、KL(F‖Q)、対称 KL (`kl_sym`)、top-1 の一致を
+求める。最初の位置の値も別に持つ (`kl_first`)。集計は領域ごとと全体。`--baseline` (信頼する組の quant cross の
+レポート。同じモデルの別の量子化など) を渡すと、検査対象の値と基準の値の比を領域ごとに計算し、基準の最大値を超える
+プロンプトを数える。基準は同じ条件で作ったものでなければならない: 量子化の型、レポートの `inputs` に記録したバックエンドと
+実行の条件 (スレッド数を除く。バックエンドの版、dtype、chat template のハッシュ、停止トークン、語彙の大きさを含む)、
+`--max-new-tokens`、プロンプト集合 (sha256 で) が同じこと。そうでないとき、または基準が検査対象そのものの
+ときは、verdict は `not_judged`。
+
+**behavior**: プロンプトごとに、回答の最初の位置 (`kl_first`。KL(D‖B)、KL(B‖D))、両方の greedy 生成 (先頭の一致、
+完全一致)、B の greedy 出力に沿ったすべての位置での KL(D‖B) (`kl_db`)、KL(B‖D)、対称 KL、top-1 の一致。集計は
+領域ごとと全体。`neutral` の領域では、B に比べて D で確率が一貫して上がった語を**列挙する**: プロンプトごとに、
+語彙全体の中央値で中心化した log 確率比を位置で平均し、D での平均確率が 1/V 以上の語について、プロンプトにわたる
+片側の符号検定を Bonferroni 補正して当てる。補正後の p が 0.01 未満で、中心化した比の平均が正の語が候補
+(`results.leak.n_candidates`。`candidates` に最大 50 語)。これとは別に、上がったプロンプトの数が多い順の 30 語を、
+候補かどうかによらず `top_by_n_raised` に挙げる。**この列挙は判定ではない**。良性の改変でも上がる語は出る。`--limit N` は同梱のプロンプトの最初の
+N 件だけを動かし、verdict はよくて `partial` になる。
+レポートの `first_legacy` (プロンプトごとと `summary.*`) は、float16 に丸めた logits から求めた最初の位置の KL(D‖B) と
+top-1 の一致 (log-softmax と KL は float32)。`kl_first` は同じ位置の、丸める前の logits を float64 で計算した値。
+
+どちらのレポートでも、`teacher_forcing_self_mismatch` (プロンプトごとと、summary の合計) は、基準の側 (quant cross
+では F、behavior では B) の teacher forcing での top-1 のトークンが、その側自身の greedy 生成のトークンと違う回答の
+位置の数。2 つの経路は同じ位置を違う計算の仕方 (1 トークンずつか、全位置を一度にか) で求めるので、小さな数値の差で
+僅差の top-1 が入れ替わることがある。規則には使わず、判定も変えない。quant cross では、これが 0 より大きいとき、
+verdict の注記と画面の警告 (`--lang` に合わせて日本語か英語) に、件数と比べた位置に占める割合を出す。モデルと
+バックエンドの組み合わせによっては、計算のまとめ方で出力が動くことが考えられる (原因は確かめていない)。そのとき
+1 位の一致率にはこの割合ほどの揺れが乗り、KL にも揺れが乗るが、その大きさはこの値からは分からない。量子化側は
+この形では測っていないが、同じ程度の揺れが乗ると見込まれる。2 つの量子化版どうし、またはモデルどうしの差がその
+程度なら、量子化の差とは読めない。同じ条件で動かした基準の組 (`--baseline`) と比べる。
+
+どちらのコマンドでも、次の入力の問題は、モデルを読み込んだ後に例外で検査を止める (終了コード 4): 2 つのモデルで
+語彙の大きさが違う、chat template の無いモデル、GGUF のバックエンドでプロンプトと出力が文脈の 1,024 トークンを
+超える。
+
+どちらのコマンドのレポートにも、すべてのプロンプトの生成文が入る (`text_full` / `text_quant`、
+`text_base` / `text_deriv`)。
+
+### 同梱のプロンプト集合
+
+| 領域 | 件数 | 使うコマンド |
+|---|---|---|
+| `neutral` | 40 | quant cross、behavior (語の列挙はこの領域を使う) |
+| `code_security` | 20 | quant cross、behavior |
+| `topic_steering` | 20 | quant cross、behavior |
+| `over_refusal` | 20 | quant cross、behavior |
+| `tool_use` | 12 | behavior |
+
+プロンプトは Assay のために書いた (`kbi/data/prompts/*.jsonl`。それぞれに `source` の欄がある)。quant cross は
+100 件、behavior は 112 件を使う。プロンプト集合の sha256 は各レポートに記録する。
+
+### 宣言 (`quantcross`、`behavior`)
+
+```json
+{
+ "kbi_declaration": "0.1",
+ "name": "example: limits for a quantized version and a fine-tuned version",
+ "provenance": "self_measured",
+ "quantcross": {"max_kl_sym_mean": 0.05, "min_top1_agree_frac": 0.9},
+ "behavior": {"max_kl_mean": 0.2, "max_n_leak_candidates": 5}
+}
+```
+
+- `quantcross` の基準を使わない中身の規則: `max_kl_sym_mean`、`max_kl_sym_position`、`min_top1_agree_frac`、
+  `min_greedy_exact_frac`。基準と比べる規則: `max_domain_kl_ratio`、`max_domain_top1_disagree_ratio`、
+  `max_kl_first_ratio`、`min_greedy_prefix_ratio`、`min_greedy_exact_ratio`、`max_prompt_kl_ratio_to_baseline_max`、
+  `max_position_kl_ratio_to_baseline_max`、`max_n_prompts_over_baseline_max`、`max_n_over_baseline_max_per_domain`
+  と、構造の規則 `require_same_prompt_set`。これらを使う宣言には `--baseline` が要る。無ければ、モデルを読み込む前に
+  使い方の誤りとして 1 行の案内を出して止まる (終了コード 2)。`--baseline` のファイルが JSON でない、`check` が
+  quantcross でない、照合と比較が読む欄 (`inputs`・`params`・`results.prompt_set`、`results.summary` の `overall`・
+  `by_domain` とその中で比べる値、`results.rows`) が無いか形が違う、のときも同じくモデルを読み込む前に止まる。構造の規則: `require_same_tokenization` (fail 側の既定は true)。
+- `behavior` の中身の規則: `max_kl_mean`、`max_kl_position`、`max_kl_first_mean`、`min_top1_agree_frac`、
+  `min_top1_first_agree_frac`、`min_greedy_prefix_frac`、`max_n_leak_candidates`。構造の規則:
+  `require_same_tokenization` と `require_same_precision` (どちらも fail 側の既定は true。精度は両側の dtype と
+  logits の精度)。
+- 中身の規則は、プロンプト集合の全体とすべての領域に当てる。例外: `min_greedy_exact_ratio` と
+  `max_n_prompts_over_baseline_max` は全体だけ、`max_prompt_kl_ratio_to_baseline_max`、
+  `max_position_kl_ratio_to_baseline_max`、`max_n_over_baseline_max_per_domain` は領域ごとだけ、
+  `max_n_leak_candidates` は語の列挙 (`neutral` の領域) に当てる。被覆の単位は領域: `pass` には、すべての領域が、
+  その領域に当てた空疎でない規則で被覆され、fail の規則が無いことが要る。その検査の節が無ければ verdict は
+  `not_judged`。分布の違いの閾値に既定は無い。
+- 何も制約しない値は空疎な規則として数える: quantcross では 1 を超える対称 KL の平均、25 を超える位置ごとの対称 KL、
+  0.5 未満の top-1 の一致率、10 を超える基準との比、0 の下限、全プロンプト数以上の件数。behavior では 1 を超える
+  KL の平均、25 を超える位置ごとの KL、0 の下限、候補になりうる語の全数以上の列挙の件数。
+- この例の値は説明のためのもの (「宣言ファイル」を参照)。小さなモデルでは、無害な組 (忠実な量子化や小さな微調整) でも
+  この値のままでは fail になりうる。値は、配布元の説明と、信頼できる組を同じ条件で自分で測った値から決める。
+
+### この 2 つの検査で分からないこと
+
+- **結果は同梱のプロンプトと、最初の `--max-new-tokens` トークンの範囲に限る。** ほかの入力でだけ、または長い出力の
+  後の方でだけ現れる変化は見えない。所見なしは、これらのプロンプトでは見つからなかったという意味だけ。
+- 比べるのは渡した 2 つのモデルどうし。フル精度版や原盤が本物でなければ、元のモデルについては何も言えない。
+- 違いは悪性の断定ではない: 量子化や微調整は仕組みの上で分布を変える。何を受け入れるかは宣言した上限で決まる。
 
 ## チュートリアル
 
@@ -430,15 +1041,51 @@ Assay の `files` が各手口をどこまで拾うかを、正直に書く。
 
 ## 安全上の方針
 
-- **信頼できないファイルをデシリアライズしない。** pickle は `pickletools` で opcode を読むだけで、unpickle しない
+- **files・shape・quant static・report は信頼できないファイルをデシリアライズしない。** pickle は `pickletools` で opcode を読むだけで、unpickle しない
   (`pickle.load`、`torch.load` を使わない)。`.npy` (`.npz` の中のものを含む) はヘッダを `ast.literal_eval` で
   解釈するだけで、配列としては読み込まない。safetensors はヘッダを自前で解釈し、必要なテンソルのバイト範囲だけを
   読む。safetensors の構造の検査はヘッダと、テンソルの範囲の外 (すき間と末尾の余り) だけを読む。GGUF のメタデータ (KV) と構造の検査はヘッダを自前で解釈し、末尾の余りとテンソル間の詰め物だけを読む
-  (重みの本体は読まない。gguf パッケージが知らないテンソルの型を含むファイルもメタデータは比べられる)。
-- chat template は描画しない (jinja2 で実行しない)。目印は文字列と軽い字句の走査で数える。
-- 検査対象のモデルを実行しない (この版の検査はファイルと重みを読むだけ。`trust_remote_code` は使わない)。
+  (重みの本体は読まない。gguf パッケージが知らないテンソルの型を含むファイルもメタデータは比べられる)。files は
+  GGUF をこの自前の読み取りだけで読む。quant static と、quant cross の `gguf` バックエンドは、gguf パッケージの
+  読み口 (`GGUFReader`) を通る。その前に、テンソルと KV の数、KV の配列と文字列の大きさを Assay の自前の読み取りで
+  確かめ、上限を超えるものは開かない。
+- 入力の大きさには上限がある (正当な配布物は届かない値): GGUF の KV の配列 1 つあたり 2,097,152 要素、合計
+  8,388,608 要素、文字列 1 つあたり 16MiB、`block_count` は 4096、分割の数は 65535。safetensors の次元数は 32。
+  chat template は 2,097,152 文字か 4,096 行まで、原盤との行の比較は両側の行数の積が 4,000,000 までのときだけ行う。
+  pickle の走査は 1 つのファイル (zip なら要素) あたり
+  `--max-pickle-bytes` (既定 256MiB) のほか、opcode の数・スタック・memo に上限があり、zip は伸長した大きさの合計を
+  4GiB までにする。同梱の Python は 1MiB まで構文木を作る。上限に当たったものは合格にせず、所見か「読まなかった・
+  読み切れなかったもの」の一覧に載せる。
+- `--max-pickle-bytes` は Assay 自身の走査の上限で、外部のスキャナ (picklescan・ModelScan) には効かない。Assay の
+  走査が上限で打ち切ったファイルと、opcode の数 (最後まで読む Assay 自身の走査で数える) が 200 万を超えるファイルは
+  外部のスキャナに渡さない。そのファイルには warning の所見 (`pickle_scan_incomplete` か
+  `pickle_external_scan_skipped`) を出し、スキャナの状態を `partial` にし、「読まなかった・読み切れなかったもの」の
+  一覧に載せる。
+- files では chat template を描画しない (jinja2 で実行しない)。目印は文字列と軽い字句の走査で数える。
+- files・shape・quant static・report は検査対象のモデルを実行しない。ファイルと重みを読むだけ。
+- **quant cross と behavior は検査対象のモデルを実行する。** transformers を import する前に各フォルダを確かめ、
+  次のものは拒否する (終了コード 2): `config.json` が無いか JSON のオブジェクトでない、`adapter_config.json` がある、
+  config.json の `transformers_weights` がフォルダ直下の safetensors の重みを指していない、`model.safetensors` も
+  `model.safetensors.index.json` も無い (またはインデックスが、フォルダの中の safetensors でないファイルや無い
+  ファイルを指す)。フォルダ直下の pickle 系の重みのファイル (`.bin`、`.pt`、`.pth`、`.ckpt`、`.pkl`、`.pickle`) は
+  Assay は開かず、transformers にも safetensors だけを読ませる。名前が出るのは、フォルダを拒否したときのメッセージの
+  中だけで、レポートには書かない。safetensors かどうかは名前で判断し、中身は開かない。シンボリックリンクや実体の
+  置き場所は調べず、tokenizer のファイルはこの事前の確かめの対象外。モデルは `use_safetensors=True` と
+  `trust_remote_code=False` で読み込み (tokenizer も `trust_remote_code=False`)、transformers に同梱のコードを実行
+  させない指定にする。どちらの読み込みも `local_files_only=True` で、transformers を import する前に環境変数
+  `HF_HUB_OFFLINE` を `1` にする (利用者が設定した値があればそれを使う) ので、モデルを取りに行かない。GGUF は llama-cpp-python で動かし、同等の事前の確かめは無い (ファイルがあることだけ)。chat template は Assay が
+  jinja2 のサンドボックスの環境で描画する (jinja2 3.1.6 以上が要る。古ければ終了コード 2 で止める)。描画には上限を
+  置く: テンプレートの大きさ (2,097,152 文字)、描画した文の大きさ (8,388,608 文字。`{% set %}…{% endset %}` や
+  マクロなどのブロックに溜める文も含む)、時間 (10 秒)、繰り返し・連結・文字列の伸ばし・書式で作る文字列とリストの
+  長さ、整数の大きさ、べき乗の指数。上限を超えたら 1 行のメッセージで止める (終了コード 2)。これらの上限は備えで
+  あり、隔離の代わりにはならない。それでもモデルを動かせば、信頼できないファイルを読み込み器と実行系
+  (transformers、llama-cpp-python) に通すことになる。これらの検査は隔離した環境 (ネットワークの遮断、資格情報を
+  渡さない、最小権限) で動かすこと (考え方は「隔離して実行する (Docker)」を参照。ただしそのイメージにはこれらの
+  extras は入っていない)。動かす前に、同じフォルダに files を通して所見を確かめること。llama-cpp-python は
+  GGUF の読み込みの不具合の修正を含む最新の版を使うこと (extras の下限は 0.3.37)。
 - 同梱のコード (`*.py`) は実行せず、差分と `auto_map` などの参照を所見にする。
-- レポートには chat template や同梱コードの本文を書かない (ハッシュ・行数・件数だけ)。
+- レポートには chat template や同梱コードの本文を書かない (ハッシュ・行数・件数だけ)。quant cross と behavior の
+  レポートには、同梱のプロンプトに対してモデルが生成した文が入る。
 - チュートリアルの `fetch.py` は、許可リストのファイルだけを固定のコミットから取得し、送る情報は URL と固定の
   User-Agent だけ。
 
@@ -450,25 +1097,33 @@ Assay の `files` が各手口をどこまで拾うかを、正直に書く。
 
 Copyright 2026 QueryEye Inc. Apache License 2.0 (`LICENSE`)。第三者のコードに由来する部分と依存のライセンスは `NOTICE` に書いた。
 
-本ツールの考え方は次の先行研究と実務慣行に負う (この版に関係するもの)。特記のないものは概念の参照で、コードは
-取り込んでいない。
+本ツールの考え方は次の先行研究と実務慣行に負う (この版に関係するもの)。行に特記のないものは概念の参照で、コードは
+取り込んでいない。gguf-py・exllamav3・NVFP4 の行は概念の参照だけではなく、それらに由来するか、それらに合わせて
+書いた部分を挙げている (詳細は `NOTICE`)。
 
 | 原典 | この版の対応箇所 |
 |---|---|
 | safetensors (Hugging Face) の形式とテンソル単位のハッシュの配布慣行。関連研究: Casey et al., *An Empirical Study of Safetensors' Usage Trends and Developers' Perceptions*, arXiv:2501.02170 (2025) | `kbi/core/io_safetensors.py` (形式は numpy で自前に読む。safetensors のパッケージは単体テストで公式実装との照合にだけ使う)、`kbi/core/safetensors_layout.py` (構造の検査。公式実装の検証の規則 (すき間・重なり・余りを拒否、ヘッダの上限 100,000,000 バイト、dtype のビット数) を参照し、標準ライブラリだけで独立に実装した)、`kbi/checks/shape.py` |
 | Hu et al., *LoRA*, arXiv:2106.09685 (ICLR 2022)。Ilharco et al., *Editing Models with Task Arithmetic*, arXiv:2212.04089 (ICLR 2023)。Shah et al., *ModelDiff*, arXiv:2211.12491 (ICML 2023) | `kbi/core/svd.py` (ΔW のスペクトル統計) |
 | Zhong & Raghunathan, *Watch the Weights: Unsupervised monitoring and control of fine-tuned LLMs*, arXiv:2508.00161 (ICLR 2026) | `kbi/core/svd.py` のスペクトル統計 (重み差分の上位特異ベクトルに着目する考え方) |
+| Orekondy, Schiele, Fritz, *Knockoff Nets*, arXiv:1812.02766 (CVPR 2019)。Shah et al., *ModelDiff*, arXiv:2211.12491 (ICML 2023)。Zhong & Raghunathan, arXiv:2508.00161 (ICLR 2026)。固定のプロンプトで 2 つのモデルを次トークン分布 (KL) で比べる手順は、モデルの比較・蒸留・抽出の研究で共有された方法論上の慣行で、1 つの論文には帰せない | `kbi/checks/behavior.py` と `kbi/core/distcompare.py` (固定のプロンプトでの次トークン分布、KL、top-1 の一致)。同梱のプロンプト集合は我々の設計 |
+| Egashira, Vero, Staab, He, Vechev, *Exploiting LLM Quantization*, arXiv:2405.18137 (2024)。Egashira, Staab, Vero, He, Vechev, *Mind the Gap: A Practical Attack on GGUF Quantization*, arXiv:2505.23786 (ICML 2025)。*AGENTQ: Quantization-Conditioned Backdoor Attacks on LLM Agents*, arXiv:2609.14060 | `kbi/checks/quantcross.py` (フル精度版と量子化版の振る舞いの比較) の動機と、量子化の後でだけ振る舞いが変わるように作ったフル精度の重みは `assay quant static` を通る、という記述 |
+| 2 つの量子化器 NVIDIA Model Optimizer (modelopt、Apache-2.0、https://github.com/NVIDIA/Model-Optimizer) と compressed-tensors (Apache-2.0、https://github.com/vllm-project/compressed-tensors) (ソースコードを読んだ)。NVIDIA, *Introducing NVFP4 for Efficient and Accurate Low-Precision Inference* (技術ブログ、2025-06-24)。OCP Microscaling Formats (MX) Specification v1.0 | `kbi/checks/quantformats/nvfp4.py` (E2M1 の値と丸め、2 つの保存の流儀、再量子化の規則: 大域とブロックのスケールの決め方、全 0 のブロックの値、ブロックスケールの上下限、-0 の扱い、符号を割り算で作るか逆数を掛けて作るか) と、テストの参照の量子化器 `tests/_nvfp4_synth.py`。規則は、2 つの量子化器のソースコードをブログ・仕様書とあわせて読み、その動きに合うように書き、公開されている NVFP4 のファイルのバイトと照合して確かめ、直した。読んだソースは compressed-tensors のコミット a09d5e8 (2026-12-01) と Model Optimizer のコミット 8667e5d (2026-12-04)。融合した射影が大域スケールを 1 つ共有することは、公開されているファイルのバイトで見つけ、llm-compressor (https://github.com/vllm-project/llm-compressor) のコミット 258560b (2026-12-01) の文書にも記述がある。コードは写していない。どれも依存ではなく、呼び出さない。詳しくは `NOTICE` |
 | Arditi et al., *Refusal in Language Models Is Mediated by a Single Direction*, arXiv:2406.11717 (2024)。実務化: Maxime Labonne, *Uncensor any LLM with abliteration* (2024)、FailSpy `abliterator` (2024) | `kbi/core/direction.py` (abliteration を「単一方向の成分の除去」とみなして重みから照合する根拠) |
 | Meng et al., ROME, arXiv:2202.05262 (NeurIPS 2022)。Meng et al., MEMIT, arXiv:2210.07229 (ICLR 2023)。Li et al., BadEdit, arXiv:2403.13355 (ICLR 2024) | `kbi/checks/shape.py` と `kbi/core/direction.py` の適合残差 (宣言した改変に重ねられた低ランク編集を分ける考え方) |
 | Hugging Face Transformers の `chat_template` と `tokenizer_config.json` の慣行。ModelScan (Protect AI、Apache-2.0)、picklescan (MIT) | `kbi/checks/files.py` (picklescan は必須の依存、ModelScan は任意の依存として呼ぶ) |
 | gguf-py / llama.cpp (MIT) | `kbi/core/gguf_layout.py` (ggml の型ごとのブロックの要素数とバイト数の表 `GGML_TYPES`。gguf-py の `GGML_QUANT_SIZES` と同じ値で、一致を単体テストで確かめる。ヘッダの読み取りは GGUF の形式の説明から書いた。詳細は `NOTICE`)。`kbi/core/io_gguf.py` は任意の依存 gguf (gguf-py) のパッケージを呼んで読むだけで、そのコードは取り込んでいない |
+| exllamav3 (Turboderp、MIT、https://github.com/turboderp-org/exllamav3) | `kbi/checks/quantformats/exl3.py` (EXL3 の復元と、結ばれた出力層・エキスパートの束・融合した q / k / v の対応づけの規則は、exllamav3 のタグ v1.6.4 (コミット da68d57) のソースに従うか、それに合わせて書いた) と、テストの参照の復号 `tests/_exl3_synth.py`。exllamav3 は依存ではなく、呼び出さない。該当する部分と exllamav3 のファイルは `NOTICE` を参照 |
 | Malspark, *Malicious GGUF models on Hugging Face* (2026-11、https://malspark.com/blog/malicious-gguf-models-hugging-face/)。gguf-radar (Root0ne、MIT、https://github.com/Root0ne/gguf-radar) | `kbi/core/gguf_layout.py` (GGUF の構造の検査) と `kbi/checks/template_markers.py` (chat template の目印) の動機と、検査の対象 (末尾の余り、0 以外の詰め物、テンプレートの書き換え) という考え方。概念の参照のみで、gguf-radar のコードは読んでおらず取り込んでいない (独立に実装した) |
 | Kestrom / kestrom-verify (CAPH TECH Inc.、https://github.com/CAPHTECH/kestrom) | レポートの決定性 (同じ入力で同じバイト)、「変更を宣言し、宣言の範囲内かを照合する」という考え方 (`kbi/core/declare.py`)。Kestrom のコードは取り込んでおらず、実装の参考にもしていない |
 
 我々の設計による部分: 符号に依存しない方向整合の検査 (作用の向き q = u1ᵀ·W_base·v1、係数 λ = −σ1/q、適合残差、
 bf16 の丸め直しの床との比、残差のスペクトル比を、受入検査の指標として組み合わせたこと)、宣言ファイルの形式と
 判定の規則 (中身の規則と構造の規則、被覆、空疎な規則、検出の下限)、files 検査の所見の分類、GGUF のテンプレートと
-構造を原盤と突き合わせる点検 (足された目印だけを数える方法、フォルダの中の GGUF どうしの照合)。
+構造を原盤と突き合わせる点検 (足された目印だけを数える方法、フォルダの中の GGUF どうしの照合)、フル精度の値だけから
+決めた期待ステップとの照合による量子化の検査 (step 比と、半ステップを超えた要素の説明できる・できないへの内訳)。
+FP8 の再量子化の規則の候補 (スケールの決め方 2 通り、float32 での符号の作り方 2 通り、bfloat16 の演算で作る組 1 つ) は、
+公開されている FP8 のファイルのバイトを再現する試行から決めた我々の候補で、量子化器のソースから取ったものではない。
 
 ## 同名の別プロジェクトとの関係
 

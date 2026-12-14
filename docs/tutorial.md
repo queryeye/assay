@@ -29,7 +29,7 @@ within a few minutes on CPU only.
 `tokenizer.json`, `tokenizer_config.json`, `special_tokens_map.json`, `vocab.json`, `merges.txt`, `README.md`).
 It does not fetch `training_args.bin` (pickle) or the ONNX files in the repository. The weights are checked against the
 sha256 returned by the API, and the fetch manifest `FETCH_MANIFEST.json` is written. Only the URL and a fixed User-Agent
-(`kbi-tutorial-fetch`) are sent.
+(`assay-tutorial-fetch`) are sent.
 
 ## 1. Setup
 
@@ -47,7 +47,9 @@ ASSAY="assay --lang en" bash examples/tutorial/run_all.sh ./assay-tutorial    # 
 ```
 
 `run_all.sh` takes the `assay` command from the environment variable `ASSAY`, so `ASSAY="assay --lang en"` gives English
-output (without it, the output is in Japanese, the default).
+output (without it, the output is in Japanese, the default). The helper scripts under `examples/tutorial/` print in
+English whatever the language; the note they append to the derivative's README.md and the text in the declarations they
+write are also in English.
 
 The rest explains one step at a time. Let `W=./assay-tutorial`. The commands below use `--lang en`, which makes the screen
 output and the text of the merged report English (the default is Japanese; the checks, the exit codes and the files /
@@ -129,7 +131,7 @@ assay --lang en shape $W/base $W/deriv_rank1 --decl $W/decl_nochange.json -o $W/
 
 | Declaration | verdict | Exit code | How to read it |
 |---|---|---|---|
-| None | `not_judged` | 3 (undetermined) | Statistics are reported (1 changed tensor, rank99 1, top1_energy 0.99895, rel_norm 0.0500), but there is no declaration to decide pass or fail. Assay has no built-in thresholds |
+| None | `not_judged` | 3 (undetermined) | Statistics are reported (1 changed tensor, rank99 1, top1_energy 0.99895, rel_norm 0.0500), but there is no declaration, so the verdict is not judged |
 | `decl_rank1.json` | `pass` | 0 (no findings) | The declared structure (module, layer, count) and content (rank99 ≤ 1, top1_energy ≥ 0.99) were met |
 | `decl_nochange.json` | `fail` | 1 (findings) | `changed.scope_declared` (a fail-side default) was violated. There is 1 changed tensor that is not in the declaration |
 
@@ -146,8 +148,8 @@ Also read the two notes attached to `pass`.
 - An `independent` provenance is self-reported, and Assay has not verified it. `pass` only shows that "the measured
   values are within the declaration".
 
-`--vectors-out V.npz` writes the singular vectors of the changed tensors to an npz file (this version contains no check
-that reads them).
+`--vectors-out V.npz` writes the singular vectors of the changed tensors to an npz file for your own analysis; no
+Assay command reads this file.
 
 ## 6. assay report (merging into a decision record)
 
@@ -163,16 +165,19 @@ assay --lang en report $W/out/files_template.json -o $W/out/report_template.json
 > `--require files shape`). Without it, an overall "no findings to investigate" **covers only the checks that were run**.
 > If some checks were not run, a bold warning appears right below the overall result in the Markdown.
 
-- `report_rank1`: overall **no findings to investigate (0)**. Reports from both files and shape are present, so "checks
-  not run" is "none". However, there are areas that the checks in this version do not cover (README, "Out of scope for
-  this version"). This overall result covers only files and shape, and is not a guarantee of safety.
+- `report_rank1`: overall **no findings to investigate (0)**. Reports from files and shape are present; quantstatic,
+  quantcross and behavior are listed under "checks not run" (quantstatic and quantcross with the note that they apply
+  only when inspecting a quantized version), and a bold warning appears right below the overall result in the Markdown.
+  There are also things that no command checks (README, "Not checked by Assay"). This overall result covers only files
+  and shape, and is not a guarantee of safety.
 - `report_rank1_req`: with `--require files shape`, the required checks are all present, so the overall result stays 0.
   The Markdown gets the line "Checks named as required: files, shape".
 - `report_req_missing`: only the files report is passed, with `--require files shape`. There is no report for shape,
   which is named as required, so the overall result is **undetermined (3)** (reason: "required checks are missing:
   shape"). shape is also listed under "checks not run", and a bold warning appears right below the
   overall result in the Markdown.
-- `report_template`: overall **findings to investigate (1)** (a warning from files). shape is "not run".
+- `report_template`: overall **findings to investigate (1)** (a warning from files). shape and the other checks are "not
+  run".
 - The output is JSON in `kbi.report_merge/0.4` and Markdown (the `-o` name with its extension changed to `.md`). The
   same input gives the same bytes (regardless of the order of the inputs).
 - The Markdown has the section "How to read findings (only the findings in this record)". Most severe level first, it
@@ -235,27 +240,24 @@ assay --lang en files --no-base $W/deriv_sttail        -o $W/out/files_nobase_st
   Legitimate distributions have no reason to ship a file that cannot be read, so trailing bytes are a warning even when
   they are all zeros.
 
-## 8. Measurements (2026-11-28)
+## 8. Exit codes and running time
 
-`run_all.sh` was run from start to finish. The exit codes were the same on both machines.
+`run_all.sh` runs everything from start to finish. The exit codes do not depend on the machine. Running times are
+rough guides for a recent CPU (no GPU is used).
 
-| Step | Exit code | 6-core CPU (i5-9400) | CPU with 16 logical processors (i5-14400) |
-|---|---|---|---|
-| fetch | 0 | Depends on the connection (from a few seconds to over ten minutes that day) | Same |
-| make_derivatives | 0 | 1.5 s | 0.7 s |
-| files (template / rank1) | 1 / 0 | 0.4 s each | 0.3 s each |
-| shape (no declaration / declaration / nochange) | 3 / 0 / 1 | 5–6 s each (peak memory about 90MB) | 4–5 s each |
-| report (4 kinds) | 0 / 0 / 3 / 1 | 0.2 s each | 0.2 s each |
-| Synthetic GGUF (7., creation + 6 steps) | 0 / 1 / 1 / 1 / 3 / 1 / 3 | 0.1–0.15 s each | 0.1–0.15 s each |
+| Step | Exit code | Running time |
+|---|---|---|
+| fetch | 0 | Depends on the connection (from a few seconds to several minutes) |
+| make_derivatives | 0 | A few seconds or less |
+| files (template / rank1) | 1 / 0 | Under a second each |
+| shape (no declaration / declaration / nochange) | 3 / 0 / 1 | A few seconds or less each (peak memory about 100MB) |
+| report (4 kinds) | 0 / 0 / 3 / 1 | Under a second each |
+| safetensors trailing bytes (7.1, creation + 2 steps) | 0 / 1 / 1 | Under a second each |
+| Synthetic GGUF (7., creation + 6 steps) | 0 / 1 / 1 / 1 / 3 / 1 / 3 | Under a second each |
 
-- Environment: Python 3.12.3, numpy 2.5.5, picklescan 1.0.5 (torch and transformers not installed). ModelScan 0.8.8
-  (`[scan]`) was also installed on the second machine. On both machines, reports for the same input were byte-identical
-  when run again in the same environment.
-- Section 7 was run with gguf 0.19.0. The reports (JSON) of section 7 were byte-identical across the two machines.
-- The safetensors example in 7.1 is not included in the measurements above (the same steps were run on a small synthetic
-  folder, and the exit codes were confirmed to be as shown above).
-- Byte-identical reports assume running again in the same environment (different versions of numpy or picklescan can
-  change the recorded versions or the last digits of small singular values).
+- Section 7 (except 7.1) runs only when the gguf package is installed (`pip install '.[gguf]'`).
+- Reports for the same input are byte-identical when run again in the same environment (different versions of numpy
+  or picklescan can change the recorded versions or the last digits of small singular values).
 
 ## 9. What this tutorial does and does not show
 
@@ -274,8 +276,7 @@ What it does not show:
 - **Whether malicious modifications can be found.** The derivatives made here are harmless, and this is not an
   evaluation of Assay's detection ability. How things work on a small model does not carry over directly to larger
   models.
-- Areas not checked in this version, such as comparing next-token distributions, internal states, mechanisms that make a
-  model act differently only on particular inputs, and matching quantized versions (README, "Out of scope for this
-  version").
+- What the checks of quantized versions and of model behaviour (quant static, quant cross, behavior) show; this
+  tutorial does not run them. Nor what no command checks (README, "Not checked by Assay").
 - Whether the declared values are "strict enough not to miss a modification". Assay only checks whether things are
-  within the declaration, and has no built-in thresholds.
+  within the declaration, and, apart from the fail-side defaults, has no built-in thresholds on the measured values.

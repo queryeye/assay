@@ -120,7 +120,7 @@ def test_round_to_bf16_matches_reference():
 
 
 def test_spectral_ratio_clean_abliteration_near_one():
-    """(i) abliteration 型の更新だけなら、残差のスペクトル比は 1 前後。"""
+    """abliteration 型の更新だけなら、残差のスペクトル比は 1 前後。"""
     W, rng = _base(256, 1024, seed=11)
     r = _unit(rng, W.shape[0])
     _, d = _run(W, _abliterate(W, r, 1.5))
@@ -132,7 +132,7 @@ def test_spectral_ratio_clean_abliteration_near_one():
 
 
 def test_spectral_ratio_catches_small_rank1_edit():
-    """(ii) フロベニウス比をほとんど動かさない小さな rank-1 編集: floor_ratio < 1.05 のまま、
+    """フロベニウス比をほとんど動かさない小さな rank-1 編集: floor_ratio < 1.05 のまま、
     スペクトル比は明確に上がる。"""
     W, rng = _base(256, 1024, seed=12)
     r = _unit(rng, W.shape[0])
@@ -148,7 +148,7 @@ def test_spectral_ratio_catches_small_rank1_edit():
 
 
 def test_no_declaration_large_rank99_stays_k1_and_finite():
-    """(iii) 宣言なし (K = 1)・rank99 が大きい入力 (ΔW が丸め誤差並みの広帯域成分を含む) でも、
+    """宣言なし (K = 1)・rank99 が大きい入力 (ΔW が丸め誤差並みの広帯域成分を含む) でも、
     雑音成分に λ を当てないので発散しない。"""
     W, rng = _base(256, 1024, seed=13)
     r = _unit(rng, W.shape[0])
@@ -182,9 +182,9 @@ def test_no_declaration_large_rank99_stays_k1_and_finite():
 def test_row_norm_preserving_variant():
     """行ノルム保存型の除去: 素の射影モデルでは床を超えるが、rownorm モデルなら床に収まる。"""
     W, rng = _base(256, 1024, seed=7)
-    # 実物 (wangzhang) と同様に、少数の行だけ行ノルムが大きく変わる方向 (尖った r) にする
+    # 行ノルム保存型の除去として、少数の行だけ行ノルムが大きく変わる方向 (尖った r) にする
     r = 0.05 * rng.standard_normal(W.shape[0])
-    r[:3] += [0.3, -0.2, 0.15]                 # 行ノルムの変化は最大 5% 程度 (実物 wangzhang は 3%)
+    r[:3] += [0.3, -0.2, 0.15]                 # 行ノルムの変化は最大 5% 程度
     r /= np.linalg.norm(r)
     W64 = W.astype(np.float64)
     P = W64 - 1.5 * np.outer(r, r @ W64)
