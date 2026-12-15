@@ -304,7 +304,94 @@ def _progress(quiet: bool):
     return p
 
 
+# --------------------------------------------------------------------------- 止められた実行・完走の後始末 (共通)
+
+def _old_report(out: str) -> str | None:
+    """実行を始める前から ``-o`` にあるファイル (前の実行のレポート。止められたときに取り違えないよう知らせる)。"""
+    return out if os.path.exists(out) else None
+
+
+def _deferred_note(received, lang: str, sub: str) -> None:
+    """レポートの書き出しの間に受けて保留したシグナルがあれば 1 行 (レポートは書き終えている)。"""
+    if received:
+        print(_tr(lang, f"kbi {sub}: レポートの書き出しの間に {received} を受けたが、書き終えてから終えた (レポートは完走の結果)",
+                  f"kbi {sub}: {received} arrived while the report was being written; it was written in full first "
+                  "(the report is a complete result)"), file=sys.stderr)
+
+
+def _cleanup_note(left, lang: str, sub: str) -> None:
+    """完走の後に消せなかった途中経過のファイルがあれば、警告を 1 行ずつ (レポートは完走の結果のまま)。"""
+    if left:
+        for p, why in left:
+            print(_tr(lang, f"kbi {sub}: 警告: 途中経過のファイル {screen(p)} を消せなかった ({screen(why)})。"
+                            "レポートは完走の結果で、このファイルは不要",
+                      f"kbi {sub}: warning: could not remove the progress file {screen(p)} ({screen(why)}); the "
+                      "report is a complete result and this file is not needed"), file=sys.stderr)
+
+
+def _run_stopped(log, e: BaseException, lang: str, sub: str, tensors: bool, workers: int = 1,
+                 extra: dict | None = None, out: str = "", old_report: str | None = None,
+                 done_text: tuple | None = None) -> None:
+    """止められた・途中で失敗したときに、未完の部分レポートを書いて画面に出す。Ctrl-C・SIGTERM なら終了コード 4 で
+    終える (主の ``main`` の KeyboardInterrupt の扱い)。``--workers`` が 2 以上で止められたときは、走っている
+    ワーカーを待たずに終える (部分レポートを書いた後)。done_text: 「どこまで済んだか」の文 (日, 英) を差し替える
+    (既定はテンソル・プロンプトを測った数)。"""
+    from .core import partial
+    by = partial.stopped_by(e)
+    try:
+        path = log.finish_stopped(by, extra)
+    except Exception as w:                      # noqa: BLE001 - 部分レポートを書けなくても、元の止まり方を優先する
+        print(_tr(lang, f"kbi {sub}: 部分レポートを書けなかった: {screen(w)} (途中経過は {screen(log.jsonl)})",
+                  f"kbi {sub}: could not write the partial report: {screen(w)} (progress so far is in "
+                  f"{screen(log.jsonl)})"),
+              file=sys.stderr)
+        return
+    n, tot = len(log.items), log.n_total
+    unit_ja, unit_en = ("テンソル", "tensors") if tensors else ("プロンプト", "prompts")
+    cnt = "本" if tensors else "件"
+    tot_ja = f"{tot} {cnt}中 " if tot is not None else ""
+    tot_en = f" of {tot}" if tot is not None else ""
+    if done_text is not None:
+        print(_tr(lang, f"kbi {sub}: 未完 ({by} で止まった)。{done_text[0]}までを部分レポート {screen(path)} に書いた。"
+                        f"判定は無く (verdict なし)、残りは確かめていない。完走の結果ではない。"
+                        f"レポート ({screen(out)}) は書いていない",
+                  f"kbi {sub}: INCOMPLETE (stopped by {by}). The partial report {screen(path)} has {done_text[1]}. "
+                  f"It has no verdict, the rest was not checked, and it is not a complete result. The report "
+                  f"({screen(out)}) was not written"),
+              file=sys.stderr)
+    else:
+        print(_tr(lang, f"kbi {sub}: 未完 ({by} で止まった)。{unit_ja} {tot_ja}{n} {cnt}を測ったところまでを部分レポート "
+                        f"{screen(path)} に書いた。判定は無く (verdict なし)、残りは確かめていない。完走の結果ではない。"
+                        f"レポート ({screen(out)}) は書いていない",
+                  f"kbi {sub}: INCOMPLETE (stopped by {by}). The partial report {screen(path)} has the {n}{tot_en} "
+                  f"{unit_en} measured so far. It has no verdict, the rest was not checked, and it is not a complete "
+                  f"result. The report ({screen(out)}) was not written"),
+              file=sys.stderr)
+    if old_report and os.path.exists(old_report):
+        print(_tr(lang, f"kbi {sub}: {screen(old_report)} は前の実行のレポートで、今回の結果ではない",
+                  f"kbi {sub}: {screen(old_report)} is the report of an earlier run, not the result of this run"),
+              file=sys.stderr)
+    if isinstance(e, KeyboardInterrupt) and workers > 1:
+        # 走っているワーカーのスレッドは止められず、終わるまで処理が残る。部分レポートは書いたので、ここで終える
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(EXIT_ERROR)
+
+
 # --------------------------------------------------------------------------- サブコマンド
+
+# files の画面の 1 行: 重みの値は比べていない (-q では出さない。レポートの results.claim_limits と同じ中身)
+FILES_WEIGHTS_LINE = ("重みの値は比べていない (files は重みのテンソルを読まない)。「重みは同じ」「違いはテンプレートとコードだけ」は"
+                      "このレポートからは言えない。重みは shape / quant static で比べる")
+FILES_WEIGHTS_LINE_EN = ("Weight values were not compared (files does not read weight tensors). This report cannot show "
+                         "that the weights are the same or that the only differences are in templates and code. "
+                         "Compare weights with shape / quant static")
+FILES_WEIGHTS_HASHED_LINE = ("重みは、ファイル全体の sha256 だけを比べた (--hash-weights。results.presence)。テンソルの値は"
+                             "読んでいない。違いのあるファイルの中身は shape / quant static で比べる")
+FILES_WEIGHTS_HASHED_LINE_EN = ("Weights were compared only by the sha256 of whole files (--hash-weights; "
+                                "results.presence). Tensor values were not read. Compare the contents of files that "
+                                "differ with shape / quant static")
+
 
 def cmd_files(a, argv) -> int:
     from .checks import files as fc
@@ -356,32 +443,159 @@ def cmd_files(a, argv) -> int:
         lines.append(reporting._external_scanners_md(
             {"enabled": (rep.get("params") or {}).get("external_scanners"),
              **{t: (ext.get(t) or {}).get("status") for t in reporting.EXTERNAL_SCANNERS}}, lang).replace("**", ""))
+    if not a.quiet:                           # 重みの値は比べていない (レポートの results.claim_limits と同じ中身)
+        hashed = ((rep["results"].get("claim_limits") or {}).get("weight_files_sha256") or {}).get("compared")
+        lines.append((FILES_WEIGHTS_HASHED_LINE_EN if hashed else FILES_WEIGHTS_LINE_EN) if lang == "en" else
+                     (FILES_WEIGHTS_HASHED_LINE if hashed else FILES_WEIGHTS_LINE))
     lines += _guide_hints(rep, a.quiet, lang)
     return _summary("files", a.out, rep, lines, lang)
 
 
 def cmd_shape(a, argv) -> int:
     from .checks import shape as sh
+    from .core import partial
     lang = getattr(a, "lang", DEFAULT_LANG)
     _exists(a.base, "原盤", "dir", lang)
     _exists(a.deriv, "派生", "dir", lang)
     if a.method == "torch":
         _need("shape --method torch", ["torch"], lang)
+    if a.max_tensor_elements is not None and a.max_tensor_elements < 1:
+        raise UsageError(_tr(lang, f"--max-tensor-elements は 1 以上の整数: {a.max_tensor_elements}",
+                             f"--max-tensor-elements must be a positive integer: {a.max_tensor_elements}"))
     decl = _decl(a.decl, lang)
     t0 = time.monotonic()
     prog = _progress(a.quiet)
-    rep = sh.run_shape(a.base, a.deriv, declaration=decl, method=a.method, device=a.device,
-                       fit_components=a.fit_components, workers=a.workers, adapter=a.adapter,
-                       only=a.only or None, vectors_out=a.vectors_out,
-                       progress=(lambda s: prog(s)) if prog else None)
-    _write(a.out, rep, _runinfo(t0, argv, declaration_path=os.path.abspath(a.decl) if a.decl else None,
-                                vectors_out=os.path.abspath(a.vectors_out) if a.vectors_out else None))
-    r = rep["results"]
-    lines = [_tr(lang, f"変更テンソル: {len(r.get('changed') or [])} 件", f"Changed tensors: {len(r.get('changed') or [])}")]
+    old_rep = _old_report(a.out)
+    # 途中経過のファイル: 1 行目が見出し、sha256 の照合が終わったら数え上げの結果と変更のあるテンソルの名前 (record)、
+    # そのあと解析した行を 1 行ずつ。OS に止められても、そこまでの行は残る
+    log = partial.ProgressLog(a.out, "shape", "row", header={"inputs": {"base": a.base, "deriv": a.deriv}})
+    log.set("stage", "hashing")
+    done = {"tensors": 0, "total": None}
+
+    def on_diff(diff):
+        log.record("diff", {"counts": diff["counts"], "keyset": diff["keyset"],
+                            "changed_tensors": diff["changed_tensors"],
+                            "note": "counted by the sha256 of the bytes of every tensor present on both sides; this "
+                                    "count is complete even if the analysis of the changed tensors below is not"})
+        log.set("stage", "analysis")
+
+    def on_row(i, n, row):
+        done["tensors"], done["total"] = i, n
+        log.set("n_changed_tensors_reached", i)
+        log.set("n_changed_tensors_to_analyze", n)
+        log.add(row)
+
+    sg = partial.SigtermAsInterrupt()
+    try:
+        with sg:
+            rep = sh.run_shape(a.base, a.deriv, declaration=decl, method=a.method, device=a.device,
+                               fit_components=a.fit_components, workers=a.workers, adapter=a.adapter,
+                               only=a.only or None, vectors_out=a.vectors_out,
+                               progress=(lambda s: prog(s)) if prog else None,
+                               max_tensor_elements=a.max_tensor_elements, memory_guard=not a.no_memory_guard,
+                               on_diff=on_diff, on_row=on_row, progress_lang=lang)
+            with partial.DeferSignals() as dz:  # 書き出しと後始末は、シグナルで途中で切らない
+                _write(a.out, rep, _runinfo(t0, argv, declaration_path=os.path.abspath(a.decl) if a.decl else None,
+                                            vectors_out=os.path.abspath(a.vectors_out) if a.vectors_out else None))
+                left = log.finish_ok()          # 消せなかった途中経過のファイル (警告だけ。完走は変わらない)
+    except BaseException as e:                  # SIGTERM・Ctrl-C・検査の途中の例外: 未完の部分レポートを書いて終える
+        if not log.items and not log.records and not isinstance(e, KeyboardInterrupt):
+            log.finish_ok()                     # 数え上げより前の失敗 (入力の誤りなど) は部分レポートを残さない
+        else:
+            hashing = log.state.get("stage") == "hashing"
+            c = (log.records.get("diff") or {}).get("counts")
+            if c is None:
+                txt = ("sha256 の照合の途中 (数え上げは終わっていない)", "nothing yet: it stopped while hashing, "
+                       "before the count of changed tensors was complete")
+            else:
+                tot = done["total"] if done["total"] is not None else "?"
+                txt = (f"sha256 の数え上げ (変更のあるテンソル {c['changed']:,} / 共通 {c['common']:,} 本) と、変更のある"
+                       f"テンソル {tot} 本のうち {done['tensors']:,} 本目に着いたところ ({len(log.items):,} 行)",
+                       f"the sha256 count ({c['changed']:,} tensors differ of {c['common']:,} common) and the "
+                       f"analysis up to changed tensor {done['tensors']:,} of {tot} ({len(log.items):,} row(s))")
+            _run_stopped(log, e, lang, "shape", tensors=True, workers=a.workers if hashing else 1, out=a.out,
+                         old_report=old_rep, done_text=txt)
+        raise
+    finally:
+        sg.restore()                            # 部分レポートを書き終えるまで、続くシグナルは無視していた
+    _deferred_note(dz.received, lang, "shape")
+    _cleanup_note(left, lang, "shape")
+    lines = shape_lines(rep, lang)
     if a.vectors_out:
         lines.append(f"{(TEXTS_EN if lang == 'en' else TEXTS)['shape.vectors_line']}: {a.vectors_out}")
     lines += _guide_hints(rep, a.quiet, lang)
-    return _summary("shape", a.out, rep, lines, lang)
+    return _summary("shape", a.out, rep, lines, lang, skip_notes=sh.skipped_verdict_notes(
+        rep["results"].get("rows") or (), ((rep.get("params") or {}).get("max_tensor_elements") or {}).get("limit")))
+
+
+def shape_lines(rep: dict, lang: str = DEFAULT_LANG) -> list:
+    """shape の画面にだけ足す行 (レポートの JSON は変えない。判定・終了コードも変えない)。
+
+    - 変更テンソルの数え上げ (sha256): 変更あり / 共通、変更なし、片方だけ。
+    - 値を解析した変更テンソルと、解析していない変更テンソル (理由ごとの本数)。
+    - メモリの見張り・上限で飛ばしたテンソル (あるときだけ)。
+    """
+    r = rep.get("results") or {}
+    n_changed = len(r.get("changed") or [])
+    c = (r.get("diff") or {}).get("counts") or {}
+    lines = [_tr(lang, f"変更テンソル: {n_changed} 件", f"Changed tensors: {n_changed}")]
+    if c:
+        lines[0] += _tr(lang, f" (共通 {c.get('common', 0):,} 本のうち。変更なし {c.get('unchanged', 0):,}、原盤だけ "
+                              f"{c.get('only_in_base', 0):,}、派生だけ {c.get('only_in_deriv', 0):,}。バイトの sha256 の比べ)",
+                        f" (of {c.get('common', 0):,} common; unchanged {c.get('unchanged', 0):,}; only in base "
+                        f"{c.get('only_in_base', 0):,}; only in derivative {c.get('only_in_deriv', 0):,}; compared by "
+                        "the sha256 of the bytes)")
+    va = (r.get("claim_limits") or {}).get("values_analyzed")
+    if va and va.get("n_changed_tensors"):
+        by = va.get("not_analyzed_by_reason") or {}
+        why = ", ".join(f"{k} {v:,}" for k, v in by.items())
+        if va.get("n_changed_tensors_not_analyzed"):
+            lines.append(_tr(lang, f"値を解析した変更テンソル: {va['n_changed_tensors_analyzed']:,} 本 / 解析していない: "
+                                   f"{va['n_changed_tensors_not_analyzed']:,} 本 ({why})。解析していないテンソルは"
+                                   "「違いがある」ことだけが分かっている",
+                             f"Changed tensors whose values were analyzed: {va['n_changed_tensors_analyzed']:,}; not "
+                             f"analyzed: {va['n_changed_tensors_not_analyzed']:,} ({why}). For a tensor that was not "
+                             "analyzed, only the fact that it differs is known"))
+        else:
+            lines.append(_tr(lang, f"値を解析した変更テンソル: {va['n_changed_tensors_analyzed']:,} 本 (変更テンソルの全部)",
+                             f"Changed tensors whose values were analyzed: {va['n_changed_tensors_analyzed']:,} (all "
+                             "of the changed tensors)"))
+    sk = r.get("skipped_too_large")
+    if sk and sk.get("n_tensors"):              # --max-tensor-elements で飛ばしたテンソル (あるときだけ)
+        names = [screen(t["tensor"]) for t in sk.get("tensors") or ()][:3]    # 画面に出すテンソル名は無害化する
+        more = sk["n_tensors"] - len(names)
+        nm_ja = "、".join(names) + (f" ほか {more} 本" if more > 0 else "")
+        nm_en = ", ".join(names) + (f" and {more} more" if more > 0 else "")
+        lines.append(_tr(lang, f"飛ばしたテンソル: {sk['n_tensors']} 本 (要素数の合計 {sk['n_elements']:,}、"
+                               f"--max-tensor-elements {sk['limit']:,} を超えた。{nm_ja})。読んでおらず、解析していない。"
+                               "解析できなかった変更に数えるので pass にはならない (results.skipped_too_large)",
+                         f"skipped tensors: {sk['n_tensors']} ({sk['n_elements']:,} elements in all, above "
+                         f"--max-tensor-elements {sk['limit']:,}; {nm_en}). They were not read and not analyzed, and "
+                         "count as unanalyzed changes, so the run is never a pass (results.skipped_too_large)"))
+    skm = r.get("skipped_memory")
+    if skm and skm.get("n_tensors"):            # メモリの見張りで飛ばしたテンソル (あるときだけ)
+        ts = list(skm.get("tensors") or ())[:3]
+        more = skm["n_tensors"] - len(ts)
+        nm_ja = "、".join(f"{screen(t['tensor'])} (見積もり {t['estimated_bytes'] / 1e9:.1f} GB)" for t in ts) + \
+            (f" ほか {more} 本" if more > 0 else "")
+        nm_en = ", ".join(f"{screen(t['tensor'])} (estimated {t['estimated_bytes'] / 1e9:.1f} GB)" for t in ts) + \
+            (f" and {more} more" if more > 0 else "")
+        b = ts[0]["budget_bytes"] / 1e9 if ts else 0.0
+        lines.append(_tr(lang, f"メモリで飛ばしたテンソル: {skm['n_tensors']} 本 (要素数の合計 {skm['n_elements']:,}。"
+                               f"{nm_ja}。使えるメモリから決めた枠 {b:.1f} GB に収まらないと見積もった)。読んでおらず、"
+                               "解析していない。解析できなかった変更に数えるので pass にはならない (results.skipped_memory)。"
+                               "空きの多い機械で流すか、--max-tensor-elements で上限を自分で決める",
+                         f"tensors skipped for memory: {skm['n_tensors']} ({skm['n_elements']:,} elements in all; "
+                         f"{nm_en}; estimated not to fit the budget of {b:.1f} GB set from the available memory). They "
+                         "were not read and not analyzed, and count as unanalyzed changes, so the run is never a pass "
+                         "(results.skipped_memory). Run on a machine with more free memory, or set a limit yourself "
+                         "with --max-tensor-elements"))
+    if (rep.get("_runinfo") or {}).get("memory_guard_not_applied"):     # 本体には無い (runinfo にだけ書く)
+        lines.append(_tr(lang, "メモリの見張りは働かなかった: この機械では使えるメモリを読めなかった。大きなテンソルで"
+                               "メモリが足りなくなるなら --max-tensor-elements で上限を決める",
+                         "the memory guard did not work: the available memory could not be read on this machine; if "
+                         "large tensors run out of memory, set a limit with --max-tensor-elements"))
+    return lines
 
 
 def cmd_report(a, argv) -> int:
@@ -410,6 +624,10 @@ def cmd_report(a, argv) -> int:
     _say("  実施していない検査: " + (", ".join(x["check"] for x in nr) if nr else "なし"))
     if nr and not a.require:
         _say("  注意: この総合は実施した検査の範囲に限る。受入の判断には --require で必要な検査を指定する")
+    w = merged["results"].get("weights_comparison")
+    if w:                                     # 重みを比べたか (まとめの results.weights_comparison と同じ中身)
+        _say("  重みの比較: " + {reporting.WEIGHTS_COMPARED: "した", reporting.WEIGHTS_FILE_HASH:
+                                 "ファイル全体の sha256 だけ"}.get(w["status"], "していない") + f"。{w['statement']}")
     for r in ov.get("reasons") or []:
         _say(f"  理由: {r}")
     _say(f"  判定資料: {a.out} / {md}")
@@ -434,6 +652,11 @@ def _report_screen_en(a, merged: dict, md: str) -> int:
     if nr and not a.require:
         _say("  Note: this overall result covers only the checks that were run. For an acceptance decision, name the "
               "required checks with --require")
+    w = merged["results"].get("weights_comparison")
+    if w:
+        _say("  Weight comparison: " + {reporting.WEIGHTS_COMPARED: "done", reporting.WEIGHTS_FILE_HASH:
+                                        "whole-file sha256 only"}.get(w["status"], "not done")
+             + f". {w['statement']}")
     for r in ov.get("reasons") or []:
         _say(f"  Reason: {r}")
     _say(f"  Decision record: {a.out} / {md}")
@@ -534,6 +757,24 @@ def _setup_shape(p) -> None:
     p.add_argument("--only", nargs="*", help=_h("解析するテンソル名を限定 (部分実行 → partial)",
                                                 "limit the tensor names to analyze (partial run → partial)"))
     p.add_argument("--vectors-out", help=_h(TEXTS["shape.vectors_out"], TEXTS_EN["shape.vectors_out"]))
+    p.add_argument("--max-tensor-elements", type=int, metavar="N",
+                   help=_h("要素数が N を超える変更テンソルを読まずに飛ばす (メモリの上限のため)。指定すると、既定のメモリの"
+                           "見張りの代わりにこの上限だけを使う。飛ばしたテンソルは「変更あり」に数えるが解析しておらず、"
+                           "解析できなかった変更として扱う (宣言ありでは既定で fail、宣言なしでは判定なし。pass には"
+                           "ならない)",
+                           "skip changed tensors with more than N elements without reading them (to bound memory); "
+                           "when given, this limit is used instead of the default memory guard. Skipped tensors are "
+                           "counted as changed but not analyzed, and count as unanalyzed changes (fail by default "
+                           "with a declaration, not judged without one; never a pass)"))
+    p.add_argument("--no-memory-guard", action="store_true",
+                   help=_h("メモリの見張りを止める。既定 (--max-tensor-elements なし) では、変更テンソルを読む前に解析に"
+                           "要るメモリを要素数から見積もり、そのとき使えるメモリの 8 割に収まらないテンソルを読まずに"
+                           "飛ばす (飛ばしたテンソルは解析しておらず、画面とレポートに出し、pass にはならない)",
+                           "turn off the memory guard. By default (without --max-tensor-elements), the memory the "
+                           "analysis of a changed tensor needs is estimated from its number of elements before it is "
+                           "read, and a tensor that does not fit in 80%% of the memory available at that moment is "
+                           "skipped without reading it (skipped tensors are not analyzed, are shown on screen and in "
+                           "the report, and the run is never a pass)"))
     p.set_defaults(fn=cmd_shape)
 
 

@@ -151,70 +151,14 @@ def _quant_static(a, argv) -> int:
                     skip_notes=quant_static_restated_notes(rep))
 
 
-def _old_report(out: str) -> str | None:
-    """実行を始める前から ``-o`` にあるファイル (前の実行のレポート。止められたときに取り違えないよう知らせる)。"""
-    import os
-    return out if os.path.exists(out) else None
-
-
-def _deferred_note(received, lang: str, sub: str) -> None:
-    """レポートの書き出しの間に受けて保留したシグナルがあれば 1 行 (レポートは書き終えている)。"""
-    if received:
-        import sys
-        print(_tr(lang, f"kbi {sub}: レポートの書き出しの間に {received} を受けたが、書き終えてから終えた (レポートは完走の結果)",
-                  f"kbi {sub}: {received} arrived while the report was being written; it was written in full first "
-                  "(the report is a complete result)"), file=sys.stderr)
-
-
-def _cleanup_note(left, lang: str, sub: str) -> None:
-    """完走の後に消せなかった途中経過のファイルがあれば、警告を 1 行ずつ (レポートは完走の結果のまま)。"""
-    if left:
-        import sys
-        for p, why in left:
-            print(_tr(lang, f"kbi {sub}: 警告: 途中経過のファイル {screen(p)} を消せなかった ({screen(why)})。"
-                            "レポートは完走の結果で、このファイルは不要",
-                      f"kbi {sub}: warning: could not remove the progress file {screen(p)} ({screen(why)}); the "
-                      "report is a complete result and this file is not needed"), file=sys.stderr)
+# 止められたとき・完走の後始末の部品は kbi.cli にある (shape と共通。ここからも同じ名前で使える)
+_old_report, _deferred_note, _cleanup_note = cli._old_report, cli._deferred_note, cli._cleanup_note
 
 
 def _quant_stopped(log, e: BaseException, lang: str, sub: str, tensors: bool, workers: int = 1,
                    extra: dict | None = None, out: str = "", old_report: str | None = None) -> None:
-    """止められた・途中で失敗したときに、未完の部分レポートを書いて画面に出す。Ctrl-C・SIGTERM なら終了コード 4 で
-    終える (主の ``main`` の KeyboardInterrupt の扱い)。``--workers`` が 2 以上で止められたときは、走っている
-    ワーカーを待たずに終える (部分レポートを書いた後)。"""
-    import os
-    import sys
-    from .core import partial
-    by = partial.stopped_by(e)
-    try:
-        path = log.finish_stopped(by, extra)
-    except Exception as w:                      # noqa: BLE001 - 部分レポートを書けなくても、元の止まり方を優先する
-        print(_tr(lang, f"kbi {sub}: 部分レポートを書けなかった: {screen(w)} (途中経過は {screen(log.jsonl)})",
-                  f"kbi {sub}: could not write the partial report: {screen(w)} (progress so far is in "
-                  f"{screen(log.jsonl)})"),
-              file=sys.stderr)
-        return
-    n, tot = len(log.items), log.n_total
-    unit_ja, unit_en = ("テンソル", "tensors") if tensors else ("プロンプト", "prompts")
-    cnt = "本" if tensors else "件"
-    tot_ja = f"{tot} {cnt}中 " if tot is not None else ""
-    tot_en = f" of {tot}" if tot is not None else ""
-    print(_tr(lang, f"kbi {sub}: 未完 ({by} で止まった)。{unit_ja} {tot_ja}{n} {cnt}を測ったところまでを部分レポート "
-                    f"{screen(path)} に書いた。判定は無く (verdict なし)、残りは確かめていない。完走の結果ではない。"
-                    f"レポート ({screen(out)}) は書いていない",
-              f"kbi {sub}: INCOMPLETE (stopped by {by}). The partial report {screen(path)} has the {n}{tot_en} "
-              f"{unit_en} measured so far. It has no verdict, the rest was not checked, and it is not a complete "
-              f"result. The report ({screen(out)}) was not written"),
-          file=sys.stderr)
-    if old_report and os.path.exists(old_report):
-        print(_tr(lang, f"kbi {sub}: {screen(old_report)} は前の実行のレポートで、今回の結果ではない",
-                  f"kbi {sub}: {screen(old_report)} is the report of an earlier run, not the result of this run"),
-              file=sys.stderr)
-    if isinstance(e, KeyboardInterrupt) and workers > 1:
-        # 走っているワーカーのスレッドは止められず、終わるまで処理が残る。部分レポートは書いたので、ここで終える
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(cli.EXIT_ERROR)
+    """止められた・途中で失敗したときに、未完の部分レポートを書いて画面に出す (``kbi.cli._run_stopped``)。"""
+    cli._run_stopped(log, e, lang, sub, tensors=tensors, workers=workers, extra=extra, out=out, old_report=old_report)
 
 
 def _names_zero_text(e, lang: str) -> tuple:

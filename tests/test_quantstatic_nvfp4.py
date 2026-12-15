@@ -714,7 +714,9 @@ def test_fp8_only_input_keeps_full_side_scales_unmatched(tmp_path):
     assert res["counts"]["unmatched_full"] == 2
     assert res["mapping"]["unmatched_full"]["examples"] == ["l0.weight_scale_inv", "l1.weight_scale_inv"]
     assert "allow_unmatched=false" in _failed(res)
-    assert {r["kind"] for r in res["rows"]} == {"fp8"}
+    # フル精度側が FP8 の符号 (それ自体量子化済み) なので、符号を値として測らず理由つきの未対応にする (0.2.1)
+    assert {r["kind"] for r in res["rows"]} == {"unsupported"}
+    assert all(r["full_side_quantized"] and "itself quantized" in r["reason"] for r in res["rows"])
 
 
 def test_fp8_config_names_like_nvfp4_globals_keep_fp8_handling(tmp_path):

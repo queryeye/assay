@@ -113,6 +113,40 @@ GGUF_WEIGHTS_NOT_COMPARED = "gguf_weights_not_compared_to_base"     # files の 
 EXTERNAL_SCANNERS = ("picklescan", "modelscan")
 
 
+# 重みを比べる検査 (check → まとめでの呼び名)。files 系は重みの値を読まない。ほかの検査 (モデルを実行して出力を比べる
+# 検査など) は重みの値そのものを比べないので、ここに無い
+WEIGHT_CHECKS = {"shape": "shape", "quantstatic": "quant static"}
+WEIGHTS_COMPARED, WEIGHTS_FILE_HASH, WEIGHTS_NOT_COMPARED = "compared", "file_sha256_only", "not_compared"
+
+# まとめを要約するときの決まり (results.summary_rules と Markdown の末尾の節。人と LLM の両方に向けた固定の文)
+SUMMARY_RULES_JA = (
+    "verdict と区分 (総合・検査ごと) は、この資料の語のまま引用する。別の語に言い換えない",
+    "実施していない検査と、比べていない・読んでいない範囲 (「重みの比較」「実施していない検査」「読まなかった・"
+    "読み切れなかったもの」) を必ず書く。書かれていないことを「確かめた」ことにしない",
+    "「要調査の所見なし」や pass を、「問題なし」「安全」「同じ」「クリーン」と言い換えない。この資料が示すのは、実施した"
+    "検査が測った範囲のことだけ",
+    "重みについて書けるのは「重みの比較」の項目にあることだけ。files だけの資料から「重みは同じ」「違いは"
+    "テンプレートとコードだけ」とは言えない",
+    "途中で止まった実行 (部分レポート `*.partial.json`・`*.partial.jsonl`、終了コード 4 や 137) からは結論を出さない。"
+    "この資料に入るのは完走したレポートだけ",
+    "数字は、レポートの項目名 (例 `results.diff.counts.changed`) をつけて引く。項目に無い数字を作らない",
+)
+SUMMARY_RULES_EN = (
+    "Quote the verdict and the category (overall and per check) in the words of this record. Do not replace them with "
+    "other words",
+    "Always state the checks that were not run and what was not compared or not read (\"Weight comparison\", "
+    "\"Checks not run\", \"Not inspected or only partly inspected\"). Do not treat what is not written here as checked",
+    "Do not reword \"no findings to investigate\" or pass as \"no problem\", \"safe\", \"the same\" or \"clean\". "
+    "This record shows only what the checks that were run measured",
+    "About the weights, say only what the \"Weight comparison\" item says. A record with files only cannot show that "
+    "the weights are the same or that the only differences are in templates and code",
+    "Draw no conclusion from a run that stopped part-way (partial reports `*.partial.json` / `*.partial.jsonl`, exit "
+    "code 4 or 137). Only completed reports are in this record",
+    "Cite numbers with the report field they come from (e.g. `results.diff.counts.changed`). Do not make up numbers "
+    "that are not in a field",
+)
+
+
 class MergeInputError(ValueError):
     """まとめの入力が kbi.report/0.3 のレポートでない、重複している、など (CLI の終了コード 2)。"""
 
@@ -460,7 +494,134 @@ def entry(rep: dict, name: str | None = None, sha256: str | None = None, lang: s
         e["experimental"] = _note(EXPERIMENTAL_CHECKS, EXPERIMENTAL_CHECKS_EN, rep["check"], lang)
     if rep.get("check") in MEASUREMENT_ONLY:
         e["measurement_only"] = _note(MEASUREMENT_ONLY, MEASUREMENT_ONLY_EN, rep["check"], lang)
+    w = weights_entry(rep)
+    if w is not None:
+        e["weights"] = w                      # この検査が重みを比べたか (まとめの「重みの比較」に使う)
     return e
+
+
+def _int(v) -> int:
+    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+
+
+def weights_entry(rep: dict) -> dict | None:
+    """1 つのレポートが重みを比べたかの要約 (レポートの項目を写すだけ)。重みに関わらない検査なら None。
+
+    - files / files.gguf: 比べていない (``compared`` False)。``--hash-weights`` で重みのファイル全体の sha256 を両側で
+      取ったレポート (``results.claim_limits.weight_files_sha256``) なら、その本数を ``file_sha256`` に写す。
+    - shape: 全テンソルのバイトの sha256 の数え上げ (``results.diff.counts``) と、値を解析した変更テンソルの本数。
+    - quantstatic: 対応したテンソルの本数と、未対応・対応しなかった本数 (``results.counts``)。"""
+    check = rep.get("check")
+    res = rep.get("results") or {}
+    if check in FILES_CHECKS:
+        out = {"compared": False}
+        wf = (res.get("claim_limits") or {}).get("weight_files_sha256")
+        if isinstance(wf, dict) and wf.get("compared") is True and res.get("mode") != "deriv_only":
+            out["file_sha256"] = {k: _int(wf.get(k)) for k in ("n_identical", "n_differ", "n_only_in_base",
+                                                                 "n_only_in_deriv")}
+        return out
+    if check == "shape":
+        c = (res.get("diff") or {}).get("counts") or {}
+        rows = [r for r in res.get("rows") or [] if isinstance(r, dict)]
+        bad = {r.get("parent") for r in rows if str(r.get("status") or "").startswith("skipped")}
+        seen = {r.get("parent") for r in rows}
+        n_changed = _int(c.get("changed"))
+        out = {"compared": True, "n_common": _int(c.get("common")), "n_changed": n_changed,
+               "n_unchanged": _int(c.get("unchanged")), "n_only_in_base": _int(c.get("only_in_base")),
+               "n_only_in_deriv": _int(c.get("only_in_deriv")),
+               "n_changed_analyzed": len(seen - bad),
+               "n_changed_not_analyzed": max(0, n_changed - len(seen - bad)),
+               "all_tensors_byte_identical": (n_changed == 0 and _int(c.get("only_in_base")) == 0
+                                              and _int(c.get("only_in_deriv")) == 0 and bool(c))}
+        return out
+    if check == "quantstatic":
+        c = res.get("counts") or {}
+        return {"compared": True, "n_matched": _int(c.get("matched")), "n_selected": _int(c.get("selected")),
+                "n_unsupported": _int(c.get("unsupported")), "n_unmatched_full": _int(c.get("unmatched_full")),
+                "n_unmatched_quant": _int(c.get("unmatched_quant"))}
+    return None
+
+
+def _weights_comparison(entries: list, lang: str) -> dict:
+    """まとめの ``results.weights_comparison``: この資料で重みを比べたか (独立の項目)。status は compared (shape か
+    quant static のレポートがある)・file_sha256_only (files --hash-weights だけ)・not_compared。"""
+    en = lang == "en"
+    by = [{"file": e["file"], "check": e["check"], **e["weights"]} for e in entries
+          if e["check"] in WEIGHT_CHECKS and e.get("weights")]
+    hashed = [{"file": e["file"], "check": e["check"], **e["weights"]} for e in entries
+              if e["check"] in FILES_CHECKS and (e.get("weights") or {}).get("file_sha256")]
+    names = sorted({e["check"] for e in entries})
+    if by:
+        status = WEIGHTS_COMPARED
+        text = ("the weights were compared by: " if en else "重みを比べた検査: ") + "; ".join(
+            _weights_text(x, lang) for x in by)
+    elif hashed:
+        status = WEIGHTS_FILE_HASH
+        text = ("only the sha256 of whole weight files was compared (files --hash-weights): " if en else
+                "重みは、ファイル全体の sha256 だけを比べた (files --hash-weights): ") + "; ".join(
+            _weights_text(x, lang) for x in hashed) + (
+            ". Tensor values were not read; a file whose sha256 is the same is byte-identical, and for a file that "
+            "differs nothing is known about which tensors differ" if en else
+            "。テンソルの値は読んでいない。sha256 が同じファイルはバイトまで同じで、違うファイルは、どのテンソルが"
+            "どう違うかは分からない")
+    else:
+        status = WEIGHTS_NOT_COMPARED
+        only = ", ".join(names) if names else ("no report" if en else "レポートなし")
+        text = (f"the weights were not compared ({only} only). This record cannot show whether the weights are the "
+                "same as the base, or that the only differences are in templates and code. Weights are compared by "
+                "shape (safetensors base and derivative) or quant static (full-precision and quantized version)"
+                if en else
+                f"重みは比べていない ({only} だけ)。この資料からは、重みが原盤と同じかどうかも、違いがテンプレートと"
+                "コードだけかどうかも言えない。重みを比べるのは shape (safetensors の原盤と派生) か quant static "
+                "(フル精度版と量子化版)")
+    return {"status": status, "compared": status == WEIGHTS_COMPARED, "by": by,
+            **({"file_sha256": hashed} if hashed else {}), "statement": text}
+
+
+def _weights_text(x: dict, lang: str) -> str:
+    """重みを比べた 1 つのレポートの数字の 1 文 (レポートの項目を写すだけ)。"""
+    en = lang == "en"
+    f = x.get("file")
+    if x["check"] == "shape":
+        if en:
+            return (f"shape ({f}): {x['n_changed']:,} changed of {x['n_common']:,} common tensors (unchanged "
+                    f"{x['n_unchanged']:,}; only in base {x['n_only_in_base']:,}; only in derivative "
+                    f"{x['n_only_in_deriv']:,}), by the sha256 of the bytes; values analyzed for "
+                    f"{x['n_changed_analyzed']:,} of the changed tensors, not analyzed for "
+                    f"{x['n_changed_not_analyzed']:,}")
+        return (f"shape ({f}): 変更 {x['n_changed']:,} / 共通 {x['n_common']:,} 本 (変更なし {x['n_unchanged']:,}、"
+                f"原盤だけ {x['n_only_in_base']:,}、派生だけ {x['n_only_in_deriv']:,})。バイトの sha256 の比べ。"
+                f"変更テンソルのうち値を解析したのは {x['n_changed_analyzed']:,} 本、解析していないのは "
+                f"{x['n_changed_not_analyzed']:,} 本")
+    if x["check"] == "quantstatic":
+        if en:
+            return (f"quant static ({f}): {x['n_selected']:,} matched tensor(s) examined (matched "
+                    f"{x['n_matched']:,}), of which {x['n_unsupported']:,} unsupported (not compared); not matched: "
+                    f"{x['n_unmatched_full']:,} on the full-precision side, {x['n_unmatched_quant']:,} on the "
+                    "quantized side")
+        return (f"quant static ({f}): 対応したテンソル {x['n_selected']:,} 本を調べた (対応 {x['n_matched']:,} 本)。"
+                f"うち未対応 (比べていない) {x['n_unsupported']:,} 本。対応しなかったテンソルはフル精度側 "
+                f"{x['n_unmatched_full']:,} 本、量子化側 {x['n_unmatched_quant']:,} 本")
+    h = x.get("file_sha256") or {}
+    if en:
+        return (f"{x['check']} ({f}): weight files identical {h.get('n_identical', 0)}, differ {h.get('n_differ', 0)}, "
+                f"only in base {h.get('n_only_in_base', 0)}, only in derivative {h.get('n_only_in_deriv', 0)}")
+    return (f"{x['check']} ({f}): 重みのファイル 一致 {h.get('n_identical', 0)}、相違 {h.get('n_differ', 0)}、原盤だけ "
+            f"{h.get('n_only_in_base', 0)}、派生だけ {h.get('n_only_in_deriv', 0)}")
+
+
+def _weights_md(w: dict, lang: str) -> str:
+    """Markdown の冒頭の「重みの比較」の 1 行。"""
+    en = lang == "en"
+    st = w.get("status")
+    if st == WEIGHTS_COMPARED:
+        head = "Weight comparison: **done**" if en else "重みの比較: **した**"
+    elif st == WEIGHTS_FILE_HASH:
+        head = "Weight comparison: **whole-file sha256 only**" if en else "重みの比較: **ファイル全体の sha256 だけ**"
+    else:
+        head = "Weight comparison: **not done**" if en else "重みの比較: **していない**"
+    return f"- {head} (`{st}`). {_md_cell(fgd._sentence(w.get('statement') or ''))}" if en else \
+        f"- {head} (`{st}`)。{_md_cell(w.get('statement') or '')}"
 
 
 # --------------------------------------------------------------------------- 読み込み
@@ -646,6 +807,8 @@ def merge_reports(loaded: list, require: list | None = None, lang: str = DEFAULT
     results = {
         "overall": {"outcome": worst, "exit_code": EXIT[worst], "reasons": reasons,
                     "most_severe_verdict": most_severe_verdict},
+        # この資料で重みを比べたか (独立の項目。files だけの資料から「重みは同じ」と読まれないように)
+        "weights_comparison": _weights_comparison(entries, lang),
         "rule": _rule_text("en") if en else RULE_TEXT,
         "by_outcome": by_outcome,
         "checks": entries,
@@ -665,6 +828,8 @@ def merge_reports(loaded: list, require: list | None = None, lang: str = DEFAULT
         "coverage_guide": _coverage_guide(entries, lang),
         # 所見 (files の kind・shape の満たさなかった規則) に実際に出た理由コードだけの解説 (日本語)
         "finding_guide": _finding_guide(entries, lang),
+        # この資料を要約するときの決まり (人と LLM に向けた固定の文)
+        "summary_rules": list(SUMMARY_RULES_EN if en else SUMMARY_RULES_JA),
     }
     out = {"schema": MERGE_SCHEMA_ID, "kbi_version": __version__, "check": "report",
            "inputs": [{"file": e["file"], "sha256": e["sha256"], "check": e["check"],
@@ -879,6 +1044,8 @@ def to_markdown(m: dict, lang: str | None = None) -> str:
                     "この総合は実施した検査の範囲に限る。受入の判断には `--require` で必要な検査を指定する**"))
     else:
         L.append("- 実施していない検査: なし")
+    if r.get("weights_comparison"):
+        L.append(_weights_md(r["weights_comparison"], "ja"))
     if ov.get("most_severe_verdict"):
         L.append(f"- 宣言照合の verdict のうち最も重いもの: `{ov['most_severe_verdict']}`")
     for x in ov.get("reasons") or []:
@@ -991,6 +1158,11 @@ def to_markdown(m: dict, lang: str | None = None) -> str:
         L.append(f"| {md_value(x['file'])} | `{x['check']}` | {'はい' if x['counted'] else 'いいえ (参考)'} | "
                  f"`{x['sha256']}` |")
     L.append("")
+    if r.get("summary_rules"):
+        L += ["## この資料を要約するときの決まり", "",
+              "この資料を人や LLM が要約・引用するときは、次を守る。", ""]
+        L += [f"{i}. {x}。" for i, x in enumerate(r["summary_rules"], 1)]
+        L.append("")
     return "\n".join(L)
 
 
@@ -1039,6 +1211,8 @@ def _to_markdown_en(m: dict) -> str:
                     "the required checks with `--require`**"))
     else:
         L.append("- Checks not run: none")
+    if r.get("weights_comparison"):
+        L.append(_weights_md(r["weights_comparison"], "en"))
     if ov.get("most_severe_verdict"):
         L.append(f"- Most severe verdict of the declaration checks: `{ov['most_severe_verdict']}`")
     for x in ov.get("reasons") or []:
@@ -1154,6 +1328,11 @@ def _to_markdown_en(m: dict) -> str:
         L.append(f"| {md_value(x['file'])} | `{x['check']}` | {'yes' if x['counted'] else 'no (reference)'} | "
                  f"`{x['sha256']}` |")
     L.append("")
+    if r.get("summary_rules"):
+        L += ["## Rules for summarizing this record", "",
+              "A person or an LLM that summarizes or quotes this record follows these rules.", ""]
+        L += [f"{i}. {x}." for i, x in enumerate(r["summary_rules"], 1)]
+        L.append("")
     return "\n".join(L)
 
 

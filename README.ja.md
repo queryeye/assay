@@ -9,6 +9,9 @@ Assay は、派生した LLM の重み (微調整版、abliteration などの編
 - 配布名は `queryeye-assay`、コマンドは `assay` (旧名 `kbi` も同じ入口として残している)。
 - Python のパッケージ名は `kbi`、レポートの形式名は `kbi.report/0.3` / `kbi.report_merge/0.4` (開発時の名前のまま)。
 - 版ごとの変更は [CHANGELOG.md](CHANGELOG.md) (英語のみ。日本語版は無い) にある。
+- Assay を実行する・レポートを要約する LLM エージェント向け: [AGENTS.md](AGENTS.md) (英語) と
+  [docs/for-llm-agents.ja.md](docs/for-llm-agents.ja.md) (各コマンドが確かめること・確かめないこと、結論に要る
+  証拠、レポートの要約の仕方)。
 
 ## 何を確かめるか
 
@@ -261,7 +264,8 @@ assay --help        # assay <サブコマンド> --help で各引数
   何を飛ばすかはそのときの空きメモリで決まるので、実行ごとにレポートが変わりうる。何も飛ばさなければ、見張りの無い
   実行と同じレポートになる。
   runinfo にはホスト名と入力の絶対パスが入る。他人に渡す前に中身を確かめる。
-- `assay shape` の主な引数: `--decl` (宣言ファイル)、`--method numpy|torch`、`--fit-components K`、
+- `assay shape` の主な引数 (「`assay shape`: 比べるもの、メモリ、途中経過、止められた実行」の節):
+  `--max-tensor-elements N`、`--no-memory-guard`、`--decl` (宣言ファイル)、`--method numpy|torch`、`--fit-components K`、
   `--only NAME ...` (部分実行。verdict は `partial`)、`--vectors-out V.npz` (特異ベクトルの書き出し)。
 - `assay files` の主な引数: `--manifest` / `--no-manifest` (取得記録 `FETCH_MANIFEST.json`。記録に無いファイルは
   手元の付帯物として比較から外し、存在を warning にする)、`--hash-weights`、`--no-external` (外部スキャナを使わない。
@@ -276,6 +280,31 @@ assay --help        # assay <サブコマンド> --help で各引数
 
 > **受入の判断に `assay report` を使うときは、`--require` で必要な検査を必ず指定する。**
 > 指定しない場合の総合の「要調査の所見なし」は、実施した検査の範囲に限る。
+
+### レポートから言えないこと (`results.claim_limits`、「重みの比較」)
+
+レポートは、人と、それを要約する LLM エージェントが読む。要約がレポートの示す以上のことを言わないように、レポートは
+自分の限界を決まった項目に書く。
+
+- **`assay files` はテンソルの値を読まない。** レポートの `results.claim_limits` に `"weights_compared": false`、
+  `"weight_values_read": false`、`"behavior_checked": false`、言えないことの一覧 `cannot_conclude` (固定の英語の文。
+  たとえば「重みは原盤と同じ」「違いはテンプレート・設定・コードだけ」)、重みを比べるコマンドを書いた
+  `weights_are_compared_by` が入る。画面の要約にも同じことを 1 行出す (`-q` では出さない)。`--hash-weights` を
+  つけると、`weight_files_sha256` に、ファイル全体の sha256 が一致した・違った重みのファイルの本数が入る。これも
+  テンソルの比較ではない。
+- **`assay shape`** の `results.claim_limits` には、`"weights_compared": true`、`all_tensors_byte_identical`、
+  `enumeration` (数え上げは全テンソルのバイトの sha256)、`values_analyzed` (変更テンソルのうち値を解析した本数と、
+  していない本数 (理由ごと))、`"behavior_checked": false` が入る。
+- **まとめ** (`assay report`) は、冒頭に独立の項目 **重みの比較** (`results.weights_comparison`) を出す。`status` は
+  `not_compared` (たとえば files だけ)・`file_sha256_only`・`compared` のどれかで、`by` に shape・quant static の
+  レポートごとの数字 (変更 / 共通の本数と解析した本数、対応した本数と未対応の本数) が入る。実施していない検査の
+  一覧は従来どおり出る。
+- まとめの Markdown は、冒頭の部分の終わりに **この資料を要約するときの決まり** (`results.summary_rules`) を出す:
+  verdict と区分はそのまま引用する、実施していない検査・比べていない範囲を必ず書く、「要調査の所見なし」を
+  「問題なし」「安全」「同じ」「クリーン」と言い換えない、止まった実行から結論を出さない、数字は項目名をつけて引く。
+
+LLM エージェントに Assay の実行やレポートの要約をさせるときは、[AGENTS.md](AGENTS.md) (英語) と
+[docs/for-llm-agents.ja.md](docs/for-llm-agents.ja.md) を渡す。
 
 ### メモリの目安 (`assay files`)
 
@@ -297,6 +326,11 @@ assay --help        # assay <サブコマンド> --help で各引数
 | 2 | 使い方や環境の誤り | 引数の誤り、入力が無い、追加依存が無い、宣言ファイルの誤り、quant cross の `--baseline` のレポートの中身の誤り、transformers で読むモデルのフォルダに safetensors の重みが無いかアダプタがある (quant cross の `--backend hf`、behavior)。レポートは書かない |
 | 3 | 判定できない | verdict `not_judged` (宣言なし、中身の規則が 0 件、被覆の不足) / `partial` (`--names` や `--limit` などの部分実行)。files の原盤なしの点検 (`--no-base`) で danger・warning が 0 件 |
 | 4 | 検査の途中で想定外の失敗 | 例外 (メッセージを標準エラーに 1 行)。環境変数 `KBI_TRACEBACK=1` を付けると、トレースバックも標準エラーに出す。終了コードは 4 のまま |
+
+止められた (SIGTERM、Ctrl-C)、または途中で失敗した `assay shape`・`assay quant static`・`assay quant cross` の実行も
+終了コード 4 で終わり、レポートの代わりに部分レポート (`<-o の経路>.partial.json`) を書く。終了コード 4 と、終了コード
+137 (プロセスが止められた。多くはメモリ不足) は、**結果が無い**という意味。止まる前に画面やファイルに出たものから
+結論を出さない。
 
 この表の短い版が `assay --help` と、`files`・`shape`・`report`・`behavior`・`quant`・`quant static`・`quant cross` の
 ヘルプの末尾にも出る。
@@ -340,6 +374,65 @@ assay --help        # assay <サブコマンド> --help で各引数
   防ぐため。終了コード 2)。節の中の未知の項目も同じ。
 - `quantstatic`・`quantcross`・`behavior` では、その検査の節が無ければ `not_judged`。節があれば、書かなかった構造の
   規則には、下の各節に挙げる fail 側の既定を使う (レポートの `params.declaration_defaults` に記録する)。
+
+## `assay shape`: 比べるもの、メモリ、途中経過、止められた実行
+
+`assay shape BASE_DIR DERIV_DIR` は 2 段で動く。
+
+1. **数え上げ (全テンソル)。** 両側の全テンソルのバイトの sha256 を取って数える。`results.diff.counts` に `common`・
+   `changed`・`unchanged`・`only_in_base`・`only_in_deriv`、`results.diff.changed_tensors` に名前の一覧が入る。この段は
+   テンソルを小さなかたまりで読むので、テンソルの大きさによらずメモリをほとんど使わない。この版の知らない dtype を
+   含め、どの dtype も対象になる。終わった時点で数え上げを画面に 1 行出す (`変更のあるテンソル: N / 共通 M 本 …`)。
+2. **解析 (変更のあるテンソル)。** 変更のあるテンソルごとに値を読み、差分を解析する (`results.rows` に 1 本 1 行、
+   `status` つき)。この段の進捗の行は `変更のあるテンソルの解析 2/95999` の形で、分母は全テンソルではなく変更の
+   あるテンソルの本数。
+
+重みがバイトまで同じと言えるのは、`results.diff.counts.changed`・`only_in_base`・`only_in_deriv` が全部 0 のときだけ
+(そのとき `results.claim_limits.all_tensors_byte_identical` が `true`)。
+
+**数えたが解析していないテンソル。** 値を解析できなかった変更テンソルも「変更あり」に数えたままで、行に理由が入る。
+
+| `status` | 意味 |
+|---|---|
+| `skipped_dtype_or_shape` | shape が解析する浮動小数点の dtype でない (整数や、`F8_E4M3`・`F8_E8M0` のような量子化の符号)、両側で dtype か形が違う、またはこの版の知らない dtype (そのとき行に `reason` と `unknown_dtype`) |
+| `skipped_memory` | メモリの見張りが読まずに飛ばした (`reason` と、見積もりを入れた `skipped_memory`) |
+| `skipped_too_large` | 要素数が `--max-tensor-elements` を超える |
+
+宣言があれば、これらの行は規則 `changed.unanalyzed` を落とす (fail 側の既定)。飛ばしたテンソルのある実行が pass に
+なることはない。宣言が無ければ従来どおり `not_judged`。`results.claim_limits.values_analyzed` に、変更テンソルの
+うち解析した本数と、解析していない本数 (理由ごと) が入る。
+
+**知らない dtype。** この版の知らない dtype のテンソルがあっても、`assay shape` と `assay quant static` は止まら
+ない。バイトの sha256 を取って一致・変更に数え、値は読まず、そのことをレポートに書く (`inputs.base.unknown_dtype`・
+`inputs.deriv.unknown_dtype` にテンソルの一覧と、「バイト範囲 = 要素数 × 要素の大きさ」の検査ができなかった旨)。
+`F8_E8M0` (1 要素 1 バイト) は知っている dtype で、符号のまま扱い、値には直さない。
+
+**メモリの見張り (既定)。** 変更のあるテンソルを読む前に、解析に要るメモリを要素数から見積もり、その時点で使える
+メモリ (`MemAvailable` と cgroup の残りの小さい方) の 8 割と比べる。収まらないテンソルは読まない: status
+`skipped_memory`、画面と `results.skipped_memory` に出る。見積もりは numpy の経路で、何もしていないプロセスからの
+増分のピークを測り、約 2 割の余裕を足した値。
+
+| 経路 | 1 要素あたりのバイト数 | 実測 |
+|---|---|---|
+| 2 次元の行列 (`matrix`) | 96 | 約 81 (BF16 と F32、1,600 万〜3,400 万要素) |
+| エキスパートの束 (3 次元。エキスパート 1 枚ずつ解析する。`experts`) | 束全体に 16 + 1 枚に 96 | 束について約 13〜14 |
+| 1 次元ほか (要素の統計だけ。`elementwise`) | 40 | 約 32 |
+
+たとえば 1 億要素の 2 次元テンソルの見積もりは約 9.6 GB。`--no-memory-guard` で見張りを止める。
+`--max-tensor-elements N` は、要素数が N を超える変更テンソルを全部飛ばし (status `skipped_too_large`、
+`results.skipped_too_large`)、見張りの代わりに使われる。何も飛ばさなければ、見張りの無い実行と同じレポートになる。
+飛ばしたときは、何を飛ばすかがそのときの空きメモリで決まる。使えるメモリを読めない環境 (実際上 Linux 以外) では
+見張りは何もせず、そのことを画面と `<レポート名>.runinfo.json` に出す。見積もりは `--method numpy` のもので、
+`--method torch` を GPU で使うときも、見張りが見るのは主記憶だけ。
+
+**途中経過のファイルと、止められた実行。** `assay quant static` (下の「途中経過のファイルと、止められた実行」) と
+同じく、`assay shape` は実行中に `-o` の経路 + `.partial.jsonl` へ書き足す。**数え上げを先に書く**: sha256 の段が
+終わるとすぐ、解析の前に、`diff.counts` と変更のあるテンソルの名前を 1 行に書く。あとでプロセスがいきなり止め
+られても (たとえばメモリ不足で OS に止められたとき。終了コード 137) 残る。その後は、解析した行ごとに 1 行を足す。
+SIGTERM や Ctrl-C で止められたとき、または解析の途中で失敗したときは、`-o` の経路 + `.partial.json`
+(`"status": "incomplete"`、`"verdict": null`、数え上げ、済んだ行) を書いて終了コード 4 で終える。部分レポートは
+結果ではなく、`assay report` は受け付けない (終了コード 2)。数え上げより前の失敗 (読めない入力など) では、部分
+レポートを残さない。
 
 ## GGUF の点検 (2026-11 に報じられた手口との対応)
 

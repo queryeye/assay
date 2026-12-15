@@ -600,6 +600,9 @@ def strip_covers(rules: list) -> None:
 
 # --------------------------------------------------------------------------- shape の照合
 
+# shape の行の status のうち「解析できなかった変更」(changed.unanalyzed に数える)
+UNANALYZED_STATUSES = ("skipped_dtype_or_shape", "skipped_memory", "skipped_too_large")
+
 def _rule(name, checked, failures, declared, source="declared", kind=CONTENT, covers=None,
           restated=False, vacuous=None):
     r = {"rule": name, "declared": declared, "ok": not failures, "n_checked": checked,
@@ -803,9 +806,10 @@ def check(decl: dict | None, results: dict, partial: dict | None = None) -> dict
                    for m in sorted(ch["modules"]) if (L, m) not in have]
         rules.append(_rule("changed.all_layers_in_range",
                            (hi - lo + 1) * len(ch["modules"]), missing, True, kind=STRUCTURAL))
-    # dtype / 形の違いで解析できなかった変更 (未対応 dtype を含む) は既定で fail
+    # 解析できなかった変更は既定で fail: dtype / 形の違い (未対応 dtype・知らない dtype を含む)、メモリの見張りか
+    # 上限 (max_tensor_elements) で読まずに飛ばしたもの (UNANALYZED_STATUSES)
     skipped = [{"tensor": r["tensor"], "status": r.get("status")} for r in rows
-               if r.get("status") == "skipped_dtype_or_shape"]
+               if r.get("status") in UNANALYZED_STATUSES]
     allowed = ch.get("allow_unanalyzed", False) is True
     rules.append(_rule("changed.unanalyzed", len(rows), [] if allowed else skipped,
                        allowed, "declared" if allowed else "default", STRUCTURAL,

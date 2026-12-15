@@ -2,6 +2,60 @@
 
 This file is in English only.
 
+## 0.2.1 (2026-12-15)
+
+### Fixed
+
+- `assay shape` and `assay quant static` no longer stop when a safetensors file has a tensor whose dtype this
+  version does not know. Such a tensor is hashed and counted as identical or changed by the sha256 of its bytes, its
+  values are not read, and the report says so with a reason (`inputs.*.unknown_dtype`, and in the row). In shape it
+  is a changed tensor that was not analyzed (status `skipped_dtype_or_shape`, fail side with a declaration); in quant
+  static it is `unsupported` unless both sides have the same dtype and the same bytes. The check "byte range = number
+  of elements x element size" cannot be made for an unknown dtype, and the report records that.
+- `F8_E8M0` (one byte per element) is a known dtype. Its codes are kept as codes; they are not converted to values.
+  A folder containing it is no longer reported by `assay files` as having unreadable safetensors metadata.
+- `assay quant static`: when the tensor on the full-precision side is itself quantized (FP8 codes with a scale
+  tensor) and the quantized side is in another form, the row is now `unsupported` with a reason
+  (`full_side_quantized`) instead of numbers measured against the stored codes, which had no meaning. NVFP4 and EXL3
+  inputs keep their own handling.
+
+### Added
+
+- `assay shape` has a memory guard, on by default, in the same way as `assay quant static`: before reading a changed
+  tensor it estimates the memory the analysis needs, and a tensor that does not fit 80% of the memory available at
+  that moment is skipped without reading it (status `skipped_memory`, `results.skipped_memory`, listed on the
+  screen). Skipped tensors still count as changed, fail the rule `changed.unanalyzed` when there is a declaration,
+  and keep the run from being a pass. `--no-memory-guard` turns it off and `--max-tensor-elements N` replaces it
+  (status `skipped_too_large`). When nothing is skipped the rows and the verdict are the same as without the guard.
+- `assay shape` prints the sha256 counts on one line as soon as the hashing ends, and its progress lines now say what
+  is counted (`analyzing tensors that differ 2/95999`: the denominator is the number of changed tensors).
+- `assay shape` writes its progress to `<-o path>.partial.jsonl`. The counts and the names of the changed tensors
+  are written first, before any analysis, so they remain if the process is killed later. A run stopped with SIGTERM
+  or Ctrl-C, or failing during the analysis, writes `<-o path>.partial.json` (`"status": "incomplete"`,
+  `"verdict": null`) and exits with code 4.
+- Reports state what they cannot show. `assay files` reports have `results.claim_limits` (`"weights_compared": false`
+  and fixed sentences such as: this report cannot show that the weights are the same as the base), and the screen
+  summary says in one line that weight values were not compared (not with `-q`). `assay shape` reports have
+  `results.claim_limits` (the counts cover every tensor by sha256; how many changed tensors had their values
+  analyzed; behavior was not checked).
+- The merged report (`assay report`) has a separate item "Weight comparison" at its head
+  (`results.weights_comparison`: `not_compared`, `file_sha256_only` or `compared`, with the numbers of each shape or
+  quant static report), and "Rules for summarizing this record" (`results.summary_rules`) in the JSON and the
+  Markdown.
+- `AGENTS.md` and `docs/for-llm-agents.md` (English and Japanese): for LLM agents that run Assay or summarize its
+  reports. What each command checks and does not check, which evidence a conclusion needs, rules for running and
+  for summarizing, and a template for a summary.
+
+### Changed
+
+- Every `assay files` and `assay shape` report has the new `results.claim_limits` field and one more line in
+  `notes`, and every merged report has `results.weights_comparison`, `results.summary_rules`, a `weights` field per
+  check and the matching Markdown lines. Reports of the same input therefore differ in bytes from 0.2.0. Verdicts,
+  findings, counts and exit codes are unchanged, except for the fixes above. `assay quant static` reports change
+  only for inputs with an unknown dtype or a quantized full-precision side.
+- The explanation of `changed.unanalyzed` in `docs/findings.md` covers the new statuses.
+- Reports carry `kbi_version` `0.2.1`.
+
 ## 0.2.0 (2026-12-14)
 
 ### Added

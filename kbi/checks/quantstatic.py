@@ -97,6 +97,8 @@ from typing import Callable
 import numpy as np
 
 from ..core import declare, json_schema
+from ..core import io_safetensors as _io
+from ..core import memguard as _memguard
 from ..core import declare_sections
 from . import quantformats as qf
 # quantformats の名前をこのモジュールからも使えるように再公開する (テスト・再現スクリプト・呼び出し側が使う)
@@ -402,7 +404,7 @@ def _skipped_verdict_notes(rows: list, limit: int | None) -> list:
 # かった実行のレポートは、見張りの無い実行と同じバイト (見張りの記録は飛ばしたときと、使えるメモリを読めなかったとき
 # だけ足す)。見積もりは目安で、外れることがある (README の「メモリ」の節の値)。
 
-MEMORY_GUARD_FRACTION = 0.8
+MEMORY_GUARD_FRACTION = _memguard.GUARD_FRACTION
 # 1 要素あたりの見積もり (バイト)。README の測定の目安: スペクトル比を行列全体で計算する経路は約 110、部分ごとに
 # 計算する経路 (とスペクトル比を計算しない実行) は約 22、EXL3 は約 11〜16 の上の側
 MEMORY_BYTES_PER_ELEMENT = {"whole_spectral": 110, "other": 22, "exl3": 16}
@@ -423,54 +425,14 @@ MEMORY_SKIPPED_UNIT = "tensors skipped (memory guard)"     # allow_unsupported =
 
 
 def _cgroup_headroom() -> int | None:
-    """この処理の cgroup (v2) のメモリの残り (memory.max − (memory.current − 回収できるファイルのページ))。上限が無い・
-    読めないときは None。"""
-    try:
-        with open("/proc/self/cgroup", encoding="utf-8") as fh:
-            rel = next((ln.strip().split(":", 2)[2] for ln in fh if ln.startswith("0::")), None)
-        if rel is None:
-            return None
-        base = "/sys/fs/cgroup" + rel.rstrip("/")
-        with open(base + "/memory.max", encoding="utf-8") as fh:
-            mx = fh.read().strip()
-        if mx == "max":
-            return None
-        with open(base + "/memory.current", encoding="utf-8") as fh:
-            cur = int(fh.read().strip())
-        # ファイルのページ (写したモデルのファイルなど。active_file + inactive_file。tmpfs・共有メモリを含む "file" は
-        # 使わない) は回収できるので、使っている分から除く (MemAvailable と同じ考え)
-        try:
-            with open(base + "/memory.stat", encoding="utf-8") as fh:
-                stat = dict(ln.split()[:2] for ln in fh if ln.strip())
-            cur -= int(stat.get("active_file", 0)) + int(stat.get("inactive_file", 0))
-        except (OSError, ValueError):
-            pass
-        return max(0, int(mx) - max(0, cur))
-    except (OSError, ValueError, IndexError):
-        return None
+    """この処理の cgroup (v2) のメモリの残り (``kbi.core.memguard.cgroup_headroom``。shape と共通の部品)。"""
+    return _memguard.cgroup_headroom()
 
 
 def _available_memory_bytes() -> int | None:
-    """いま使えるメモリ (バイト): /proc/meminfo の MemAvailable (ファイルを写したページのうち回収できる分を含む) と、
-    cgroup の残りの小さい方。Linux 以外では sysconf の空きページ。読めなければ None (見張りは働かない)。"""
-    avail = None
-    try:
-        with open("/proc/meminfo", encoding="ascii") as fh:
-            for ln in fh:
-                if ln.startswith("MemAvailable:"):
-                    avail = int(ln.split()[1]) * 1024
-                    break
-    except (OSError, ValueError, IndexError):
-        avail = None
-    if avail is None:
-        try:
-            avail = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
-        except (AttributeError, ValueError, OSError):
-            avail = None
-    cg = _cgroup_headroom()
-    if cg is not None:
-        avail = cg if avail is None else min(avail, cg)
-    return avail
+    """いま使えるメモリ (バイト。``kbi.core.memguard.available_memory_bytes``。shape と共通の部品)。読めなければ None
+    (見張りは働かない)。"""
+    return _memguard.available_memory_bytes(_cgroup_headroom)
 
 
 def _memory_path(full: _Source, fn, kind: str, spectral: bool, spectral_max_elems: int) -> str:
@@ -559,6 +521,79 @@ def _memory_skipped_verdict_notes(rows: list) -> list:
             + "; results.skipped_memory); they were not checked, count as unsupported and are never a pass"]
 
 
+# --------------------------------------------------------------------------- 知らない dtype・量子化済みのフル精度側
+#
+# どちらも、当てはまる行があるときだけレポートに足す (当てはまらない入力のレポートは変わらない)。
+
+UNKNOWN_DTYPE_RULE = (
+    "a safetensors tensor whose dtype this version does not know is never read as values: when both sides have the "
+    "same unknown dtype and shape, their bytes are compared by sha256 (identical bytes count as an identical "
+    "unquantized tensor; different bytes make the row unsupported with a reason), and otherwise the row is unsupported "
+    "with a reason; an unsupported row counts in counts.unsupported and fails the default rule allow_unsupported = "
+    "false; for an unknown dtype the header check 'byte range = number of elements x element size' cannot be done "
+    "(inputs.*.unknown_dtype)")
+FULL_SIDE_QUANTIZED_RULE = (
+    "a tensor whose full-precision side is itself quantized (an FP8 or 8-bit integer weight with a scale tensor beside "
+    "it, or an F8_E8M0 tensor) is not measured as if its stored codes were full-precision values: its row is "
+    "unsupported with a reason and full_side_quantized, it counts in counts.unsupported and fails the default rule "
+    "allow_unsupported = false; the exceptions are a quantized-side tensor of the same dtype (compared as stored, by "
+    "sha256 and then code by code) and the layout that the NVFP4 format dequantizes (params.nvfp4.full_side_dequant); "
+    "scales stored as F8_E8M0 exponents are not converted to values")
+
+
+def _unknown_dtypes(full: _Source, fn, quant: _Source, qn) -> dict | None:
+    """この版が知らない dtype (safetensors の側だけ。{"full": dtype, "quant": dtype} のうち当てはまる側)。無ければ None。"""
+    out = {}
+    for side, src, n in (("full", full, fn), ("quant", quant, qn)):
+        if src.kind == "safetensors" and src.dtype(n) not in _io.DTYPE_SIZE:
+            out[side] = src.dtype(n)
+    return out or None
+
+
+def _unknown_dtype_row(full: _Source, fn, quant: _Source, qn, tr, unk: dict) -> dict:
+    """知らない dtype のテンソルの行 (UNKNOWN_DTYPE_RULE)。値は読まない。"""
+    row = {"tensor": fn, "quant_tensor": qn, "shape": list(full.shape(fn)),
+           "full_dtype": full.dtype(fn), "quant_dtype": quant.dtype(qn), "transform": tr}
+    if full.derived and (fn, qn) in full.derived:
+        row["mapping"] = full.derived[(fn, qn)]
+    names = ", ".join(sorted(set(unk.values())))
+    if (full.kind == quant.kind == "safetensors" and full.dtype(fn) == quant.dtype(qn)
+            and full.shape(fn) == quant.shape(qn) and tr is None):
+        hf, hq = _io.tensor_sha256(full._info(fn)), _io.tensor_sha256(quant.st[qn])
+        if hf == hq:
+            row.update({"kind": "unquantized", "method": "sha256", "sha256_full": hf, "sha256_quant": hq,
+                        "identical": True, "unknown_dtype": unk})
+            return row
+        row.update({"kind": "unsupported",
+                    "reason": f"not analyzed: dtype {names} is not known to this version; the bytes of the two sides "
+                              "were compared by sha256 and differ, and the values were not read",
+                    "unknown_dtype": unk, "sha256_full": hf, "sha256_quant": hq, "bytes_identical": False})
+        return row
+    row.update({"kind": "unsupported",
+                "reason": f"not analyzed: dtype {names} is not known to this version; the values were not read and "
+                          "the two sides were not compared",
+                "unknown_dtype": unk})
+    return row
+
+
+def _full_side_quantized(full: _Source, fn) -> dict | None:
+    """フル精度側の fn がそれ自体量子化されているなら、その型とスケールの名前 (FULL_SIDE_QUANTIZED_RULE)。ヘッダだけを見る。"""
+    if full.kind != "safetensors" or fn not in full.st:
+        return None
+    fq = _nvfp4._full_side_quantized(full, fn)
+    if fq is None and full.st[fn].dtype == "F8_E8M0":
+        fq = {"dtype": "F8_E8M0", "scales": []}
+    return fq
+
+
+def _full_side_quantized_reason(fq: dict) -> str:
+    sc = (" with scale tensor(s) " + ", ".join(fq["scales"])) if fq.get("scales") else ""
+    return (f"not compared: the full-precision side of this tensor is itself quantized ({fq['dtype']}{sc}), so its "
+            "stored codes are not full-precision values and measuring against them would give meaningless numbers; "
+            "give the full-precision original as the full side (scales stored as F8_E8M0 exponents are not converted "
+            "to values)")
+
+
 def check_tensor(full: _Source, fn, quant: _Source, qn, tr, spectral: bool = True,
                  spectral_max_elems: int = SPECTRAL_MAX_ELEMS, requant: bool = True,
                  spectral_device: str | None = None, dequant_unquantized: bool = False,
@@ -567,6 +602,9 @@ def check_tensor(full: _Source, fn, quant: _Source, qn, tr, spectral: bool = Tru
         n_ = _n_elements(full.shape(fn))
         if n_ > max_tensor_elements:
             return _skipped_row(full, fn, quant, qn, tr, n_, max_tensor_elements)
+    unk_ = _unknown_dtypes(full, fn, quant, qn)
+    if unk_ is not None:                        # 知らない dtype は値を読まない (UNKNOWN_DTYPE_RULE)
+        return _unknown_dtype_row(full, fn, quant, qn, tr, unk_)
     kind = _quant_kind(full, fn, quant, qn)
     if memory_guard is not None:                # 収まらないと見積もったテンソルは読まない (MEMORY_GUARD_RULE)
         m_ = memory_guard.check(full, fn, kind, spectral, spectral_max_elems)
@@ -592,6 +630,14 @@ def check_tensor(full: _Source, fn, quant: _Source, qn, tr, spectral: bool = Tru
             else full.shape(fn) == quant.shape(qn))
     if not same:
         row.update({"kind": "shape_mismatch", "quant_shape": list(quant.shape(qn))})
+        return row
+    # フル精度側がそれ自体量子化されているテンソルは、格納された符号を値として測らない (FULL_SIDE_QUANTIZED_RULE)。
+    # 量子化側が同じ dtype なら格納のまま比べ、NVFP4 は形式の側で復元するか理由つきの未対応にする
+    # (EXL3 も形式の側が同じ理由コード full_side_quantized の未対応にする)
+    fq_ = _full_side_quantized(full, fn) if kind not in (_nvfp4.FORMAT.kind, "exl3") else None
+    if fq_ is not None and (kind in qf.quant_kinds() or (
+            kind == "unquantized" and not (quant.kind == "safetensors" and quant.dtype(qn) == full.dtype(fn)))):
+        row.update({"kind": "unsupported", "reason": _full_side_quantized_reason(fq_), "full_side_quantized": fq_})
         return row
     if kind == "unquantized":
         return _unquantized_row(row, _exact_compare(full, fn, quant, qn, tr))
@@ -657,6 +703,12 @@ def check_tensor_multi(fulls: list, fn, quant: _Source, qn, cands: list, spectra
             k0, tr0 = cands[0]
             row = _skipped_row(fulls[k0], fn, quant, qn, tr0, n_, max_tensor_elements)
             row["skipped_too_large"]["available_on"] = [qms.label(k) for k, _ in cands]
+            return row
+    for k_, tr_ in cands:                       # 知らない dtype は、どの元でも値を読まない (元どうしの比べもしない)
+        unk_ = _unknown_dtypes(fulls[k_], fn, quant, qn)
+        if unk_ is not None:
+            row = _unknown_dtype_row(fulls[k_], fn, quant, qn, tr_, unk_)
+            row["unknown_dtype"] = {**unk_, "available_on": [qms.label(k) for k, _ in cands]}
             return row
     if memory_guard is not None:                # 元のうち最大の形で、全部の元の分を見積もる (MEMORY_GUARD_RULE)
         k0, tr0 = max(cands, key=lambda c: _n_elements(fulls[c[0]].shape(fn)))
@@ -2397,6 +2449,19 @@ def run_quantstatic(full_path: str, quant_path: str, names=None, declaration=Non
             notes.append(f"this run was given max_tensor_elements = {max_tensor_elements}: no tensor has more elements, "
                          "so none was skipped and this run checked the same tensors as a run without the limit "
                          "(results.skipped_too_large)")
+    if any("unknown_dtype" in r for r in rows):  # 知らない dtype の行があるときだけ
+        params["unknown_dtype"] = UNKNOWN_DTYPE_RULE
+        n_u = sum(1 for r in rows if "unknown_dtype" in r)
+        n_ud = sum(1 for r in rows if "unknown_dtype" in r and r.get("kind") == "unsupported")
+        notes.append(f"{n_u} matched tensor(s) have a dtype this version does not know (results.rows[].unknown_dtype): "
+                     f"their values were not read; {n_u - n_ud} have identical bytes on both sides (sha256) and {n_ud} "
+                     "are unsupported (not analyzed)")
+    if any("full_side_quantized" in r for r in rows):   # 量子化済みのフル精度側の行があるときだけ
+        params["full_side_quantized"] = FULL_SIDE_QUANTIZED_RULE
+        notes.append(f"{sum(1 for r in rows if 'full_side_quantized' in r)} tensor(s) were not compared because their "
+                     "full-precision side is itself quantized (results.rows[].full_side_quantized); they count as "
+                     "unsupported, and the run is never a pass while they are there; give the full-precision original "
+                     "as the full side")
     if guard is not None and any(_mem_skipped(r) for r in rows):
         # 見張りが飛ばしたときだけ (飛ばさなければレポートは従来と同じバイト。使えるメモリを読めずに働かなかったことは
         # レポートの本体に入れず、runinfo と画面にだけ出す)

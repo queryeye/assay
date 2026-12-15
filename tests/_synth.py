@@ -28,16 +28,26 @@ def bf16_round(a: np.ndarray) -> np.ndarray:
 
 
 def write_safetensors(path: str, tensors: dict, metadata: dict | None = None,
-                      dtypes: dict | None = None) -> None:
+                      dtypes: dict | None = None, raw_dtypes: dict | None = None) -> None:
     """tensors: name → ndarray。dtypes: name → "BF16" / "F32" / "F16" / "F64" / "I64" (省略時 BF16)、
-    "F8_E4M3" / "F8_E5M2" / "U8" / "I8" は uint8 の符号配列をそのまま書く。"""
+    "F8_E4M3" / "F8_E5M2" / "F8_E8M0" / "U8" / "I8" は uint8 の符号配列をそのまま書く。
+    raw_dtypes: name → (dtype 名, 形)。uint8 の配列のバイトをそのまま書き、ヘッダの dtype と shape をこの値にする
+    (この版が知らない dtype のテンソルを作るため。バイト数と要素数は合っていなくてよい)。"""
     dtypes = dtypes or {}
+    raw_dtypes = raw_dtypes or {}
     hdr = {}
     blobs = []
     off = 0
     for name in tensors:
         a = tensors[name]
         dt = dtypes.get(name, "BF16")
+        if name in raw_dtypes:
+            dt, shp = raw_dtypes[name]
+            raw = np.ascontiguousarray(a, dtype=np.uint8).tobytes()
+            hdr[name] = {"dtype": dt, "shape": list(shp), "data_offsets": [off, off + len(raw)]}
+            blobs.append(raw)
+            off += len(raw)
+            continue
         if dt == "BF16":
             raw = to_bf16_bits(a).tobytes()
         elif dt == "F32":
@@ -48,7 +58,7 @@ def write_safetensors(path: str, tensors: dict, metadata: dict | None = None,
             raw = np.ascontiguousarray(a, dtype="<f8").tobytes()
         elif dt == "I64":
             raw = np.ascontiguousarray(a, dtype="<i8").tobytes()
-        elif dt in ("F8_E4M3", "F8_E5M2", "U8", "I8"):    # 符号のバイト列をそのまま書く
+        elif dt in ("F8_E4M3", "F8_E5M2", "F8_E8M0", "U8", "I8"):    # 符号のバイト列をそのまま書く
             raw = np.ascontiguousarray(a, dtype=np.uint8).tobytes()
         else:
             raise ValueError(dt)

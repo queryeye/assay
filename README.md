@@ -12,6 +12,9 @@ record (the merged report).
 - The Python package name is `kbi`, and the report format names are `kbi.report/0.3` / `kbi.report_merge/0.4` (the
   names from development are kept).
 - Changes between versions are listed in [CHANGELOG.md](CHANGELOG.md).
+- For LLM agents that run Assay or summarize its reports: [AGENTS.md](AGENTS.md) and
+  [docs/for-llm-agents.md](docs/for-llm-agents.md) (what each command does and does not check, which evidence a
+  conclusion needs, and how to summarize a report).
 
 ## What it checks
 
@@ -294,7 +297,8 @@ assay --lang en --help        # assay <subcommand> --help for each command's arg
   (see "Memory, the memory guard and skipping large tensors"), what is skipped depends on the memory free at the time,
   so the report can differ between runs; when nothing is skipped, the report is the same as without the guard.
   The runinfo file contains the host name and the absolute paths of the inputs; check it before giving it to others.
-- Main arguments of `assay shape`: `--decl` (declaration file), `--method numpy|torch`, `--fit-components K`,
+- Main arguments of `assay shape` (see "`assay shape`: what it compares, memory, progress and stopped runs"):
+  `--max-tensor-elements N`, `--no-memory-guard`, `--decl` (declaration file), `--method numpy|torch`, `--fit-components K`,
   `--only NAME ...` (partial run; the verdict is `partial`), `--vectors-out V.npz` (writes the singular vectors).
 - Main arguments of `assay files`: `--manifest` / `--no-manifest` (the fetch manifest `FETCH_MANIFEST.json`; files not
   in it are treated as local additions, excluded from the comparison, and their presence is a warning), `--hash-weights`,
@@ -310,6 +314,33 @@ assay --lang en --help        # assay <subcommand> --help for each command's arg
 
 > **When you use `assay report` for an acceptance decision, always name the required checks with `--require`.**
 > Without it, an overall "no findings to investigate" covers only the checks that were run.
+
+### What a report cannot show (`results.claim_limits`, "Weight comparison")
+
+Reports are read by people and by LLM agents that summarize them. To keep a summary from saying more than the report
+shows, the reports state their own limits in fixed fields.
+
+- **`assay files` does not read tensor values.** Its report has `results.claim_limits` with
+  `"weights_compared": false`, `"weight_values_read": false`, `"behavior_checked": false`, the list
+  `cannot_conclude` (fixed English sentences, for example that the weights are the same as the base, or that the only
+  differences are in templates, configuration or code) and `weights_are_compared_by` (the commands that do compare
+  weights). The screen summary says the same in one line (not with `-q`). With `--hash-weights`,
+  `weight_files_sha256` gives the number of weight files whose whole-file sha256 is identical or differs; that is
+  still not a comparison of tensors.
+- **`assay shape`** has `results.claim_limits` with `"weights_compared": true`, `all_tensors_byte_identical`,
+  `enumeration` (the counts cover every tensor by the sha256 of its bytes), `values_analyzed` (how many of the
+  changed tensors had their values analyzed, and how many did not, by reason) and `"behavior_checked": false`.
+- **The merged report** (`assay report`) starts with a separate item, **Weight comparison**
+  (`results.weights_comparison`): `status` is `not_compared` (for example, files only), `file_sha256_only` or
+  `compared`, and `by` gives the numbers of each shape or quant static report (changed / common tensors and how many
+  were analyzed; matched and unsupported tensors). The list of checks that were not run is still there.
+- The Markdown of the merged report ends its head part with **Rules for summarizing this record**
+  (`results.summary_rules`): quote the verdict and the category as they are; always state what was not run and not
+  compared; do not reword "no findings to investigate" as "no problem", "safe", "the same" or "clean"; draw no
+  conclusion from a stopped run; cite numbers with their field names.
+
+If you use an LLM agent to run Assay or to summarize its reports, give it [AGENTS.md](AGENTS.md) and
+[docs/for-llm-agents.md](docs/for-llm-agents.md).
 
 ### Memory use (`assay files`)
 
@@ -333,6 +364,11 @@ assay --lang en --help        # assay <subcommand> --help for each command's arg
 | 2 | Usage or environment error | Wrong arguments, missing input, missing optional dependency, errors in the declaration file or in the content of the quant cross `--baseline` report, a model folder for transformers without safetensors weights or with an adapter (quant cross `--backend hf`, behavior). No report is written |
 | 3 | Undetermined | verdict `not_judged` (no declaration, zero content rules, insufficient coverage) / `partial` (partial run, such as `--names` or `--limit`). For files, inspection without a base (`--no-base`) with zero danger and zero warning |
 | 4 | Unexpected failure during a check | Exception (one line on standard error). With the environment variable `KBI_TRACEBACK=1` the traceback is also printed on standard error; the exit code is still 4 |
+
+A run of `assay shape`, `assay quant static` or `assay quant cross` that was stopped (SIGTERM, Ctrl-C) or failed part
+way also exits with code 4 and writes a partial report (`<-o path>.partial.json`) instead of the report. Exit code 4,
+and exit code 137 (the process was killed, usually for memory), mean that there is **no result**: do not draw a
+conclusion from what was printed or written before the stop.
 
 A short version of this table is printed at the end of `assay --help` and of the help of `files`, `shape`, `report`,
 `behavior`, `quant`, `quant static` and `quant cross`.
@@ -383,6 +419,71 @@ items you write become the rules to check; items you do not write are listed in 
 - In `quantstatic`, `quantcross` and `behavior`, a check whose section is absent is `not_judged`. When the section is
   present, the structural rules that are not written use the fail-side defaults listed in each section below
   (recorded in the report as `params.declaration_defaults`).
+
+## `assay shape`: what it compares, memory, progress and stopped runs
+
+`assay shape BASE_DIR DERIV_DIR` works in two stages.
+
+1. **Counting (all tensors).** It takes the sha256 of the bytes of every tensor on both sides and counts them:
+   `results.diff.counts` has `common`, `changed`, `unchanged`, `only_in_base` and `only_in_deriv`, and
+   `results.diff.changed_tensors` lists the names. This stage reads each tensor in small pieces, so it needs little
+   memory whatever the size of the tensors, and it covers every dtype, including dtypes this version does not know.
+   When it ends, the counts are printed on one line (`tensors that differ: N of M common ...`).
+2. **Analysis (the tensors that differ).** For each changed tensor it reads the values and analyzes the difference
+   (one row per tensor in `results.rows`, with a `status`). The progress lines of this stage read
+   `analyzing tensors that differ 2/95999`: the denominator is the number of changed tensors, not all tensors.
+
+The weights are byte-identical only if `results.diff.counts.changed`, `only_in_base` and `only_in_deriv` are all 0
+(`results.claim_limits.all_tensors_byte_identical` is then `true`).
+
+**Tensors that are counted but not analyzed.** A changed tensor whose values could not be analyzed still counts as
+changed, and its row says why:
+
+| `status` | Meaning |
+|---|---|
+| `skipped_dtype_or_shape` | The dtype is not a floating-point dtype that shape analyzes (integer or quantized codes such as `F8_E4M3` and `F8_E8M0`), the two sides differ in dtype or shape, or the dtype is not known to this version (then the row has `reason` and `unknown_dtype`) |
+| `skipped_memory` | The memory guard skipped the tensor without reading it (`reason` and the estimate in `skipped_memory`) |
+| `skipped_too_large` | The tensor has more elements than `--max-tensor-elements` |
+
+With a declaration these rows fail the rule `changed.unanalyzed` (a fail-side default), so a run that skipped a tensor
+is never a pass. Without a declaration the verdict is `not_judged` as before. `results.claim_limits.values_analyzed`
+gives the number of changed tensors analyzed and not analyzed, by reason.
+
+**Unknown dtypes.** A tensor whose dtype this version does not know no longer stops `assay shape` or
+`assay quant static`. Its bytes are hashed and counted as identical or changed, its values are not read, and the
+report says so (`inputs.base.unknown_dtype` / `inputs.deriv.unknown_dtype` list the tensors and note that the check
+"byte range = number of elements x element size" could not be made for them). `F8_E8M0` (one byte per element) is
+known; its codes are kept as codes and are not converted to values.
+
+**Memory guard (default).** Before reading a changed tensor, Assay estimates the memory the analysis needs from the
+number of elements and compares it with 80% of the memory available at that moment (the smaller of `MemAvailable` and
+the room left in the cgroup). A tensor that does not fit is not read: status `skipped_memory`, listed on the screen
+and in `results.skipped_memory`. The estimates were measured with the numpy method, as peak memory above an idle
+process, with a margin of about 20%:
+
+| Path | Bytes per element | Measured |
+|---|---|---|
+| 2-D matrix (`matrix`) | 96 | about 81 (BF16 and F32, 16 to 34 million elements) |
+| Expert bundle, a 3-D tensor analyzed one expert at a time (`experts`) | 16 for the whole bundle + 96 for one expert | about 13 to 14 for the bundle |
+| 1-D and other tensors, element statistics only (`elementwise`) | 40 | about 32 |
+
+For example, a 2-D tensor of 100 million elements is estimated at about 9.6 GB. `--no-memory-guard` turns the guard
+off. `--max-tensor-elements N` skips every changed tensor with more than N elements (status `skipped_too_large`,
+`results.skipped_too_large`) and is used instead of the guard. When nothing is skipped the report is the same as
+without the guard; when something is skipped, what is skipped depends on the memory free at the time. Where the
+available memory cannot be read (in practice, outside Linux), the guard does nothing and says so on the screen and in
+`<report name>.runinfo.json`. The estimates are for `--method numpy`; with `--method torch` on a GPU the guard still
+looks only at main memory.
+
+**Progress file and stopped runs.** Like `assay quant static` (see "Progress file and stopped runs" below),
+`assay shape` appends to the `-o` path plus `.partial.jsonl` while it runs. **The counts are written first**: as soon
+as the sha256 stage ends, one line holds `diff.counts` and the names of the changed tensors, before any analysis, so
+they survive even if the process is later killed outright (for example by the operating system when memory runs out,
+exit code 137). After that, one line is appended per analyzed row. When the run is stopped with SIGTERM or Ctrl-C, or
+the analysis fails part way, Assay writes the `-o` path plus `.partial.json` (`"status": "incomplete"`,
+`"verdict": null`, the counts, and the rows done) and exits with code 4. A partial report is not a result and
+`assay report` does not take it (exit code 2). A failure before the counts exist (unreadable input, for example)
+leaves no partial report.
 
 ## GGUF inspection (coverage of the techniques reported in November 2026)
 

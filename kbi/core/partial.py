@@ -1,4 +1,4 @@
-"""途中経過の記録と、止められたときの「未完」の部分レポート (quant static・quant cross)。
+"""途中経過の記録と、止められたときの「未完」の部分レポート (quant static・quant cross・shape)。
 
 - 途中経過のファイル ``<出力のパス>.partial.jsonl`` (``-o r.json`` なら ``r.json.partial.jsonl``): 1 行目が見出し
   (``status: "in_progress"``)、2 行目からテンソル 1 本 (quant static)・プロンプト 1 件 (quant cross) を測り終えるたびに
@@ -7,6 +7,10 @@
 - SIGTERM・Ctrl-C (SIGINT)・検査の途中の例外で止まったら、``<出力のパス>.partial.json`` に部分レポートを書く。
   ``status: "incomplete"`` で、verdict は持たない (null)。規則を当てておらず、載っていないテンソル・プロンプトは
   確かめていない。``-o`` のレポートは書かない (完走の結果と取り違えないように、名前も形も違うファイルにする)。
+
+shape は、sha256 の照合が終わった時点で、数え上げの結果 (共通・変更あり・変更なし・片方だけの本数) と変更のある
+テンソルの名前の一覧を、解析の行より前に 1 行で書く (``ProgressLog.record``。行の ``record`` がその名前)。解析の途中で
+OS に止められても、数え上げは途中経過のファイルに残る。部分レポートにも同じ名前のキーで入る。
 
 どちらのファイルも kbi のレポートの形式ではない (``assay report`` に渡しても読まない)。
 """
@@ -87,6 +91,8 @@ class ProgressLog:
         self.jsonl, self.partial = paths(out)
         self.check, self.unit, self.n_total = check, unit, n_total
         self.items: list = []
+        self.records: dict = {}                 # 行のほかに書いた記録 (record。部分レポートにも入れる)
+        self.state: dict = {}                   # 部分レポートにだけ入れる今の状態 (set。段の名前など)
         self._lock = threading.Lock()
         self._closed = False
         if os.path.exists(self.partial):        # 前の実行の部分レポートを、この実行のものと取り違えないように消す
@@ -110,6 +116,20 @@ class ProgressLog:
                 self.n_total = int(n_total)
             self.items.append(item)
             self._write({"n_done": len(self.items), "n_total": self.n_total, "row": item})
+
+    def record(self, key: str, obj) -> None:
+        """行のほかの記録を 1 行で書く (``{"record": key, key: obj}``。書いてすぐ flush する)。同じ名前で、止められた
+        ときの部分レポートにも入る。行より前に書いておきたい結果 (shape の sha256 の数え上げなど) に使う。"""
+        with self._lock:
+            if self._closed:
+                return
+            self.records[key] = obj
+            self._write({"record": key, key: obj})
+
+    def set(self, key: str, value) -> None:
+        """部分レポートに入れる今の状態を覚える (ファイルには書かない)。"""
+        with self._lock:
+            self.state[key] = value
 
     def _close(self) -> None:
         with self._lock:
@@ -142,7 +162,7 @@ class ProgressLog:
                     pass
         try:
             self._close()
-            doc = {**(extra or {}),                # 固定のキーは後に置く (extra で上書きされない)
+            doc = {**self.state, **self.records, **(extra or {}),   # 固定のキーは後に置く (上書きされない)
                    "kbi_partial": PARTIAL_ID, "check": self.check, "status": "incomplete", "verdict": None,
                    "stopped_by": stopped_by, "unit": self.unit, "n_done": len(self.items), "n_total": self.n_total,
                    "note": NOT_A_REPORT, "rows": self.items}

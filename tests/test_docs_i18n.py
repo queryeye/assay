@@ -21,7 +21,7 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PAIRS = (("README.md", "README.ja.md"), ("docs/tutorial.md", "docs/tutorial.ja.md"),
-         ("docs/findings.md", "docs/findings.ja.md"))
+         ("docs/findings.md", "docs/findings.ja.md"), ("docs/for-llm-agents.md", "docs/for-llm-agents.ja.md"))
 FENCE = re.compile(r"^(\s*)```(.*)$")
 CODE = re.compile(r"`([^`\n]+)`")
 REASON = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)+")
@@ -94,7 +94,7 @@ def test_pair_links_each_other(en, ja):
 
 
 # 英語だけの文書 (日本語版を作らない)。日本語版からも英語版へリンクする
-ENGLISH_ONLY = ("CHANGELOG.md",)
+ENGLISH_ONLY = ("CHANGELOG.md", "AGENTS.md")
 
 
 @needs_docs

@@ -2953,12 +2953,13 @@ def run_files_gguf(base: str | None, deriv: str) -> dict:
                    "comparison": {"chat_template": tm}, "structure": st}
         results["coverage_gaps"] = coverage_gaps(findings, {sname: os.path.getsize(deriv)}, {}, True)
         results["finding_guide"] = fgd.report_guide(findings, "en")
+        results["claim_limits"] = claim_limits(True)
         params = {"mode": "deriv_only", "template_marker_ruleset": tmk.RULESET,
                   "template_normalization": "CRLF/CR -> LF, strip trailing whitespace per line, "
                                             "drop leading/trailing blank lines"}
         notes = [DERIV_ONLY_NOTE, *GGUF_STRUCTURE_NOTES,
                  "token strings and chat template text are never written; only counts, hashes and "
-                 "line numbers", "verdict is always 'not_judged'"]
+                 "line numbers", "verdict is always 'not_judged'", CLAIM_LIMITS_NOTE]
         return json_schema.make_report("files.gguf", {"deriv": {"path": ddesc["path"]}},
                                        params, results, notes)
     findings = []
@@ -3020,6 +3021,7 @@ def run_files_gguf(base: str | None, deriv: str) -> dict:
                "comparison": cmp_, "structure": st}
     results["coverage_gaps"] = coverage_gaps(findings, {sname: os.path.getsize(deriv)}, {}, False)
     results["finding_guide"] = fgd.report_guide(findings, "en")
+    results["claim_limits"] = claim_limits(False)
     params = {"mode": mode,
               "quantization_keys_info_only": GGUF_QUANT_KEYS.pattern,
               "template_normalization": "CRLF/CR -> LF, strip trailing whitespace per line, "
@@ -3030,7 +3032,7 @@ def run_files_gguf(base: str | None, deriv: str) -> dict:
              "quantize.*) are reported at info level",
              "status 'identical' means no warning/notice-level difference (info-level quantization "
              "keys may still differ)",
-             "verdict is always 'not_judged'", *GGUF_STRUCTURE_NOTES]
+             "verdict is always 'not_judged'", *GGUF_STRUCTURE_NOTES, CLAIM_LIMITS_NOTE]
     return json_schema.make_report("files.gguf", {"base": {"path": bdesc["path"]},
                                                   "deriv": {"path": os.path.abspath(deriv)}},
                                    params, results, notes)
@@ -3064,6 +3066,49 @@ _COVERAGE_BY_KIND = {
     "gguf_weights_not_compared_to_base": ("weights_not_compared", "GGUF tensor data not compared with the base"),
     "pickle_scan_incomplete": ("scan_truncated", "pickle scan incomplete"),
 }
+
+
+# --------------------------------------------------------------------------- このレポートから言えないこと
+#
+# files は重みのテンソルの値を読まない。レポートを読む人・LLM が「所見なし」や「差分はテンプレートとコードだけ」を
+# 「重みは同じ」と言い換えないように、言えないことを固定の英語の文と真偽値でレポートに入れる (results.claim_limits)。
+
+CLAIM_NO_BASE = "anything about differences from a base: no base was given (--no-base), so nothing was compared"
+CLAIM_WEIGHTS_SAME = ("that the weights are the same as the base, or unchanged: files does not read tensor values and "
+                      "did not compare them")
+CLAIM_WEIGHTS_SAME_HASHED = ("that the weights are the same as the base, except for weight files listed in "
+                             "results.presence.identical (same whole-file sha256, --hash-weights): tensor values were "
+                             "not read, and for a weight file that differs nothing is known about which tensors differ")
+CLAIM_ONLY_AUX = ("that the only differences from the base are in templates, configuration or code: differences in "
+                  "the weights were not looked for")
+CLAIM_BEHAVIOR = ("that the derivative behaves like the base, or is safe or clean: no model was run, and 'no findings' "
+                  "covers only what files inspected (results.coverage_gaps lists what it did not)")
+CLAIM_LIMITS_NOTE = ("weight values are never read or compared by files: this report cannot show that the weights are "
+                     "the same as the base or that the only differences are in templates and code "
+                     "(results.claim_limits); compare weights with shape or quant static")
+CLAIM_WEIGHTS_BY = {
+    "shape": "assay shape BASE DERIV -o shape.json (safetensors folders): sha256 of every tensor on both sides; the "
+             "weights are byte-identical only if results.diff.counts.changed, only_in_base and only_in_deriv are all 0",
+    "quant static": "assay quant static FULL QUANT -o quantstatic.json (safetensors folder or .gguf on each side): "
+                    "whether a quantized version matches a quantization of the full-precision weights",
+}
+
+
+def claim_limits(no_base: bool, weight_files: dict | None = None) -> dict:
+    """``results.claim_limits``: このレポートから言えないこと (固定の英語の文と真偽値)。weight_files: ``--hash-weights`` で
+    重みのファイル全体の sha256 を両側で取ったときの本数 ({"n_identical", "n_differ", "n_only_in_base",
+    "n_only_in_deriv"})。テンソルの値は、どの場合も読んでいない。"""
+    cannot = ([CLAIM_NO_BASE] if no_base else []) + [
+        CLAIM_WEIGHTS_SAME_HASHED if weight_files else CLAIM_WEIGHTS_SAME, CLAIM_ONLY_AUX, CLAIM_BEHAVIOR]
+    out = {"weights_compared": False, "weight_values_read": False, "behavior_checked": False,
+           "compared_with_base": not no_base}
+    if weight_files:
+        out["weight_files_sha256"] = {"compared": True, **weight_files,
+                                      "note": "whole-file sha256 only (results.presence); not a tensor-level "
+                                              "comparison"}
+    out["cannot_conclude"] = cannot
+    out["weights_are_compared_by"] = dict(CLAIM_WEIGHTS_BY)
+    return out
 
 
 def coverage_gaps(findings: list, sizes: dict, results: dict, no_base: bool, extra: list = (),
@@ -4283,6 +4328,14 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
     results["finding_guide"] = fgd.report_guide(findings, "en")
     if no_base:
         results["mode"] = "deriv_only"
+    wf = None
+    if hash_weights and not no_base:            # 重みのファイル全体の sha256 を両側で取ったときだけ
+        wcat = ("weights", "gguf")
+        wf = {"n_identical": sum(1 for k in same if fb[k]["category"] in wcat),
+              "n_differ": sum(1 for k in differ if fb[k]["category"] in wcat),
+              "n_only_in_base": sum(1 for k in only_a if fa[k]["category"] in wcat),
+              "n_only_in_deriv": sum(1 for k in only_b if fb[k]["category"] in wcat)}
+    results["claim_limits"] = claim_limits(no_base, wf)
 
     def desc(inv, files):
         return {"root": inv["root"], "n_files": len(files),
@@ -4323,6 +4376,7 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
         "its 'no issues' does not cover them",
         "verdict is always 'not_judged' (files has no declaration); see counts / findings",
         "info-level files (README, LICENSE, eval results) are listed but not warned",
+        CLAIM_LIMITS_NOTE,
     ]
     if no_base:
         params["mode"] = "deriv_only"

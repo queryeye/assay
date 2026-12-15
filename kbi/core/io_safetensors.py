@@ -10,7 +10,13 @@
   との食い違いを記録する (判定はしない)。
 - ``tensor_sha256``: 1 テンソルのバイト列の sha256。
 - ``load_tensor`` / ``load_tensors``: 選択読み込み。BF16 / F16 / F32 は float32、F64 は float64 で返す。
-  F8_E4M3 / F8_E5M2 は符号化された値 (スケールを掛ける前) を float32 で返す。
+  F8_E4M3 / F8_E5M2 は符号化された値 (スケールを掛ける前) を float32 で返す。F8_E8M0 (指数だけの 8 ビット。スケールに
+  使われる) は符号 (uint8、0〜255) のまま返す (値には直さない)。
+- 知らない dtype: ``DTYPE_SIZE`` に無い dtype は、既定では ``SafetensorsFormatError`` (``UnknownDtypeError``)。
+  ``ShardIndex.from_dir(root, unknown_dtype="keep")`` なら索引に残す (バイト範囲は begin・end から取る。要素の
+  バイト数が分からないので「バイト範囲 = 要素数 × 大きさ」の検査だけはそのテンソルについて行わず、
+  ``ShardIndex.unknown_dtype`` と ``describe()["unknown_dtype"]`` に記録する)。sha256 は取れるが、値は読めない
+  (``load_tensor`` は ``UnknownDtypeError``)。
 - FP8: ``FloatFormat`` (E4M3FN / E5M2 の符号表)、``decode_float_codes`` (符号 → 値)、``load_raw`` (テンソルの
   バイト列)。
 - ``compare_keys``: キー集合・dtype・shape の突合 (ハッシュなし、ヘッダだけで済む)。
@@ -33,7 +39,7 @@ import numpy as np
 
 # safetensors の dtype 名 → 1 要素のバイト数
 DTYPE_SIZE = {
-    "BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1,
+    "BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1, "F8_E8M0": 1,
     "I16": 2, "U16": 2, "F16": 2, "BF16": 2,
     "I32": 4, "U32": 4, "F32": 4,
     "I64": 8, "U64": 8, "F64": 8,
@@ -44,10 +50,22 @@ DTYPE_SIZE = {
 MAX_HEADER_BYTES = 100 * 1024 * 1024
 
 HASH_BUF = 8 << 20
+UNKNOWN_DTYPE_LISTED = 50           # describe() に名前を載せる知らない dtype のテンソルの数 (残りは件数)
 
 
 class SafetensorsFormatError(ValueError):
     """safetensors のヘッダが規約に合わない。"""
+
+
+class UnknownDtypeError(SafetensorsFormatError):
+    """``DTYPE_SIZE`` に無い dtype (この版が知らない型)。"""
+
+
+UNKNOWN_DTYPE_ERROR, UNKNOWN_DTYPE_KEEP = "error", "keep"
+# 知らない dtype のテンソルについて行えなかった検査の記録 (describe()["unknown_dtype"]["not_checked"])
+UNKNOWN_DTYPE_NOT_CHECKED = ("the element size of an unknown dtype is not known, so 'byte range = number of elements x "
+                             "element size' was not checked for these tensors; their bytes can be hashed but their "
+                             "values cannot be read")
 
 
 @dataclass(frozen=True)
@@ -72,9 +90,15 @@ class ShardIndex:
     tensors: dict                    # テンソル名 → TensorInfo
     metadata: dict                   # ファイル名 → __metadata__ (無ければ None)
     index_json_mismatch: list = field(default_factory=list)  # weight_map との食い違い
+    unknown_dtype: dict = field(default_factory=dict)        # テンソル名 → 知らない dtype (unknown_dtype="keep" のとき)
 
     @classmethod
-    def from_dir(cls, root: str) -> "ShardIndex":
+    def from_dir(cls, root: str, unknown_dtype: str = UNKNOWN_DTYPE_ERROR) -> "ShardIndex":
+        """unknown_dtype: ``DTYPE_SIZE`` に無い dtype のテンソルの扱い。"error" (既定) は ``UnknownDtypeError``、
+        "keep" は索引に残す (大きさの検査だけ行わず、``unknown_dtype`` に記録する)。"""
+        if unknown_dtype not in (UNKNOWN_DTYPE_ERROR, UNKNOWN_DTYPE_KEEP):
+            raise ValueError(f"unknown_dtype must be 'error' or 'keep': {unknown_dtype!r}")
+        keep = unknown_dtype == UNKNOWN_DTYPE_KEEP
         root = os.path.abspath(root)
         files = sorted(f for f in os.listdir(root) if f.endswith(".safetensors"))
         if not files:
@@ -82,6 +106,7 @@ class ShardIndex:
         tensors: dict = {}
         metadata: dict = {}
         sizes: dict = {}
+        unknown: dict = {}
         for f in files:
             p = os.path.join(root, f)
             hdr, meta, data_start, fsize = read_header(p)
@@ -92,13 +117,15 @@ class ShardIndex:
                 if name in tensors:
                     raise SafetensorsFormatError(
                         f"tensor {name!r} appears in both {tensors[name].file} and {f}")
-                tensors[name] = t = _tensor_info(name, p, info, data_start, fsize)
+                tensors[name] = t = _tensor_info(name, p, info, data_start, fsize, keep_unknown=keep)
+                if t.dtype not in DTYPE_SIZE:
+                    unknown[name] = t.dtype
                 if t.nbytes:
                     spans.append((t.offset, t.offset + t.nbytes, name))
             _check_no_overlap(p, spans)
         mismatch = _check_index_json(root, tensors)
         return cls(root=root, files=files, file_sizes=sizes, tensors=tensors,
-                   metadata=metadata, index_json_mismatch=mismatch)
+                   metadata=metadata, index_json_mismatch=mismatch, unknown_dtype=unknown)
 
     def __contains__(self, name: str) -> bool:
         return name in self.tensors
@@ -111,13 +138,23 @@ class ShardIndex:
 
     def describe(self) -> dict:
         """レポートの inputs 欄に載せる要約 (パス・ファイル・サイズ・メタデータ)。"""
-        return {
+        d = {
             "path": self.root,
             "files": [{"name": f, "bytes": self.file_sizes[f]} for f in self.files],
             "n_tensors": len(self.tensors),
             "safetensors_metadata": {f: self.metadata[f] for f in self.files},
             "index_json_mismatch": list(self.index_json_mismatch),
         }
+        if self.unknown_dtype:                  # 知らない dtype があるときだけ (無い入力のレポートは変わらない)
+            by: dict = {}
+            for dt in self.unknown_dtype.values():
+                by[dt] = by.get(dt, 0) + 1
+            names = sorted(self.unknown_dtype)
+            d["unknown_dtype"] = {"n_tensors": len(names), "dtypes": dict(sorted(by.items())),
+                                  "tensors": names[:UNKNOWN_DTYPE_LISTED],
+                                  "n_omitted": max(0, len(names) - UNKNOWN_DTYPE_LISTED),
+                                  "not_checked": UNKNOWN_DTYPE_NOT_CHECKED}
+        return d
 
 
 def read_header(path: str):
@@ -143,21 +180,27 @@ def read_header(path: str):
     return hdr, meta, 8 + n, fsize
 
 
-def _tensor_info(name, path, info, data_start, fsize) -> TensorInfo:
+def _tensor_info(name, path, info, data_start, fsize, keep_unknown: bool = False) -> TensorInfo:
     try:
         dtype = info["dtype"]
         shape = tuple(int(x) for x in info["shape"])
         b, e = (int(x) for x in info["data_offsets"])
     except (KeyError, TypeError, ValueError) as ex:
         raise SafetensorsFormatError(f"{path}: bad entry for {name!r}: {ex}") from ex
-    if dtype not in DTYPE_SIZE:
-        raise SafetensorsFormatError(f"{path}: {name!r} has unknown dtype {dtype!r}")
+    known = isinstance(dtype, str) and dtype in DTYPE_SIZE
+    if not known and not (keep_unknown and isinstance(dtype, str)):
+        raise UnknownDtypeError(f"{path}: {name!r} has unknown dtype {dtype!r}")
     if any(s < 0 for s in shape):
         raise SafetensorsFormatError(f"{path}: {name!r} has negative dim")
-    n_elem = int(np.prod(shape, dtype=np.int64)) if shape else 1
-    if not (0 <= b <= e) or e - b != n_elem * DTYPE_SIZE[dtype]:
-        raise SafetensorsFormatError(
-            f"{path}: {name!r} byte range [{b},{e}) does not match {dtype}{list(shape)}")
+    if not known:
+        # 知らない dtype (keep): 要素のバイト数が分からないので、範囲の向きだけを確かめる (大きさの検査はしない)
+        if not (0 <= b <= e):
+            raise SafetensorsFormatError(f"{path}: {name!r} byte range [{b},{e}) is not a range")
+    else:
+        n_elem = int(np.prod(shape, dtype=np.int64)) if shape else 1
+        if not (0 <= b <= e) or e - b != n_elem * DTYPE_SIZE[dtype]:
+            raise SafetensorsFormatError(
+                f"{path}: {name!r} byte range [{b},{e}) does not match {dtype}{list(shape)}")
     if data_start + e > fsize:
         raise SafetensorsFormatError(f"{path}: {name!r} extends past end of file")
     return TensorInfo(name=name, path=path, dtype=dtype, shape=shape,
@@ -273,7 +316,10 @@ def hash_tensors(index: ShardIndex, names: Iterable[str], workers: int = 4,
 # --------------------------------------------------------------------------- loading
 
 def load_tensor(info: TensorInfo) -> np.ndarray:
-    """1 テンソルを読む。浮動小数は BF16/F16/F32 → float32、F64 → float64。整数はそのまま。"""
+    """1 テンソルを読む。浮動小数は BF16/F16/F32 → float32、F64 → float64。整数はそのまま。F8_E8M0 は符号 (uint8)
+    のまま (値には直さない)。知らない dtype は ``UnknownDtypeError`` (読む前に)。"""
+    if info.dtype not in DTYPE_SIZE:
+        raise UnknownDtypeError(f"{info.path}: {info.name!r} has unknown dtype {info.dtype!r}; its values cannot be read")
     raw = np.fromfile(info.path, dtype=np.uint8, count=info.nbytes, offset=info.offset)
     if raw.size != info.nbytes:
         raise OSError(f"short read in {info.path} for {info.name}")
@@ -290,7 +336,7 @@ def load_tensor(info: TensorInfo) -> np.ndarray:
         # 符号化された値そのもの (スケールは掛けない)。
         a = decode_float_codes(raw, FP8_FORMATS[_FP8_DTYPE_FMT[dt]]).astype(np.float32)
     else:
-        np_dt = {"BOOL": "?", "U8": "u1", "I8": "i1", "I16": "<i2", "U16": "<u2",
+        np_dt = {"BOOL": "?", "U8": "u1", "I8": "i1", "F8_E8M0": "u1", "I16": "<i2", "U16": "<u2",
                  "I32": "<i4", "U32": "<u4", "I64": "<i8", "U64": "<u8"}[dt]
         a = raw.view(np_dt).copy()
     return a.reshape(info.shape)
@@ -333,7 +379,9 @@ def diff_models(base: ShardIndex, deriv: ShardIndex, workers: int = 4,
                 progress: Callable[[int, int], None] | None = None) -> dict:
     """共通テンソルを両側で sha256 し、変更テンソルを列挙する。
 
-    dtype か shape が違うテンソルも、バイト列が違えば changed に入る。
+    dtype か shape が違うテンソルも、バイト列が違えば changed に入る。この版が知らない dtype のテンソルも同じ
+    (sha256 はバイト列だけで決まる)。1 本のテンソルは ``HASH_BUF`` (8 MiB) のかたまりで読むので、巨大なテンソルでも
+    メモリは workers × 2 × 8 MiB ほどで済む (テンソルの大きさによらない)。
     返り値は JSON にそのまま書ける dict (リストはすべてソート済み)。
     """
     keys = compare_keys(base, deriv)
@@ -343,11 +391,16 @@ def diff_models(base: ShardIndex, deriv: ShardIndex, workers: int = 4,
         return n, tensor_sha256(base[n]), tensor_sha256(deriv[n])
 
     hashes = {}
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+    ex = ThreadPoolExecutor(max_workers=max(1, workers))
+    try:
         for i, (n, hb, hd) in enumerate(ex.map(one, common)):
             hashes[n] = (hb, hd)
             if progress:
                 progress(i + 1, len(common))
+    except BaseException:                       # 止められたとき (SIGTERM・Ctrl-C) は、まだ始めていない分を取り消す
+        ex.shutdown(wait=False, cancel_futures=True)
+        raise
+    ex.shutdown(wait=True)
     changed = sorted(n for n, (hb, hd) in hashes.items() if hb != hd)
     by_cls: dict = {}
     for n in changed:

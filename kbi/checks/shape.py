@@ -2,6 +2,20 @@
 
 出力は ``kbi.report`` スキーマ (check = "shape")。時刻・ホストは本体に含めない。
 
+変更テンソルの列挙 (①) は、両側にある全テンソルのバイト列の sha256 の比べで、dtype によらない (この版が知らない dtype の
+テンソルも数える)。値の解析 (②③) は、両側が浮動小数 (BF16 / F16 / F32 / F64) で形が同じ変更テンソルだけ。解析して
+いない変更テンソルは、行の status に理由を残す:
+
+- ``skipped_dtype_or_shape``: 浮動小数でない dtype (FP8・整数・知らない dtype など) か、両側で dtype・形が違う。知らない
+  dtype のときは行に ``reason`` と ``unknown_dtype`` を足す (値は読まない)。
+- ``skipped_memory``: メモリの見張りが、解析に要るメモリが使えるメモリに収まらないと見積もって読まずに飛ばした。
+- ``skipped_too_large``: 実行の引数 max_tensor_elements (CLI ``--max-tensor-elements``) を超えたので読まずに飛ばした。
+
+どれも「解析できなかった変更」で、宣言照合では fail 側 (``changed.unanalyzed``。明示の allow_unanalyzed = true でだけ
+外れ、そのときも中身の規則は被覆されない)。メモリの見張りの考え方と言葉は quant static と同じ (``kbi.core.memguard``)。
+
+``results.claim_limits`` は、このレポートから言えること・言えないことの機械可読の記録 (固定の英語の文と真偽値)。
+
     from kbi.checks.shape import run_shape
     rep = run_shape(base_dir, deriv_dir, declaration=decl_dict_or_path, method="numpy")
     determinism.write_report("out/shape.json", rep)
@@ -15,10 +29,266 @@ from typing import Callable
 import numpy as np
 
 from .. import adapters
-from ..core import declare, direction, finding_guide as fgd, io_safetensors as io, json_schema, svd
+from ..core import declare, direction, finding_guide as fgd, io_safetensors as io, json_schema, memguard, svd
 
 FLOAT_DTYPES = {"BF16", "F16", "F32", "F64"}
 DEFAULT_AXIS_THRESHOLD = 0.9999
+MAX_LISTED = 50
+
+# 解析していない変更テンソルの行の status (どれも宣言照合の changed.unanalyzed に数える。declare.UNANALYZED_STATUSES)
+STATUS_SKIPPED_DTYPE = "skipped_dtype_or_shape"
+STATUS_SKIPPED_MEMORY = "skipped_memory"
+STATUS_SKIPPED_TOO_LARGE = "skipped_too_large"
+UNANALYZED_STATUSES = declare.UNANALYZED_STATUSES
+
+# --------------------------------------------------------------------------- 大きすぎるテンソルを飛ばす上限
+#
+# 実行の引数 max_tensor_elements (CLI --max-tensor-elements。宣言のキーではない)。既定 (None) では飛ばさない。指定した
+# ときだけ params.max_tensor_elements と results.skipped_too_large を出し、既定のメモリの見張りの代わりにこの上限だけを使う
+
+MAX_TENSOR_ELEMENTS_RULE = (
+    "a changed tensor whose number of elements (the product of its shape) exceeds max_tensor_elements is not read and "
+    "not analyzed: its row has status skipped_too_large with a reason, it counts as an unanalyzed change and fails "
+    "the default rule changed.unanalyzed (allow_unanalyzed = false), and with allow_unanalyzed = true it stays "
+    "uncovered by the content rules (not judged, which is not a pass); the tensor is still counted as changed "
+    "(its bytes were hashed), but what the change is was not examined")
+
+# --------------------------------------------------------------------------- メモリの見張り (既定で有効)
+#
+# 明示の上限 (max_tensor_elements) を渡さない実行では、変更テンソルを読む前に、その解析に要るメモリを要素数から見積もり、
+# その時点で使えるメモリ (MemAvailable と cgroup の残り) の MEMORY_GUARD_FRACTION に収まらないテンソルを読まずに飛ばす
+# (解析は 1 本ずつなので、ワーカーの数では割らない。--workers は sha256 の段の数で、その段は 1 本あたり 8 MiB の
+# かたまりで読む)。何も飛ばさなかった実行のレポートは、見張りの無い実行と同じバイト。
+#
+# 1 要素あたりの見積もり (バイト)。2026-12-15 の実測 (numpy 経路、BF16 と F32、約 3,355 万要素、最大の常駐メモリから
+# 小さな入力の分 36 MB を引いて要素数で割った値) に 2 割ほどの余裕を足した:
+# - matrix (2 次元): 実測 81 (4096×8192・1024×32768・2048×8192、書く側と読む側、BF16 と F32 で同じ)
+# - experts (3 次元のエキスパート束): 束全体の読み込みが実測 13〜14、切り出し 1 枚の解析が matrix と同じ
+#   (8×2048×2048 と 64×1024×512 で確かめた)。見積もり = 全要素 × experts_whole + 1 枚の要素 × matrix
+# - elementwise (1 次元と、分解しない 3 次元以上): 実測 32
+MEMORY_GUARD_FRACTION = memguard.GUARD_FRACTION
+MEMORY_BYTES_PER_ELEMENT = {"matrix": 96, "experts_whole": 16, "elementwise": 40}
+MEMORY_GUARD_RULE = (
+    "without an explicit max_tensor_elements, the memory the analysis of a changed tensor needs is estimated from its "
+    "number of elements before it is read (bytes_per_element by path: a 2-D tensor is matrix; a 3-D expert bundle is "
+    "experts_whole for the whole tensor plus matrix for one slice; other tensors are elementwise), and a tensor whose "
+    f"estimate exceeds the budget ({MEMORY_GUARD_FRACTION:g} of the memory available at that moment) is not read and "
+    "not analyzed: its row has status skipped_memory with a reason, it counts as an unanalyzed change and fails the "
+    "default rule changed.unanalyzed (allow_unanalyzed = false), and with allow_unanalyzed = true it stays uncovered "
+    "by the content rules (not judged, which is not a pass); the tensor is still counted as changed (its bytes were "
+    "hashed); the estimate is a rough guide and the result depends on the machine and its load at the time")
+MEMORY_GUARD_NOT_APPLIED = ("the available memory could not be read on this machine, so the memory guard did not "
+                            "work for at least one tensor")
+
+
+def _available_memory_bytes() -> int | None:
+    """いま使えるメモリ (バイト)。読めなければ None (見張りは働かない)。単体テストで差し替える。"""
+    return memguard.available_memory_bytes()
+
+
+def _n_elements(shape) -> int:
+    return int(math.prod(int(d) for d in shape))
+
+
+def _check_max_tensor_elements(v) -> int | None:
+    """max_tensor_elements の値の確認: None (飛ばさない) か 1 以上の整数。"""
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, np.integer)) or int(v) < 1:
+        raise ValueError(f"max_tensor_elements must be a positive integer or None; got {v!r}")
+    return int(v)
+
+
+def memory_path(shape, expert_axis) -> str:
+    """解析の経路 (見積もりの 1 要素あたりのバイト数を決める): matrix / experts / elementwise。"""
+    nd = len(shape)
+    if nd == 2:
+        return "matrix"
+    if nd == 3 and expert_axis is not None:
+        return "experts"
+    return "elementwise"
+
+
+def estimate_bytes(shape, expert_axis) -> tuple:
+    """(経路, 見積もりのバイト数, 見積もりの内訳)。"""
+    n = _n_elements(shape)
+    path = memory_path(shape, expert_axis)
+    b = MEMORY_BYTES_PER_ELEMENT
+    if path == "matrix":
+        return path, n * b["matrix"], {"bytes_per_element": b["matrix"]}
+    if path == "experts":
+        n_slice = n // max(1, int(shape[expert_axis]))
+        return path, n * b["experts_whole"] + n_slice * b["matrix"], {
+            "bytes_per_element": b["experts_whole"], "slice_elements": n_slice,
+            "slice_bytes_per_element": b["matrix"]}
+    return path, n * b["elementwise"], {"bytes_per_element": b["elementwise"]}
+
+
+class MemoryGuard:
+    """変更テンソルを読む前の見積もりと、使えるメモリとの比べ (MEMORY_GUARD_RULE)。``available`` は使えるメモリを返す
+    関数 (既定はこのモジュールの ``_available_memory_bytes``。単体テストで小さい値に差し替える)。"""
+
+    workers = 1                                 # 解析は 1 本ずつ
+
+    def __init__(self, available: Callable[[], int | None] | None = None):
+        self._available = available
+        self.unreadable = False                 # 使えるメモリを読めなかった (見張りが働かなかった) か
+
+    def available(self) -> int | None:
+        f = self._available or _available_memory_bytes
+        return f()
+
+    def check(self, shape, expert_axis) -> dict | None:
+        """収まらなければ記録 (行の skipped_memory の中身) を返す。収まる・使えるメモリを読めないなら None。"""
+        path, est, detail = estimate_bytes(shape, expert_axis)
+        avail = self.available()
+        if avail is None:
+            self.unreadable = True
+            return None
+        budget = memguard.budget_bytes(avail, self.workers)
+        if est <= budget:
+            return None
+        return {"n_elements": _n_elements(shape), "path": path, **detail, "estimated_bytes": est,
+                "available_bytes": int(avail), "budget_bytes": budget, "workers": self.workers}
+
+
+def _memory_skipped_reason(m: dict) -> str:
+    gb = memguard.gb
+    how = (f"{m['n_elements']} elements x {m['bytes_per_element']} bytes" if m["path"] != "experts" else
+           f"{m['n_elements']} elements x {m['bytes_per_element']} bytes + one slice of {m['slice_elements']} elements "
+           f"x {m['slice_bytes_per_element']} bytes")
+    return (f"not analyzed: the estimated memory for this tensor ({gb(m['estimated_bytes'])}, {how}) exceeds the "
+            f"memory budget ({gb(m['budget_bytes'])} = {MEMORY_GUARD_FRACTION:g} of {gb(m['available_bytes'])} "
+            "available); the tensor was not read (memory guard)")
+
+
+def _too_large_reason(n: int, limit: int) -> str:
+    return (f"not analyzed: {n} elements exceed max_tensor_elements = {limit} (a limit given for this run); the "
+            "tensor was not read")
+
+
+def _unknown_dtype_reason(unk: dict) -> str:
+    names = ", ".join(sorted(set(unk.values())))
+    return (f"not analyzed: dtype {names} is not known to this version; the tensor is counted as changed from the "
+            "sha256 of its bytes, and its values were not read")
+
+
+def _skipped_memory_summary(rows: list) -> dict:
+    """results.skipped_memory (見張りで飛ばしたテンソルがあるときだけ)。"""
+    sk = sorted((r for r in rows if r.get("status") == STATUS_SKIPPED_MEMORY), key=lambda r: r["tensor"])
+    return {"n_tensors": len(sk), "n_elements": sum(r["skipped_memory"]["n_elements"] for r in sk),
+            "tensors": [{"tensor": r["tensor"], **{k: r["skipped_memory"][k] for k in
+                                                  ("n_elements", "estimated_bytes", "budget_bytes")}}
+                        for r in sk[:MAX_LISTED]],
+            "rule": MEMORY_GUARD_RULE}
+
+
+def _skipped_too_large_summary(rows: list, limit: int) -> dict:
+    """results.skipped_too_large (上限を指定した実行だけ。0 本でも出す)。"""
+    sk = sorted((r for r in rows if r.get("status") == STATUS_SKIPPED_TOO_LARGE), key=lambda r: r["tensor"])
+    return {"limit": limit, "n_tensors": len(sk),
+            "n_elements": sum(r["skipped_too_large"]["n_elements"] for r in sk),
+            "tensors": [{"tensor": r["tensor"], "n_elements": r["skipped_too_large"]["n_elements"]}
+                        for r in sk[:MAX_LISTED]],
+            "rule": MAX_TENSOR_ELEMENTS_RULE}
+
+
+def skipped_verdict_notes(rows: list, limit: int | None) -> list:
+    """読まずに飛ばしたテンソルがあるときの verdict の注記 (該当があるときだけ)。"""
+    out = []
+    sk = sorted((r for r in rows if r.get("status") == STATUS_SKIPPED_TOO_LARGE), key=lambda r: r["tensor"])
+    if limit is not None and sk:
+        out.append(f"{len(sk)} changed tensor(s) with {sum(r['skipped_too_large']['n_elements'] for r in sk)} elements "
+                   f"in all were skipped because they exceed max_tensor_elements = {limit} (e.g. "
+                   + ", ".join(r["tensor"] for r in sk[:3])
+                   + "; results.skipped_too_large); they were not analyzed, count as unanalyzed changes and are "
+                     "never a pass")
+    sk = sorted((r for r in rows if r.get("status") == STATUS_SKIPPED_MEMORY), key=lambda r: r["tensor"])
+    if sk:
+        out.append(f"{len(sk)} changed tensor(s) with {sum(r['skipped_memory']['n_elements'] for r in sk)} elements in "
+                   "all were skipped because their estimated memory exceeds what was available (memory guard; e.g. "
+                   + ", ".join(r["tensor"] for r in sk[:3])
+                   + "; results.skipped_memory); they were not analyzed, count as unanalyzed changes and are never "
+                     "a pass")
+    return out
+
+
+# --------------------------------------------------------------------------- このレポートから言えること・言えないこと
+
+CLAIM_LIMITS_CANNOT = (
+    "that the derivative behaves like the base, or is safe or clean: no model was run and behaviour was not examined",
+    "that a changed tensor which was not analyzed (results.claim_limits.values_analyzed) changed only in a benign "
+    "way: such a tensor is known to differ, and nothing else is known about the difference",
+    "that files other than the safetensors weights (tokenizer, chat template, config, bundled code, pickles) are "
+    "unchanged: they are examined by the files check, not by this one",
+)
+CLAIM_LIMITS_ENUMERATION = ("sha256 of the bytes of every tensor present on both sides, whatever its dtype "
+                            "(results.diff.counts, results.diff.changed_tensors); tensors present on one side only "
+                            "are listed in results.diff.keyset")
+CLAIM_LIMITS_ANALYSIS = ("values are analyzed (spectrum, direction) only for changed tensors that are BF16 / F16 / "
+                         "F32 / F64 on both sides with the same shape and that fit in memory (rows with status "
+                         "analyzed or not_decomposed_*); the other changed tensors are only known to differ")
+
+
+def claim_limits(diff: dict, rows: list, changed_names: list, only: list | None) -> dict:
+    """``results.claim_limits``: このレポートから言えること・言えないこと (固定の英語の文と真偽値。数は diff と rows から)。"""
+    c = diff["counts"]
+    by_parent: dict = {}
+    for r in rows:
+        by_parent.setdefault(r["parent"], set()).add(r["status"])
+    not_an: dict = {}
+    n_an = 0
+    for n, sts in by_parent.items():
+        bad = sorted(sts & set(UNANALYZED_STATUSES))
+        if bad:
+            not_an[bad[0]] = not_an.get(bad[0], 0) + 1
+        else:
+            n_an += 1
+    n_outside = len(changed_names) - len(by_parent)        # only= で解析の対象から外した変更テンソル
+    return {
+        "weights_compared": True,
+        "enumeration": CLAIM_LIMITS_ENUMERATION,
+        "all_tensors_byte_identical": (c["changed"] == 0 and c["only_in_base"] == 0 and c["only_in_deriv"] == 0),
+        "values_analyzed": {
+            "scope": CLAIM_LIMITS_ANALYSIS,
+            "n_changed_tensors": len(changed_names),
+            "n_changed_tensors_analyzed": n_an,
+            "n_changed_tensors_not_analyzed": sum(not_an.values()) + n_outside,
+            "not_analyzed_by_reason": {**dict(sorted(not_an.items())),
+                                       **({"not_selected_by_only": n_outside} if n_outside else {})},
+        },
+        "behavior_checked": False,
+        "cannot_conclude": list(CLAIM_LIMITS_CANNOT),
+    }
+
+
+# --------------------------------------------------------------------------- 途中経過の文 (画面用。レポートには関わらない)
+
+def diff_counts_text(counts: dict, lang: str = "en") -> str:
+    """sha256 の照合が終わった時点の数え上げの 1 行。"""
+    c = counts
+    if lang == "ja":
+        return (f"変更のあるテンソル: {c['changed']:,} / 共通 {c['common']:,} 本 (変更なし {c['unchanged']:,}、"
+                f"原盤だけ {c['only_in_base']:,}、派生だけ {c['only_in_deriv']:,})。全テンソルのバイトの sha256 で比べた数")
+    return (f"tensors that differ: {c['changed']:,} of {c['common']:,} common (unchanged {c['unchanged']:,}; only in "
+            f"base {c['only_in_base']:,}; only in derivative {c['only_in_deriv']:,}); counted by the sha256 of the "
+            "bytes of every tensor")
+
+
+def _progress_text(kind: str, lang: str, **k) -> str:
+    ja = lang == "ja"
+    if kind == "hash":
+        return (f"テンソルの sha256 の照合 {k['i']}/{k['n']}" if ja else f"hashing tensors (sha256) {k['i']}/{k['n']}")
+    head = (f"変更のあるテンソルの解析 {k['i']}/{k['n']}" if ja else f"analyzing tensors that differ {k['i']}/{k['n']}")
+    if kind == "row":
+        return f"{head} {k['text']}"
+    if kind == "skip":
+        return f"{head} {k['name']}: " + ("解析していない" if ja else "not analyzed") + f" ({k['status']}) {k['why']}"
+    return head + (f" (ここまで: 解析した行 {k['n_rows']:,}、解析していないテンソル {k['n_skipped']:,} 本)" if ja else
+                   f" (so far: {k['n_rows']:,} analyzed row(s), {k['n_skipped']:,} tensor(s) not analyzed)")
+
+
+PROGRESS_EVERY = 2000               # 解析していないテンソルが続くとき、この本数ごとに途中経過を 1 行出す
 
 
 def _stats_1d(W: np.ndarray, D: np.ndarray) -> dict:
@@ -103,8 +373,19 @@ def run_shape(base_dir: str, deriv_dir: str, declaration=None, method: str = "nu
               fit_components: int | None = None, workers: int = 4, adapter: str | None = None,
               only: list | None = None, vectors_out: str | None = None,
               floor_ratio_flag: float = 2.0, spectral_ratio_flag: float = 2.0,
-              progress: Callable[[str], None] | None = None) -> dict:
+              progress: Callable[[str], None] | None = None,
+              max_tensor_elements: int | None = None, memory_guard: bool = True,
+              on_diff: Callable[[dict], None] | None = None,
+              on_row: Callable[[int, int, dict], None] | None = None, progress_lang: str = "en") -> dict:
     """shape 検査を実行し、kbi.report (check="shape") を返す。
+
+    max_tensor_elements: 要素数がこれを超える変更テンソルを読まずに飛ばす (メモリの都合で使う実行の引数。宣言のキーでは
+    ない。飛ばしたテンソルは解析しておらず、changed.unanalyzed で fail 側)。None (既定) なら飛ばさない。
+    memory_guard: 真 (既定) で、max_tensor_elements を渡さないとき、読む前に見積もったメモリが使えるメモリに収まらない
+    変更テンソルを飛ばす (``MEMORY_GUARD_RULE``)。max_tensor_elements を渡すと、明示の上限だけを使う。
+    on_diff: sha256 の照合が終わった時点で、数え上げの結果 (``results.diff`` と同じ dict) を渡して 1 回呼ぶ (解析より前)。
+    on_row: 行を 1 つ作るたびに (済んだ変更テンソルの数, 解析する変更テンソルの数, 行) で呼ぶ。どちらも途中経過の記録用。
+    progress_lang: progress に渡す文の言語 (ja / en。レポートには関わらない)。
 
     declaration: dict / パス / None。only: 解析するテンソル名を限定する (列挙は常に全件)。
     fit_components: 当てはめる成分数 K。None なら宣言の per_tensor.fit_components、それも無ければ 1。
@@ -131,17 +412,43 @@ def run_shape(base_dir: str, deriv_dir: str, declaration=None, method: str = "nu
     if K < 1:
         raise ValueError("fit_components must be >= 1")
     fit_model = pt.get("floor_model", direction.FIT_PROJECTION)
+    max_tensor_elements = _check_max_tensor_elements(max_tensor_elements)
+    guard = MemoryGuard() if (memory_guard and max_tensor_elements is None) else None
 
-    bi, di = io.ShardIndex.from_dir(base_dir), io.ShardIndex.from_dir(deriv_dir)
+    # 知らない dtype のテンソルがあっても全体を止めない (sha256 の数え上げには入れ、値は読まない)
+    bi = io.ShardIndex.from_dir(base_dir, unknown_dtype=io.UNKNOWN_DTYPE_KEEP)
+    di = io.ShardIndex.from_dir(deriv_dir, unknown_dtype=io.UNKNOWN_DTYPE_KEEP)
     ad = adapters.detect(base_dir, name=adapter)
 
     def prog(i, n):
         if i % 200 == 0 or i == n:
-            log(f"hashed {i}/{n}")
+            log(_progress_text("hash", progress_lang, i=i, n=n))
 
     diff = io.diff_models(bi, di, workers=workers, progress=prog)
     changed_names = diff["changed_tensors"]
-    targets = [n for n in changed_names if only is None or n in set(only)]
+    only_set = set(only) if only is not None else None
+    targets = set(n for n in changed_names if only_set is None or n in only_set)
+    n_targets = len(targets)
+    log(diff_counts_text(diff["counts"], progress_lang))
+    if on_diff:
+        on_diff(diff)
+    n_done = n_skipped = n_rows_an = 0
+
+    def emit(row):
+        if on_row:
+            on_row(n_done, n_targets, row)
+
+    def skip(row):
+        """解析していない行を足す (メモリ・上限で飛ばした行は 1 行ずつ、ほかは PROGRESS_EVERY 本ごとに画面に出す)。"""
+        nonlocal n_skipped
+        rows.append(row)
+        n_skipped += 1
+        emit(row)
+        if row["status"] != STATUS_SKIPPED_DTYPE:
+            log(_progress_text("skip", progress_lang, i=n_done, n=n_targets, name=row["tensor"], status=row["status"],
+                               why=row.get("reason", "")))
+        elif n_done % PROGRESS_EVERY == 0:
+            log(_progress_text("count", progress_lang, i=n_done, n=n_targets, n_rows=n_rows_an, n_skipped=n_skipped))
 
     changed, rows, unresolved, shape_mismatch = [], [], [], []
     vec_res: dict = {}            # 残差側の第 1 成分ベクトル (層間の軸の一致用)
@@ -161,14 +468,33 @@ def run_shape(base_dir: str, deriv_dir: str, declaration=None, method: str = "nu
                                    "hidden_size": ad.hidden_size})
         if n not in targets:
             continue
+        n_done += 1
         if bt.dtype not in FLOAT_DTYPES or dt.dtype not in FLOAT_DTYPES or bt.shape != dt.shape:
-            rows.append({"tensor": n, "parent": n, "expert": None, "role": rd,
-                         "status": "skipped_dtype_or_shape"})
+            row = {"tensor": n, "parent": n, "expert": None, "role": rd, "status": STATUS_SKIPPED_DTYPE}
+            unk = {side: t.dtype for side, t in (("base", bt), ("deriv", dt)) if t.dtype not in io.DTYPE_SIZE}
+            if unk:                             # この版が知らない dtype のときだけ (ほかの入力の行は変わらない)
+                row.update({"reason": _unknown_dtype_reason(unk), "unknown_dtype": unk})
+            skip(row)
             continue
+        n_el = _n_elements(bt.shape)
+        if max_tensor_elements is not None and n_el > max_tensor_elements:   # MAX_TENSOR_ELEMENTS_RULE
+            skip({"tensor": n, "parent": n, "expert": None, "role": rd, "status": STATUS_SKIPPED_TOO_LARGE,
+                  "reason": _too_large_reason(n_el, max_tensor_elements),
+                  "skipped_too_large": {"n_elements": n_el, "limit": max_tensor_elements}})
+            continue
+        if guard is not None:                   # 収まらないと見積もったテンソルは読まない (MEMORY_GUARD_RULE)
+            m_ = guard.check(bt.shape, role.expert_axis)
+            if m_ is not None:
+                skip({"tensor": n, "parent": n, "expert": None, "role": rd, "status": STATUS_SKIPPED_MEMORY,
+                      "reason": _memory_skipped_reason(m_), "skipped_memory": m_})
+                continue
         W, D = io.load_tensor(bt), io.load_tensor(dt)
         if W.ndim < 2:
             rows.append({"tensor": n, "parent": n, "expert": None, "role": rd,
                          "status": "not_decomposed_ndim_lt_2", "elementwise": _stats_1d(W, D)})
+            n_rows_an += 1
+            emit(rows[-1])
+            log(_progress_text("row", progress_lang, i=n_done, n=n_targets, text=f"{n} not_decomposed_ndim_lt_2"))
             continue
         if W.ndim == 2:
             slices = [(None, W, D)]
@@ -181,6 +507,9 @@ def run_shape(base_dir: str, deriv_dir: str, declaration=None, method: str = "nu
         else:
             rows.append({"tensor": n, "parent": n, "expert": None, "role": rd,
                          "status": "not_decomposed_ndim_gt_2", "elementwise": _stats_1d(W, D)})
+            n_rows_an += 1
+            emit(rows[-1])
+            log(_progress_text("row", progress_lang, i=n_done, n=n_targets, text=f"{n} not_decomposed_ndim_gt_2"))
             continue
         for e, Ws, Ds in slices:
             name = n if e is None else f"{n}[{e}]"
@@ -190,6 +519,7 @@ def run_shape(base_dir: str, deriv_dir: str, declaration=None, method: str = "nu
                    "side_used": side if role.side else f"{side} (role unknown; default)",
                    "spectral": st, "direction": dr}
             rows.append(row)
+            n_rows_an += 1
             if UV is not None:
                 U, V = UV
                 if role.tower == "language" and role.side is not None:
@@ -199,10 +529,14 @@ def run_shape(base_dir: str, deriv_dir: str, declaration=None, method: str = "nu
                         vec_save[f"{name}::u{k + 1}"] = U[:, k]
                         vec_save[f"{name}::v{k + 1}"] = V[:, k]
             c1 = (dr or {}).get("components", [{}])[0]
-            log(f"{i + 1}/{len(changed_names)} {name} rel={st['rel_norm']:.4g} "
-                f"rank99={st['rank99']} K={(dr or {}).get('n_components')} q={c1.get('q')} "
-                f"lam={c1.get('lambda')} floor_ratio={(dr or {}).get('floor_ratio')} "
-                f"spec_ratio={(dr or {}).get('residual_spectral_ratio')}")
+            rel = st["rel_norm"]
+            log(_progress_text(
+                "row", progress_lang, i=n_done, n=n_targets,
+                text=f"{name} rel={'n/a' if rel is None else format(rel, '.4g')} "
+                     f"rank99={st['rank99']} K={(dr or {}).get('n_components')} q={c1.get('q')} "
+                     f"lam={c1.get('lambda')} floor_ratio={(dr or {}).get('floor_ratio')} "
+                     f"spec_ratio={(dr or {}).get('residual_spectral_ratio')}"))
+            emit(row)
         del W, D
 
     # 層間の軸の一致: モジュールごと、および残差側の全ベクトル
@@ -245,11 +579,17 @@ def run_shape(base_dir: str, deriv_dir: str, declaration=None, method: str = "nu
                   "residual_spectral_ratio_gt": spectral_ratio_flag,
                   "spectral_tensors": sflags},
     }
+    if max_tensor_elements is not None:         # 上限を指定した実行だけ (0 本でも)
+        results["skipped_too_large"] = _skipped_too_large_summary(rows, max_tensor_elements)
+    if any(r["status"] == STATUS_SKIPPED_MEMORY for r in rows):     # 見張りで飛ばしたときだけ
+        results["skipped_memory"] = _skipped_memory_summary(rows)
     partial = _partial(only, changed_names)
     results["declaration_check"] = declare.check(decl, results, partial=partial)
+    _add_skip_notes(results, max_tensor_elements)
     results["verdict"] = results["declaration_check"]["verdict"]
     results["verdict_notes"] = results["declaration_check"].get("verdict_notes", [])
     results["finding_guide"] = fgd.shape_report_guide(results["declaration_check"].get("rules"), "en")
+    results["claim_limits"] = claim_limits(diff, rows, changed_names, only)
 
     if vectors_out and vec_save:
         os.makedirs(os.path.dirname(os.path.abspath(vectors_out)), exist_ok=True)
@@ -285,9 +625,49 @@ def run_shape(base_dir: str, deriv_dir: str, declaration=None, method: str = "nu
         "through (from residual_spectral_ratio_max / floor_ratio_max); 'unbounded' if neither is "
         "declared",
     ]
-    return json_schema.make_report(
+    notes.append("results.diff counts every tensor by the sha256 of its bytes, whatever its dtype; values are analyzed "
+                 "only for changed tensors that are BF16 / F16 / F32 / F64 on both sides with the same shape; rows "
+                 "with status skipped_dtype_or_shape / skipped_memory / skipped_too_large are changed tensors that "
+                 "were not analyzed (results.claim_limits says what this report does and does not establish)")
+    if max_tensor_elements is not None:         # 上限を指定した実行だけ (飛ばした本数によらない)
+        params["max_tensor_elements"] = {"limit": max_tensor_elements, "source": "run argument (not a declaration key)",
+                                         "rule": MAX_TENSOR_ELEMENTS_RULE}
+        if results["skipped_too_large"]["n_tensors"]:
+            notes.append(f"this run was given max_tensor_elements = {max_tensor_elements}: changed tensors with more "
+                         "elements were skipped and not analyzed (results.skipped_too_large); a run with a limit "
+                         "analyzes less than a run without one and is never a pass while any tensor is skipped")
+        else:
+            notes.append(f"this run was given max_tensor_elements = {max_tensor_elements}: no changed tensor to "
+                         "analyze has more elements, so none was skipped (results.skipped_too_large)")
+    if "skipped_memory" in results:
+        # 見張りが飛ばしたときだけ (飛ばさなければ params に何も足さない。使えるメモリを読めずに働かなかったことは
+        # レポートの本体に入れず、runinfo と画面にだけ出す)
+        params["memory_guard"] = {"fraction_of_available": MEMORY_GUARD_FRACTION, "workers": 1,
+                                  "bytes_per_element": dict(MEMORY_BYTES_PER_ELEMENT),
+                                  "source": "default of this run (an explicit max_tensor_elements replaces it; "
+                                            "memory_guard = False / --no-memory-guard turns it off)",
+                                  "rule": MEMORY_GUARD_RULE}
+        notes.append("the memory guard skipped changed tensors whose estimated memory exceeded what was available "
+                     "(results.skipped_memory); they were not analyzed, and a run on a machine with more free memory "
+                     "analyzes more; the run is never a pass while any tensor is skipped")
+    if any("unknown_dtype" in r for r in rows) or bi.unknown_dtype or di.unknown_dtype:
+        notes.append("some tensors have a dtype this version does not know (inputs.*.unknown_dtype): they are counted "
+                     "as changed or unchanged from the sha256 of their bytes, their values are never read, and the "
+                     "header check 'byte range = number of elements x element size' could not be done for them")
+    rep = json_schema.make_report(
         "shape", {"base": bi.describe(), "deriv": di.describe()}, params, results, notes,
         runinfo=runinfo)
+    if guard is not None and guard.unreadable:  # 本体には入れない (<レポート名>.runinfo.json と画面)
+        rep.setdefault(json_schema.RUNINFO_KEY, {})["memory_guard_not_applied"] = MEMORY_GUARD_NOT_APPLIED
+    return rep
+
+
+def _add_skip_notes(results: dict, limit: int | None) -> None:
+    """読まずに飛ばしたテンソルがあるとき、宣言照合の verdict の注記に足す (該当があるときだけ)。"""
+    extra = skipped_verdict_notes(results["rows"], limit)
+    if extra:
+        dc = results["declaration_check"]
+        dc["verdict_notes"] = list(dc.get("verdict_notes") or []) + extra
 
 
 def _partial(only, changed_names):
@@ -337,6 +717,7 @@ def apply_declaration(report: dict, declaration) -> dict:
     only = rep["params"].get("only")
     partial = _partial(only, [c["tensor"] for c in res["changed"]]) if only else None
     res["declaration_check"] = declare.check(decl, res, partial=partial)
+    _add_skip_notes(res, ((rep["params"].get("max_tensor_elements") or {}).get("limit")))
     res["verdict"] = res["declaration_check"]["verdict"]
     res["verdict_notes"] = res["declaration_check"].get("verdict_notes", [])
     res["finding_guide"] = fgd.shape_report_guide(res["declaration_check"].get("rules"), "en")

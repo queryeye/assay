@@ -127,7 +127,8 @@ class Source:
         self.path = os.path.abspath(path)
         if os.path.isdir(self.path):
             self.kind = "safetensors"
-            self.st = io.ShardIndex.from_dir(self.path)
+            # 知らない dtype のテンソルがあっても全体を止めない (そのテンソルは値を読まず、理由つきの未対応にする)
+            self.st = io.ShardIndex.from_dir(self.path, unknown_dtype=io.UNKNOWN_DTYPE_KEEP)
             cfg_p = os.path.join(self.path, "config.json")
             self.config = None
             if os.path.exists(cfg_p):

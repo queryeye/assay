@@ -2284,18 +2284,26 @@ _sh("changed.all_layers_in_range",
 
 _sh("changed.unanalyzed",
     ("解析できなかった変更",
-     "dtype や形の違いで差分の形を解析できない変更がある (fail 側の既定。detail は failures の tensor・status)。",
-     "原盤と dtype の違う書き出し、形を変えた派生。",
-     "そのテンソルの差分の形は見ていないので、申告に無い改変があっても分からない。",
-     "failures の status を見る。原盤と同じ dtype・形の配布物があればそれと比べる。説明に書かれている場合に限り、"
+     "差分の形を解析していない変更がある (fail 側の既定。detail は failures の tensor・status)。status は "
+     "skipped_dtype_or_shape (dtype や形の違い、この版の知らない dtype)、skipped_memory (メモリの見張りが読まずに"
+     "飛ばした)、skipped_too_large (--max-tensor-elements の上限を超えた) のどれか。",
+     "原盤と dtype の違う書き出し、形を変えた派生、量子化済みの配布物、使えるメモリに収まらない大きなテンソル。",
+     "そのテンソルは変更があると分かっているが、差分の形は見ていないので、申告に無い改変があっても分からない。",
+     "failures の status と、レポートの rows の reason を見る。skipped_memory・skipped_too_large は、メモリの大きい"
+     "機械で実行し直すか上限を外す。原盤と同じ dtype・形の配布物があればそれと比べる。説明に書かれている場合に限り、"
      "changed.allow_unanalyzed を true にする。"),
     ("unanalyzed change",
-     "some changes could not be analyzed because of a dtype or shape difference (fail-side default; tensor, status "
-     "in failures)",
-     "an export with a dtype different from the base, a derivative with changed shapes",
-     "the difference of those tensors was not analyzed, so undeclared changes would not be visible",
-     "look at status in failures; compare with a release of the same dtype and shape as the base if there is one; "
-     "set changed.allow_unanalyzed to true only if it is described"),
+     "some changes were not analyzed (fail-side default; tensor, status in failures); status is one of "
+     "skipped_dtype_or_shape (a dtype or shape difference, or a dtype this version does not know), skipped_memory "
+     "(the memory guard skipped the tensor without reading it) and skipped_too_large (over the --max-tensor-elements "
+     "limit)",
+     "an export with a dtype different from the base, a derivative with changed shapes, a quantized release, a "
+     "large tensor that does not fit in the available memory",
+     "those tensors are known to differ, but the difference was not analyzed, so undeclared changes would not be "
+     "visible",
+     "look at status in failures and at reason in the rows of the report; for skipped_memory and skipped_too_large "
+     "run again on a machine with more memory or without the limit; compare with a release of the same dtype and "
+     "shape as the base if there is one; set changed.allow_unanalyzed to true only if it is described"),
     cases=("default",))
 
 _PT_ACTION_JA = ("failures のテンソルと値を見て、レポートの results.rows で同じモジュールのほかの層と比べる。配布元の説明の"
