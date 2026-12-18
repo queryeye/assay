@@ -60,6 +60,21 @@ def _q_bf16(X):
     return c.astype(np.uint8).reshape(m, n), s
 
 
+def _q_pow2(X):
+    """2 のべき乗のスケールの量子化器 (scale = float32(amax) / 最大値 以上の最小の 2 のべき乗、codes = x / scale。
+    amax_div_fmax_pow2ceil:div で再現する)。2 のべき乗は表を引いて作る。"""
+    m, n = X.shape
+    fmax = np.float32(iox.float_format_max(E4M3))
+    A = np.abs(X).reshape(m // BLOCK, BLOCK, n // BLOCK, BLOCK).max(axis=(1, 3)).astype(np.float32)
+    table = np.array([np.ldexp(1.0, k) for k in range(-149, 128)], np.float64)
+    q = (A / fmax).astype(np.float32)
+    assert (q > 0).all()
+    s = table[np.searchsorted(table, q.astype(np.float64), side="left")].astype(np.float32)
+    full = np.repeat(np.repeat(s, BLOCK, 0), BLOCK, 1)
+    _, c = iox.round_to_format((X / full).astype(np.float32), E4M3)
+    return c.astype(np.uint8).reshape(m, n), s
+
+
 def make_pair(tmp_path, E=4, I=32, H=96, order="gate_up", transpose=False, drop=(), renumber=None,
               full_gu_shape=None, with_down=True, full_per_expert=False, seed=0, shared_shape=(64, 96), quant=_q):
     rng = np.random.default_rng(seed)
@@ -165,6 +180,32 @@ def test_bf16_quantizer_rows_reproduced_by_the_bf16_rule(tmp_path):
     assert any("12 of 12 re-quantized reproduced the bytes" in n for n in res["verdict_notes"])
     X = np.asarray(io.load_tensor(io.ShardIndex.from_dir(f)[f"{P}.down_proj"]))[0]
     assert (_q(X)[0] != _q_bf16(X)[0]).any()
+
+
+def test_pow2_quantizer_rows_reproduced_by_the_pow2_rule(tmp_path):
+    """2 のべき乗のスケールで量子化したエキスパートの行 (規則で対応づけた行) も、同名の行と同じ候補で再量子化し、最後の
+    2 のべき乗の組で再現する (記録は :div、符号の作り方は either)。幅は F32 のまま。前提: 合成のスケールは float32 の
+    規則のスケールと違う。"""
+    f, q = make_pair(tmp_path, quant=_q_pow2)
+    rep = run_quantstatic(f, q)
+    res = rep["results"]
+    rows = _bundle_rows(res)
+    assert len(rows) == 12
+    tag, tag_mul = F.FP8_POW2_RULES
+    assert [t for t, _, _ in F.FP8_REQUANT_RULES[-2:]] == [tag, tag_mul]
+    for r in rows + [next(r for r in res["rows"] if r["tensor"] == "model.layers.0.mlp.shared.weight")]:
+        rq = r["requant"]
+        assert rq["reproduced_by"] == [tag], r["tensor"]
+        assert rq["code_ops_reproducing"] == ["div", "mul_recip"]
+        assert rq["rules"][tag_mul]["checked_after_reproduction"] is True
+        assert not any(rq["rules"][t]["reproduced"] for t, _, _ in F.FP8_REQUANT_RULES[:5])
+        assert "bf16_rule_width" not in r["stats"]
+    assert res["fp8"]["expert_bundle"]["requant"] == {"n_attempted": 12, "n_reproduced": 12}
+    assert res["fp8"]["requant"]["reproduced_by"] == {tag: 13}
+    assert res["fp8"]["requant"]["reproduced_by_code_op"] == {"either": 13}
+    assert res["fp8"]["requant"]["code_op_mixed"] is False
+    X = np.asarray(io.load_tensor(io.ShardIndex.from_dir(f)[f"{P}.down_proj"]))[0]
+    assert (_q(X)[1] != _q_pow2(X)[1]).all()
 
 
 def test_bf16_rule_width_on_matched_rows(tmp_path):

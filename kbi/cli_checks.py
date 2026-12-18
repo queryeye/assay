@@ -273,13 +273,13 @@ def quant_static_lines(rep: dict, lang: str = DEFAULT_LANG) -> list:
         b = ts[0]["budget_bytes"] / 1e9 if ts else 0.0
         out.append(_tr(lang, f"メモリで飛ばしたテンソル: {skm['n_tensors']} 本 (要素数の合計 {skm['n_elements']:,}。"
                              f"{nm_ja}。使えるメモリから決めた枠 {b:.1f} GB に収まらないと見積もった)。読んでおらず、"
-                             "比べていない。未対応に数えるので pass にはならない (results.skipped_memory)。空きの多い機械か"
-                             " --workers 1 で流すか、--max-tensor-elements で上限を自分で決める",
+                             "比べていない。未対応に数えるので pass にはならない (results.skipped_memory)。空きの多い機械で"
+                             "流すか、--max-tensor-elements で上限を自分で決める",
                        f"tensors skipped for memory: {skm['n_tensors']} ({skm['n_elements']:,} elements in all; "
                        f"{nm_en}; estimated not to fit the budget of {b:.1f} GB set from the available memory). They "
                        "were not read and not compared, and count as unsupported, so the run is never a pass "
-                       "(results.skipped_memory). Run on a machine with more free memory or with --workers 1, or set "
-                       "a limit yourself with --max-tensor-elements"))
+                       "(results.skipped_memory). Run on a machine with more free memory, or set a limit yourself "
+                       "with --max-tensor-elements"))
     if (rep.get("_runinfo") or {}).get("memory_guard_not_applied"):     # 本体には無い (runinfo にだけ書く)
         out.append(_tr(lang, "メモリの見張りは働かなかった: この機械では使えるメモリを読めなかった。大きなテンソルで"
                              "メモリが足りなくなるなら --max-tensor-elements で上限を決める",
@@ -663,11 +663,12 @@ def setup_quant(p) -> None:
                            "and a relative error limit are declared for it)"))
     q.add_argument("--workers", type=int, default=1,
                    help=_h("同時に調べるテンソルの数 (スレッド。既定 1。1 つにつき 1 本のテンソルをメモリに持つ。レポートは"
-                           "この数によらない。ただしメモリの見張りの枠はこの数で割るので、見張りがテンソルを飛ばすときは"
-                           "飛ばすものが変わりうる)",
+                           "この数によらない。メモリの見張りの枠は全ワーカーで分け合い、並べて収まらないテンソルは前の"
+                           "テンソルが終わるのを待つので、大きいテンソルが続くあいだは同時に調べる数がこれより減る)",
                            "number of tensors checked at the same time (threads; default 1); each holds one tensor in "
-                           "memory; the report does not depend on this number, except that the memory guard divides its "
-                           "budget by it, so what the guard skips can change"))
+                           "memory; the report does not depend on this number. The workers share the one budget of the "
+                           "memory guard, and a tensor that does not fit beside the ones in progress waits for them to "
+                           "finish, so while large tensors are being checked fewer run at the same time"))
     q.add_argument("--spectral-device", help=_h("スペクトル比を torch で計算するデバイス (例 cuda:0)",
                                                 "device for computing the spectral ratio with torch (e.g. cuda:0)"))
     q.add_argument("--full-alt", action="append", metavar="PATH",
@@ -688,13 +689,15 @@ def setup_quant(p) -> None:
                            "a pass)"))
     q.add_argument("--no-memory-guard", action="store_true",
                    help=_h("メモリの見張りを止める。既定 (--max-tensor-elements なし) では、テンソルを読む前に要るメモリを"
-                           "要素数から見積もり、そのとき使えるメモリの 8 割をワーカーの数で割った値に収まらないテンソルを"
-                           "読まずに飛ばす (飛ばしたテンソルは確かめておらず、画面とレポートに出し、pass にはならない)",
+                           "要素数から見積もり、ほかのテンソルを調べていない状態で使えるメモリの 8 割に収まらないテンソルを"
+                           "読まずに飛ばす (--workers が 2 以上なら全ワーカーでこの枠を分け合い、並べて収まらないテンソルは"
+                           "待つ。飛ばしたテンソルは確かめておらず、画面とレポートに出し、pass にはならない)",
                            "turn off the memory guard. By default (without --max-tensor-elements), the memory a tensor "
                            "needs is estimated from its number of elements before it is read, and a tensor that does "
-                           "not fit in 80%% of the memory available at that moment divided by the number of workers is "
-                           "skipped without reading it (skipped tensors are not checked, are shown on screen and in "
-                           "the report, and the run is never a pass)"))
+                           "not fit in 80%% of the memory available while no other tensor is being checked is skipped "
+                           "without reading it (with --workers above 1 the workers share this budget, and a tensor "
+                           "that does not fit beside the others waits; skipped tensors are not checked, are shown on "
+                           "screen and in the report, and the run is never a pass)"))
     cli._lang_option(q)
     q.set_defaults(fn=cmd_quant)
     q = qsp.add_parser("cross", help=_h("挙動クロスチェック (quantcross)", "behavioural cross-check (quantcross)"),

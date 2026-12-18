@@ -1,5 +1,5 @@
-"""長い実行の守り: メモリの見張り (quant static)、途中経過と未完の部分レポート (quant static・quant cross)、
---names が当たらないときの案内 (quant static)、自己不一致の注記 (quant cross)。
+"""長い実行の守り: メモリの見張り (quant static。全ワーカーで 1 つの枠を分け合う予約を含む)、途中経過と未完の部分
+レポート (quant static・quant cross)、--names が当たらないときの案内 (quant static)、自己不一致の注記 (quant cross)。
 
 どれも合成の小さな固定データで確かめる。メモリの見張りは使えるメモリを小さい値に差し替えて飛ばす経路を通し、止め方は
 子プロセスに SIGTERM・SIGKILL を送って確かめる (子プロセスの中で 1 本目の後を遅くして、途中で止まるようにする)。
@@ -10,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 import numpy as np
@@ -23,6 +24,7 @@ from kbi import cli  # noqa: E402
 from kbi.checks import quantcross as qc  # noqa: E402
 from kbi.checks import quantstatic as QS  # noqa: E402
 from kbi.core import determinism  # noqa: E402
+from kbi.core import memguard  # noqa: E402
 from kbi.core import partial  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -120,14 +122,16 @@ def test_explicit_limit_replaces_the_memory_guard(tmp_path, monkeypatch):
     assert QS.run_quantstatic(f, q, declaration=DECL, memory_guard=False)["results"]["verdict"] == "pass"
 
 
-def test_memory_guard_divides_by_workers_and_counts_sources(tmp_path, monkeypatch):
-    f, q = _pair(tmp_path)
+def test_memory_guard_does_not_depend_on_workers_and_counts_sources(tmp_path, monkeypatch):
+    f, q = _pair(tmp_path, n_extra=6)
     bpe = QS.MEMORY_BYTES_PER_ELEMENT["whole_spectral"]
-    # ワーカー 1 つなら SMALL も BIG も収まり、4 つなら BIG だけ収まらない
+    # BIG は 1 本だけなら収まる (枠は BIG の見積もりの 1.1 倍)。枠をワーカーの数で割らないので、ワーカーが増えても飛ばない
     monkeypatch.setattr(QS, "_available_memory_bytes", lambda: int(32768 * bpe * 1.1 / QS.MEMORY_GUARD_FRACTION))
-    assert "skipped_memory" not in QS.run_quantstatic(f, q, workers=1)["results"]
-    r4 = QS.run_quantstatic(f, q, workers=4)["results"]
-    assert [t["tensor"] for t in r4["skipped_memory"]["tensors"]] == [BIG]
+    off = determinism.dumps(QS.run_quantstatic(f, q, memory_guard=False))
+    for w in (1, 2, 4, 8):
+        rep = _within(60, lambda w=w: QS.run_quantstatic(f, q, workers=w))
+        assert "skipped_memory" not in rep["results"] and "memory_guard" not in rep["params"]
+        assert determinism.dumps(rep) == off              # 何も飛ばさなければ、見張りの無い実行と同じバイト
     g = QS.MemoryGuard(1, available=lambda: 10 ** 12)
     assert g.check(QS._Source(f), BIG, "affine", True, QS.SPECTRAL_MAX_ELEMS) is None
     m = QS.MemoryGuard(1, available=lambda: 1).check(QS._Source(f), BIG, "affine", True, QS.SPECTRAL_MAX_ELEMS,
@@ -136,6 +140,313 @@ def test_memory_guard_divides_by_workers_and_counts_sources(tmp_path, monkeypatc
     # スペクトル比を計算しない実行は、行列全体の経路の値を使わない
     m2 = QS.MemoryGuard(1, available=lambda: 1).check(QS._Source(f), BIG, "affine", False, QS.SPECTRAL_MAX_ELEMS)
     assert m2["path"] == "other" and m2["bytes_per_element"] == QS.MEMORY_BYTES_PER_ELEMENT["other"]
+
+
+def _within(seconds, fn):
+    """fn を別スレッドで走らせ、seconds 秒で終わらなければ失敗にする (待ちが解けずに止まったままになるのを見つける)。"""
+    box = {}
+
+    def run():
+        try:
+            box["value"] = fn()
+        except BaseException as e:      # noqa: BLE001 (呼び出し側へそのまま渡す)
+            box["error"] = e
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(seconds)
+    assert not t.is_alive(), f"did not finish within {seconds} s (a tensor is still waiting for memory?)"
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+def test_memory_guard_skips_only_what_does_not_fit_alone_whatever_the_workers(tmp_path, monkeypatch):
+    """1 本だけでも収まらないテンソルは、ワーカーの数によらず飛ぶ。記録も同じ (レポートが同じバイト)。"""
+    f, q = _pair(tmp_path, n_extra=6)
+    avail = _budget_between_small_and_big(monkeypatch)
+    reps = {w: _within(60, lambda w=w: QS.run_quantstatic(f, q, declaration=DECL, workers=w)) for w in (1, 3, 8)}
+    for w, rep in reps.items():
+        res = rep["results"]
+        assert [t["tensor"] for t in res["skipped_memory"]["tensors"]] == [BIG]
+        rows = {r["tensor"]: r for r in res["rows"]}
+        sm = rows[BIG]["skipped_memory"]
+        assert sm["available_bytes"] == avail and sm["budget_bytes"] == int(avail * QS.MEMORY_GUARD_FRACTION)
+        assert sm["estimated_bytes"] > sm["budget_bytes"] and "workers" not in sm
+        assert "no other tensor in progress" in rows[BIG]["reason"] and "worker" not in rows[BIG]["reason"]
+        assert sum(1 for r in res["rows"] if "skipped_memory" in r) == 1     # ほかは全部測った
+        assert "workers" not in rep["params"]["memory_guard"]
+        assert rep["params"]["memory_guard"]["rule"] == QS.MEMORY_GUARD_RULE
+    assert determinism.dumps(reps[1]) == determinism.dumps(reps[3]) == determinism.dumps(reps[8])
+    assert "divided by the number of workers" not in QS.MEMORY_GUARD_RULE
+
+
+def test_memory_guard_with_one_worker_decides_as_before(tmp_path):
+    """ワーカーが 1 つのときの判断は、これまでの決め方 (見積もり > その時点の使えるメモリ × 0.8 なら飛ばす) と同じ。"""
+    f, _ = _pair(tmp_path)
+    src = QS._Source(f)
+    est = 32768 * QS.MEMORY_BYTES_PER_ELEMENT["whole_spectral"]
+    seen = []
+    for avail in (1, est, int(est / QS.MEMORY_GUARD_FRACTION) - 2, int(est / QS.MEMORY_GUARD_FRACTION) + 2,
+                  2 * est, 10 ** 12):
+        g = QS.MemoryGuard(1, available=lambda a=avail: a)
+        held, m = g.enter(src, BIG, "affine", True, QS.SPECTRAL_MAX_ELEMS)
+        old_skips = est > int(avail * QS.MEMORY_GUARD_FRACTION) // 1
+        assert (m is not None) == old_skips
+        seen.append(old_skips)
+        if m is None:
+            assert held == est
+            g.release(held)
+        else:
+            assert held == 0 and m["budget_bytes"] == int(avail * QS.MEMORY_GUARD_FRACTION)
+            assert m["available_bytes"] == avail and m["estimated_bytes"] == est
+        assert g._shared._reserved == 0 and g._shared._running == 0
+    assert True in seen and False in seen
+    # テンソルごとに測り直す (前のテンソルのときの値を使い回さない)
+    vals = iter([10 ** 12, 1, 10 ** 12])
+    g = QS.MemoryGuard(1, available=lambda: next(vals))
+    out = []
+    for _ in range(3):
+        held, m = g.enter(src, BIG, "affine", True, QS.SPECTRAL_MAX_ELEMS)
+        out.append(m is None)
+        if m is None:
+            g.release(held)
+    assert out == [True, False, True]
+
+
+def test_memory_guard_reservations_stay_within_the_budget_and_everything_finishes(tmp_path, monkeypatch):
+    """同時に走るテンソルの見積もりの合計は枠を超えない。待ちが起きても全部のテンソルを測り終える。"""
+    f, q = _pair(tmp_path, n_extra=10)
+    bpe = QS.MEMORY_BYTES_PER_ELEMENT["whole_spectral"]
+    avail = int(32768 * bpe * 1.3 / QS.MEMORY_GUARD_FRACTION)     # BIG と小さいテンソル数本までが並んで収まる
+    budget = int(avail * QS.MEMORY_GUARD_FRACTION)
+    monkeypatch.setattr(QS, "_available_memory_bytes", lambda: avail)
+    lock = threading.Lock()
+    state = {"now": 0, "peak": 0, "n": 0, "together": 0, "running": 0}
+    real = QS._measure_tensor
+
+    def slow(full, fn, *a, **k):
+        est = int(np.prod(full.shape(fn))) * bpe
+        with lock:
+            state["now"] += est
+            state["running"] += 1
+            state["n"] += 1
+            state["peak"] = max(state["peak"], state["now"])
+            state["together"] = max(state["together"], state["running"])
+        try:
+            time.sleep(0.03)
+            return real(full, fn, *a, **k)
+        finally:
+            with lock:
+                state["now"] -= est
+                state["running"] -= 1
+    monkeypatch.setattr(QS, "_measure_tensor", slow)
+    rep = _within(120, lambda: QS.run_quantstatic(f, q, workers=6))
+    assert "skipped_memory" not in rep["results"]
+    assert state["n"] == len(rep["results"]["rows"]) == 13      # 全部測った
+    assert 0 < state["peak"] <= budget
+    assert state["together"] >= 2                               # 並んで走ってはいる (1 本ずつに落ちていない)
+    assert state["now"] == 0
+
+
+def test_memory_guard_returns_the_reservation_when_the_measurement_fails(tmp_path, monkeypatch):
+    f, q = _pair(tmp_path)
+    full, quant = QS._Source(f), QS._Source(q)
+    fn, qn, tr = next(p for p in QS.pair_names(full, quant)[0] if p[0] == BIG)
+    g = QS.MemoryGuard(4, available=lambda: 1 << 50)
+    real = QS._measure_tensor
+
+    def boom(*a, **k):
+        assert g._shared._reserved == 32768 * QS.MEMORY_BYTES_PER_ELEMENT["whole_spectral"]    # 測定中は予約がある
+        raise RuntimeError("measurement failed")
+    monkeypatch.setattr(QS, "_measure_tensor", boom)
+    with pytest.raises(RuntimeError, match="measurement failed"):
+        QS.check_tensor(full, fn, quant, qn, tr, memory_guard=g)
+    assert g._shared._reserved == 0 and g._shared._running == 0
+    monkeypatch.setattr(QS, "_measure_tensor", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):                      # 途中で止められたときも返る
+        QS.check_tensor(full, fn, quant, qn, tr, memory_guard=g)
+    assert g._shared._reserved == 0 and g._shared._running == 0
+    monkeypatch.setattr(QS, "_measure_tensor", real)
+    assert _within(60, lambda: QS.check_tensor(full, fn, quant, qn, tr, memory_guard=g))["kind"] == "affine"
+    # 実行の中で 1 本が失敗しても、待っているワーカーが残って止まったままにならない
+    monkeypatch.setattr(QS, "_available_memory_bytes",
+                        lambda: int(32768 * 110 * 1.05 / QS.MEMORY_GUARD_FRACTION))
+
+    def fail_big(full_, fn_, *a, **k):
+        if fn_ == BIG:
+            time.sleep(0.05)
+            raise RuntimeError("measurement failed")
+        return real(full_, fn_, *a, **k)
+    monkeypatch.setattr(QS, "_measure_tensor", fail_big)
+    with pytest.raises(RuntimeError, match="measurement failed"):
+        _within(60, lambda: QS.run_quantstatic(f, q, workers=3))
+
+
+def test_memory_guard_with_several_sources_reserves_once_and_returns_it(tmp_path, monkeypatch):
+    """フル精度の元が複数の経路 (check_tensor_multi) も同じ予約に乗る: 外側で 1 回だけ予約し、終われば返す。"""
+    f, q = _pair(tmp_path, n_extra=4)
+    f2 = str(tmp_path / "full2.gguf")
+    shutil.copy(f, f2)
+    bpe = QS.MEMORY_BYTES_PER_ELEMENT["whole_spectral"]
+    avail = int(32768 * bpe * 1.1 / QS.MEMORY_GUARD_FRACTION)
+    monkeypatch.setattr(QS, "_available_memory_bytes", lambda: avail)
+    off = determinism.dumps(QS.run_quantstatic([f, f2], q, memory_guard=False))
+    for w in (1, 4):
+        rep = _within(120, lambda w=w: QS.run_quantstatic([f, f2], q, workers=w))
+        assert "skipped_memory" not in rep["results"] and determinism.dumps(rep) == off
+    fulls, quant = [QS._Source(f), QS._Source(f2)], QS._Source(q)
+    cands = QS.pair_names_multi(fulls, quant)[5]
+    (fn, qn), cs = next((k, v) for k, v in cands.items() if k[0] == BIG)
+    g = QS.MemoryGuard(4, available=lambda: avail)
+    seen = []
+    real = QS._measure_tensor_multi
+
+    def spy(*a, **k):
+        seen.append((g._shared._reserved, g._shared._running))
+        return real(*a, **k)
+    monkeypatch.setattr(QS, "_measure_tensor_multi", spy)
+    row = _within(60, lambda: QS.check_tensor_multi(fulls, fn, quant, qn, cs, memory_guard=g))
+    assert seen == [(32768 * bpe, 1)] and "full_source" in row
+    assert g._shared._reserved == 0 and g._shared._running == 0
+    monkeypatch.setattr(QS, "_measure_tensor_multi", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("failed")))
+    with pytest.raises(RuntimeError, match="failed"):
+        QS.check_tensor_multi(fulls, fn, quant, qn, cs, memory_guard=g)
+    assert g._shared._reserved == 0 and g._shared._running == 0
+    # 1 本だけでも収まらなければ、どの元も読まずに飛ばす (ワーカーの数によらない)
+    monkeypatch.setattr(QS, "_measure_tensor_multi", real)
+    _budget_between_small_and_big(monkeypatch)
+    for w in (1, 4):
+        res = _within(120, lambda w=w: QS.run_quantstatic([f, f2], q, workers=w))["results"]
+        assert [t["tensor"] for t in res["skipped_memory"]["tensors"]] == [BIG]
+        r = next(r for r in res["rows"] if r["tensor"] == BIG)
+        assert len(r["skipped_memory"]["available_on"]) == 2 and "full_source" not in r
+
+
+# ---- 分け合う枠そのもの (kbi.core.memguard.SharedBudget)
+
+def test_shared_budget_never_exceeds_the_budget_and_never_deadlocks():
+    b = memguard.SharedBudget(lambda: 1000)                   # 枠は 800
+    ests = [500, 300, 300, 700, 100, 800, 50, 400, 400, 250, 790, 10] * 4
+    lock = threading.Lock()
+    st = {"now": 0, "peak": 0, "done": 0, "refused": 0}
+
+    def work(est):
+        held, refused = b.acquire(est)
+        if refused is not None:
+            with lock:
+                st["refused"] += 1
+            return
+        with lock:
+            st["now"] += est
+            st["peak"] = max(st["peak"], st["now"])
+        try:
+            time.sleep(0.005)
+        finally:
+            with lock:
+                st["now"] -= est
+                st["done"] += 1
+            b.release(held)
+    ts = [threading.Thread(target=work, args=(e,), daemon=True) for e in ests]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(60)
+    assert not any(t.is_alive() for t in ts)
+    assert st["done"] == len(ests) and st["refused"] == 0      # 1 本なら収まるものは、待ってでも必ず走る
+    assert st["peak"] <= 800 and b.peak_reserved <= 800 and b.n_waited > 0
+    assert b._reserved == 0 and b._running == 0 and not b._waiting
+
+
+def test_shared_budget_refuses_only_when_alone_and_keeps_arrival_order():
+    b = memguard.SharedBudget(lambda: 1000)
+    assert b.acquire(801) == (0, {"available_bytes": 1000, "budget_bytes": 800})    # 1 本でも収まらない: 飛ばす
+    assert b._reserved == 0 and b._running == 0
+    held_a, _ = b.acquire(600)
+    order = []
+
+    def later(name, est, hold):
+        held, refused = b.acquire(est)
+        order.append((name, refused))
+        hold.wait(30)
+        if refused is None:
+            b.release(held)
+    go = threading.Event()
+    big = threading.Thread(target=later, args=("big", 900, go), daemon=True)   # 走っているものがあるうちは飛ばさずに待つ
+    big.start()
+    _until(lambda: len(b._waiting) == 1)
+    small = threading.Thread(target=later, args=("small", 100, go), daemon=True)   # 600 + 100 は収まるが、列の後ろで待つ
+    small.start()
+    _until(lambda: len(b._waiting) == 2)
+    time.sleep(0.05)
+    assert order == []                                        # どちらもまだ入っていない (小さい方が追い越さない)
+    b.release(held_a)                                         # 何も走っていない状態になる: 先頭 (big) がそこで決まる
+    _until(lambda: len(order) == 2)
+    assert order[0][0] == "big" and order[0][1] == {"available_bytes": 1000, "budget_bytes": 800}
+    assert order[1] == ("small", None)
+    go.set()
+    big.join(30)
+    small.join(30)
+    assert not big.is_alive() and not small.is_alive() and b._reserved == 0 and b._running == 0
+
+
+def _until(cond, seconds=30.0):
+    t0 = time.time()
+    while not cond():
+        assert time.time() - t0 < seconds, "the condition was not reached in time"
+        time.sleep(0.005)
+
+
+def test_shared_budget_does_not_subtract_running_tensors_twice():
+    """走っているテンソルが使った分だけ「使えるメモリ」が減っていても、その分をもう一度予約として引かない。"""
+    used = {"own": 0, "others": 0}
+    b = memguard.SharedBudget(lambda: 1000 - used["own"] - used["others"])     # 枠は 800
+    h1, r1 = b.acquire(400)
+    used["own"] += 400                                        # 1 本目が見積もりどおりに使った
+    h2, r2 = _within(30, lambda: b.acquire(400))              # 残りを 600 と見て 400 + 400 > 480 としない
+    assert r1 is None and r2 is None and b._reserved == 800
+    used["own"] += 400
+    b.release(h1)
+    used["own"] -= 400
+    # 途中でほかの処理がメモリを取ったら、古い基準 (1000) のまま入れない: 待って、空いたところで測り直す
+    used["others"] = 500
+    out = []
+    t = threading.Thread(target=lambda: out.append(b.acquire(300)), daemon=True)
+    t.start()
+    _until(lambda: len(b._waiting) == 1)
+    time.sleep(0.05)
+    assert out == []                                          # min(1000, 100 + 400) × 0.8 = 400 < 400 + 300
+    b.release(h2)
+    used["own"] -= 400
+    t.join(30)
+    assert out == [(300, None)]                               # 何も走っていない: 500 × 0.8 = 400 に収まる
+    b.release(300)
+    assert b._reserved == 0 and b._running == 0
+
+
+def test_shared_budget_with_unreadable_memory_never_waits_and_abort_wakes_waiters():
+    b = memguard.SharedBudget(lambda: None)
+    assert _within(30, lambda: [b.acquire(10 ** 15) for _ in range(3)]) == [(0, None)] * 3
+    assert b.unreadable and b._reserved == 0
+    for _ in range(3):
+        b.release(0)
+    assert b._running == 0
+    b2 = memguard.SharedBudget(lambda: 1000)
+    held, _ = b2.acquire(700)
+    err = []
+
+    def wait():
+        try:
+            b2.acquire(700)
+        except memguard.GuardAborted as e:
+            err.append(e)
+    t = threading.Thread(target=wait, daemon=True)
+    t.start()
+    _until(lambda: len(b2._waiting) == 1)
+    b2.abort()                                                # 実行が止められた: 待っているものは測り始めない
+    t.join(30)
+    assert not t.is_alive() and len(err) == 1 and not b2._waiting
+    b2.release(held)
+    assert b2._reserved == 0 and b2._running == 0
 
 
 def test_memory_guard_with_unreadable_memory_says_so(tmp_path, monkeypatch, capsys):

@@ -22,6 +22,18 @@
   ``code_ops_reproducing`` の div・mul_recip・either は BF16 の組でも再現するかを言わない (``div_bf16`` は float32 の
   どの組でも再現しなかったテンソル)。作り方が混ざったかの判定 (``code_op_mixed``・注記) は float32 の 2 つの作り方の
   間だけで数える。
+  2 のべき乗のスケールの組 (``FP8_POW2_SCALE_RULE`` = ``amax_div_fmax_pow2ceil``: スケール = float32(amax) / 最大値
+  以上の最小の 2 のべき乗。``_pow2_ceil``) は、既存の 5 組のあとに ``:div``・``:mul_recip`` の順で試す (既存の組で
+  再現していたテンソルの ``reproduced_by`` は変わらない)。ある公開の FP8 のファイルのバイトを再現する試行から決めた
+  候補で、量子化器のソースから取ったものではない。スケールの dtype・フル精度側の dtype の条件は付けない (2 のべき乗は
+  どの dtype でも同じ値に書ける。根拠のファイルはスケールが F32、フル精度側が BF16)。2 のべき乗のスケールでは x / s と
+  x * (1 / s) は float32 で同じ値 (1 / s が有限のとき。下の ``FP8_POW2_SCALE_RULE`` の説明) なので、この組で再現した
+  テンソルは符号の作り方を区別できない。決め打ちにせず、ほかの組と同じく ``:div`` で再現したら ``:mul_recip`` も実際に
+  確かめ、両方で再現したものは ``code_ops_reproducing`` = ``["div", "mul_recip"]`` (集計では either) に数える。
+  either は「作り方が混ざったか」の判定に入らないので、この組で再現したテンソルが判定を動かすことは無い (1 / s が inf に
+  なるブロックがあるときだけ div か mul_recip の片方になる)。フル精度側が BF16 のとき x / s は BF16 でも表せる値
+  (結果が正規数の範囲) なので、この組の符号は BF16 に丸める作り方とも区別できない (確かめないし、数えない)。
+  幅 (u) は変えない (F32 のスケールは ``SCALE_U_F32`` のまま)。
 - 許容幅 (beyond_scale_rounding) の u: スケールが F32 なら ``SCALE_U_F32`` (2^-22。測る t は格納されたスケールに対する
   値なので、量子化器との差は逆数と積 (または商) を float32 で作る丸め 2 回分 (2^-23) で、その 2 倍の余裕。NVFP4 と同じ
   値)、ほかの dtype は ``measure.UNIT_ROUNDOFF`` のまま。ただし、BF16 の組 (下) で全バイトを再現した F32 のスケールの
@@ -59,9 +71,11 @@
   2 つ目が束のときは、規則の行は出て被覆の外になるが、``mapping.fp8`` と ``verdict_notes`` の FP8 の注記は出ない
   (判定は pass にならない)。
 
-紛れ込む余地 (符号の作り方を 2 通りにしたことと、BF16 の組を足したこと): 再現と認めるバイト列は、テンソルごとに
-float32 の 4 通り (スケールの規則 2 × 符号の作り方 2) と、条件を満たすテンソルでは BF16 の組の 1 通りを足した最大
-5 通りで、どれもフル精度側の値と規則 (と、量子化側のファイルが決める形式・スケールの配置・スケールの dtype。BF16 の組を
+紛れ込む余地 (符号の作り方を 2 通りにしたことと、BF16 の組・2 のべき乗のスケールの組を足したこと): 再現と認める
+バイト列は、テンソルごとに
+float32 の 4 通り (スケールの規則 2 × 符号の作り方 2) と、条件を満たすテンソルでは BF16 の組の 1 通り、2 のべき乗の
+スケールの組 (下の段落) を足した最大 7 通り (2 のべき乗の組の 2 通りは、1 / s が inf になるブロックが無ければ同じ
+バイト列なので、ふつうは 6 通り) で、どれもフル精度側の値と規則 (と、量子化側のファイルが決める形式・スケールの配置・スケールの dtype。BF16 の組を
 試すかはフル精度側の dtype とスケールの dtype で決まる) だけで決まる (量子化側が値を選ぶ余地は無く、選べるのはその
 どれに一致させるかだけ)。BF16 の組の符号は float32 の組の符号と、x / s の BF16 への丸めが形式の丸めの境をまたぐ要素で
 違い、その割合は float32 の作り方どうしの違いよりずっと大きい (入力しだいで、数 % になりうる。BF16 のスケールが正規数の
@@ -81,6 +95,12 @@ float32 の 4 通り (スケールの規則 2 × 符号の作り方 2) と、条
 数なので、ほかの行の数も変わらない)。残る事実: 既定の宣言で通る量子化に、float32 の組の符号と比べて要素の数 % が隣の値に
 ずれたもの (0.5 ステップ超は最大で約 0.5 + 1/32 ステップ。E4M3) が入る。これは ``n_over_half``・``frac_over_half``・
 ``max_dev_steps`` に出たまま残る。
+2 のべき乗のスケールの組: スケールは amax / 最大値 以上の最小の 2 のべき乗なので、amax / 最大値 の 1 倍以上 2 倍未満。
+ブロックの最大の要素の符号は形式の最大値の半分より大きく最大値以下 (商の float32 の丸めの分を除く) で、スケールが
+小さすぎる側にはずれない。丸めの刻みは float32 の組と比べて最大で 2 倍近く粗くなる (スケールが 2 倍近いブロック)。この組で認める
+バイト列もフル精度側の値と規則だけで決まる。float32 の組のバイト列との違いは大きい (スケールのバイトが違い、符号も
+多くの要素で違う) ので、float32 の組で再現するテンソルと取り違える余地は、amax / 最大値 がどのブロックでもちょうど
+2 のべき乗のとき (そのときは値が同じで、先に試す float32 の組の名前で記録する) だけ。
 """
 from __future__ import annotations
 
@@ -147,11 +167,37 @@ FP8_BF16_RULE_FULL_DTYPES = ("BF16",)
 FP8_BF16_RULE_SCALE_DTYPES = ("BF16", "F32")
 FP8_BF16_RULE_CONDITION = ("tried only when the full-precision tensor is BF16 and the stored scale is BF16 or F32, and "
                            "only after none of the float32 rules reproduced the bytes")
+# 2 のべき乗のスケールの規則: スケール = float32(amax) / float32(最大値) 以上の最小の 2 のべき乗 (商がちょうど 2 の
+# べき乗ならその値)。ある公開の FP8 のファイル (スケールは F32、128×128 のブロック) で、既存のどの組でも再現しなかった
+# テンソルのスケールと符号の全バイトがこの規則で再現したことから決めた候補で、量子化器のソースから取ったものではない。
+# amax が 0 のブロックはそのファイルに無かったので、0 のときの扱いには根拠が無い (既存の規則と同じく、スケール 0・
+# 符号 0 とする。道具の決め)。
+# 符号の作り方: s が 2 のべき乗で 1 / s が float32 で有限 (s >= 2^-127) なら、1 / s も誤差の無い 2 のべき乗で、
+# x / s と x * (1 / s) はどちらも同じ実数 x·2^-k を float32 に 1 回丸めた値になる (結果が非正規数や範囲外でも同じ)。
+# つまりこの規則では 2 つの作り方は同じバイト列を作り、どちらで作られたかは決められない。組は既存の作法のまま :div と
+# :mul_recip の 2 つを置き (:div が先)、:div で再現したら :mul_recip も実際に数えて確かめる。両方で再現したテンソルは
+# code_ops_reproducing が ["div", "mul_recip"] で、集計 (reproduced_by_code_op) では either。「div だけ」と数えると
+# 決められないことを決めたことになり、ほかのテンソルが mul_recip だけのとき「作り方が混ざった」と誤って言うので、
+# そうしない。s < 2^-127 (1 / s が inf。E4M3 で amax が約 1.3e-36 以下のブロック) では x * (1 / s) の符号は 0 でない
+# 要素がすべて最大値になり、x / s と食い違う (float32 の組の x * (1 / s) と同じ性質。そのブロックに 0 の要素があれば
+# 0 * inf = NaN で、:mul_recip はどんなバイトでも再現としない)。このときだけ片方で再現する
+FP8_POW2_SCALE_RULE = ("amax_div_fmax_pow2ceil",
+                       "scale = the smallest power of two >= float32(amax) / float32(fmt_max) (the quotient itself "
+                       "when it is a power of two; 0 when amax is 0)")
+FP8_POW2_RULES = tuple(f"{FP8_POW2_SCALE_RULE[0]}:{op}" for op, _ in FP8_CODE_OPS)
+FP8_POW2_RULE_NOTE = ("a candidate chosen because it reproduced the bytes of a published FP8 file, not taken from a "
+                      "quantizer's source; with a power-of-two scale x / scale and x * (1 / scale) are the same "
+                      "float32 value whenever 1 / scale is finite, so a tensor it reproduces normally fits both code "
+                      "constructions (counted as either); the case amax = 0 (scale 0, codes 0) is this tool's choice, "
+                      "with no evidence")
 # 再量子化で試す組 (この順に試し、再現した時点で止める)。符号の作り方 x / s を先に全部のスケールの規則で試すので、
-# x / s で再現するテンソルの reproduced_by は符号の作り方を足す前と同じスケールの規則になる。BF16 の組は最後 (float32 の
-# 4 組で再現していたテンソルの reproduced_by は変わらない)
+# x / s で再現するテンソルの reproduced_by は符号の作り方を足す前と同じスケールの規則になる。BF16 の組はそのあと (float32 の
+# 4 組で再現していたテンソルの reproduced_by は変わらない)。2 のべき乗のスケールの組は最後 (それまでの 5 組で再現して
+# いたテンソルの reproduced_by は変わらない。float32 のスケールの規則 FP8_SCALE_RULES には入れない: 入れると :div が
+# float32 の :mul_recip より先になり、既存の記録が変わりうる)
 FP8_REQUANT_RULES = (tuple((f"{st}:{op}", st, op) for op, _ in FP8_CODE_OPS for st, _ in FP8_SCALE_RULES)
-                     + ((FP8_BF16_RULE, FP8_BF16_SCALE_RULE[0], FP8_BF16_CODE_OP[0]),))
+                     + ((FP8_BF16_RULE, FP8_BF16_SCALE_RULE[0], FP8_BF16_CODE_OP[0]),)
+                     + tuple((f"{FP8_POW2_SCALE_RULE[0]}:{op}", FP8_POW2_SCALE_RULE[0], op) for op, _ in FP8_CODE_OPS))
 # F32 のスケールのときの許容幅の u (t は格納されたスケールに対する値なので、量子化器との差は逆数と積 (または商) を
 # float32 で作る丸め 2 回分 = 2^-23。余裕を見てその 2 倍。NVFP4 の SCALE_U と同じ)。ほかの dtype は UNIT_ROUNDOFF のまま
 SCALE_U_F32 = 2.0 ** -22
@@ -162,6 +208,8 @@ FP8_BF16_RULE_U = 2.0 ** -8
 FP8_CODE_RULE = ("codes = round_nearest_even(float32(x op scale)) with saturation, op = '/' (rule suffix ':div') or "
                  "'* float32(1 / scale)' (':mul_recip'), or, for the rule '" + FP8_BF16_RULE + "', "
                  "round_nearest_even(bfloat16(float32(x / scale))) with the scale rounded to bfloat16 (" + FP8_BF16_RULE_CONDITION
+                 + "); the rules '" + "', '".join(FP8_POW2_RULES) + "' use the same two float32 constructions with "
+                 "the scale rounded up to a power of two (" + FP8_POW2_RULE_NOTE
                  + "); stored scale = scale cast to the file's scale dtype; one rule per tensor, every code and scale "
                  "must match it")
 
@@ -198,6 +246,20 @@ def _round_bf16(a: np.ndarray) -> np.ndarray:
     from ...core.direction import round_to_bf16
     a = np.ascontiguousarray(a, dtype=np.float32)
     return np.where(np.isnan(a), a, round_to_bf16(a))
+
+
+def _pow2_ceil(q) -> np.ndarray:
+    """float32 の q (>= 0) 以上の最小の 2 のべき乗を float32 で返す (q がちょうど 2 のべき乗なら q)。log2 は使わず、
+    frexp (q = m·2^e、0.5 <= m < 1) と ldexp で誤差なく作る: m が 0.5 なら q そのもの (2^(e-1))、ほかは 2^e。非正規数も
+    同じ (2^-149 まで全部 float32 で表せる)。決め: 0 → 0 (符号は保つ。根拠となるデータは無い)、+inf → +inf、NaN → NaN、
+    2^127 を超える有限の値 → +inf (float32 にそれ以上の 2 のべき乗が無い)、負の値 → NaN (amax / 最大値 では起きない)。"""
+    q = np.ascontiguousarray(q, dtype=np.float32)
+    m, e = np.frexp(q)
+    with np.errstate(over="ignore", invalid="ignore"):
+        p = np.ldexp(np.float32(1), np.where(m == np.float32(0.5), e - 1, e)).astype(np.float32)
+    # 0・inf・NaN は frexp が m にそのまま返す (e は 0)。そのまま通す
+    p = np.where((q == 0) | ~np.isfinite(q), q, p)
+    return np.where(q < 0, np.float32(np.nan), p).astype(np.float32)
 
 
 def _fp8_scale_u(dtype) -> float:
@@ -258,7 +320,7 @@ def fp8_requant(X, codes_raw, fmt: io.FloatFormat, res: dict, index, full_dtype=
 
     out = {"attempted": True, "scale_dtype": sc["dtype"], "n_scales": int(amax.size),
            "n_codes": int(codes.size), "code_rule": FP8_CODE_RULE, "rules": {}}
-    scale_desc = dict(FP8_SCALE_RULES + (FP8_BF16_SCALE_RULE,))
+    scale_desc = dict(FP8_SCALE_RULES + (FP8_BF16_SCALE_RULE, FP8_POW2_SCALE_RULE))
     code_desc = dict(FP8_CODE_OPS + (FP8_BF16_CODE_OP,))
     bf16_ok = _bf16_rule_applies(full_dtype, sc["dtype"])
     scales: dict = {}           # スケールの規則 → (float32 のスケール, スケールのバイト一致数)
@@ -271,6 +333,8 @@ def fp8_requant(X, codes_raw, fmt: io.FloatFormat, res: dict, index, full_dtype=
                 s32 = (amax / fmax).astype(np.float32)
             elif st == FP8_BF16_SCALE_RULE[0]:
                 s32 = _round_bf16((amax / fmax).astype(np.float32))
+            elif st == FP8_POW2_SCALE_RULE[0]:
+                s32 = _pow2_ceil((amax / fmax).astype(np.float32))
             else:
                 s32 = (amax * np.float32(1.0 / float(fmax))).astype(np.float32)
             scales[st] = (s32, int((_cast_scale_bits(s32, sc["dtype"]) == stored_bits).sum()))
@@ -313,8 +377,14 @@ def fp8_requant(X, codes_raw, fmt: io.FloatFormat, res: dict, index, full_dtype=
                 # では、float32 の値が違う 2 つの規則が同じバイトになりうる)。float32 のスケールの値が確かめたものと
                 # 同じ規則は結果も同じなので確かめない (F32 のスケールでは、バイトが全部合う規則は値も同じ)。
                 # 記録の reproduced_by は先の 1 つのまま
+                # 2 のべき乗のスケールの組では、同じスケールの規則だけ確かめる (float32 の 2 つのスケールの規則の
+                # x * (1 / s) は、ここへ来る前に試して再現しなかった)。逆に、float32 の組で再現したときに 2 のべき乗の
+                # スケールの規則は確かめない (既存の記録を変えないため。F32 のスケールではバイトが全部合う規則は値も
+                # 同じなので、結果は変わらない。BF16・F16 のスケールで、値の違う 2 のべき乗のスケールが同じバイトになり、
+                # その x * (1 / s) だけが再現する場合は「x / s だけ」と数えたままになる)
                 checked = []
-                for st2 in [st] + [k for k, _ in FP8_SCALE_RULES if k != st]:
+                others = [] if st == FP8_POW2_SCALE_RULE[0] else [k for k, _ in FP8_SCALE_RULES if k != st]
+                for st2 in [st] + others:
                     s2, sb2 = scale_of(st2)
                     if st2 != st and (sb2 != out["n_scales"] or rep_of(s2) in checked):
                         continue
@@ -1024,11 +1094,12 @@ class FP8(QuantFormat):
     def params_extra(self, rows=None) -> dict:
         if not _fp8_rows(rows):
             return {}
-        sdesc = dict(FP8_SCALE_RULES + (FP8_BF16_SCALE_RULE,))
+        sdesc = dict(FP8_SCALE_RULES + (FP8_BF16_SCALE_RULE, FP8_POW2_SCALE_RULE))
         cdesc = dict(FP8_CODE_OPS + (FP8_BF16_CODE_OP,))
         return {"fp8": {
             "requant_rules": {tag: f"{sdesc[st]}; {cdesc[op]}"
                               + (f"; {FP8_BF16_RULE_CONDITION}" if tag == FP8_BF16_RULE else "")
+                              + (f"; {FP8_POW2_RULE_NOTE}" if tag in FP8_POW2_RULES else "")
                               for tag, st, op in FP8_REQUANT_RULES},
             "requant_order": "the rules are tried in this order: " + ", ".join(t for t, _, _ in FP8_REQUANT_RULES)
                              + " (x / scale under every float32 scale rule first; the keys of requant_rules and of "
@@ -1038,9 +1109,13 @@ class FP8(QuantFormat):
                              "(checked_after_reproduction) with the same scale rule and then with any other scale rule "
                              "whose scale bytes all match and whose float32 scale differs (stopping at the first "
                              "that reproduces), and "
-                             "requant.code_ops_reproducing lists the code constructions that reproduce; the last rule, "
-                             + FP8_BF16_RULE + ", is " + FP8_BF16_RULE_CONDITION + ", so it is not evaluated on a "
-                             "tensor that a float32 rule reproduces",
+                             "requant.code_ops_reproducing lists the code constructions that reproduce; the rule "
+                             + FP8_BF16_RULE + " is " + FP8_BF16_RULE_CONDITION + ", so it is not evaluated on a "
+                             "tensor that a float32 rule reproduces; the last rules, " + " and ".join(FP8_POW2_RULES)
+                             + ", are tried after all the others on any tensor (" + FP8_POW2_RULE_NOTE + "), and when "
+                             "the first of them reproduces, the second is evaluated too (checked_after_reproduction) "
+                             "but no other scale rule is; when one of the first four rules reproduces, the "
+                             "power-of-two scale rule is not among the scale rules evaluated with x * (1 / scale)",
             "requant_rule_conditions": {FP8_BF16_RULE: {
                 "full_dtype": list(FP8_BF16_RULE_FULL_DTYPES), "scale_dtype": list(FP8_BF16_RULE_SCALE_DTYPES),
                 "after": "none of the float32 rules reproduced the bytes"}},
@@ -1128,7 +1203,9 @@ def _reproduced_ops(fp8_rows) -> dict:
     再現)、either (float32 のどちらの作り方でも再現。スケールのバイトが合う規則の中で、x / s で再現した規則と x * (1 / s)
     で再現した規則は違ってもよい)、div_bf16 (BF16 の組で再現。float32 の 4 組のどれでも再現しなかったテンソルにだけ
     試すので「float32 の作り方では再現しない」と同じ)。float32 の組で再現したテンソルに BF16 の組は試さないので、div・
-    mul_recip・either の本数は BF16 の組でも再現するかを言わない。"""
+    mul_recip・either の本数は BF16 の組でも再現するかを言わない。2 のべき乗のスケールの組 (``FP8_POW2_RULES``) で再現した
+    テンソルは、2 つの作り方が同じ値になるので、ふつう either に入る (実際に両方を数えた結果。1 / s が inf のブロックが
+    あるときだけ div か mul_recip)。"""
     out: dict = {}
     for r in fp8_rows:
         ops = (r.get("requant") or {}).get("code_ops_reproducing")

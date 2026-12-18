@@ -63,7 +63,9 @@
      照合する。スケールの計算規則 ``FP8_SCALE_RULES`` (amax / 最大値、amax × (1 / 最大値)) と符号の作り方の組
      (``fp8.FP8_REQUANT_RULES``。x / s を先に) を順に試し、再現した時点で止める (``reproduced_by`` は
      ``<スケールの規則>:div`` / ``:mul_recip``)。その 4 組で再現せず、フル精度側が BF16 でスケールが BF16 か F32 の
-     テンソルでだけ、最後に BF16 の演算で作る組 (``fp8.FP8_BF16_RULE``: スケールと x / s を BF16 に丸める) を試す。
+     テンソルでだけ、BF16 の演算で作る組 (``fp8.FP8_BF16_RULE``: スケールと x / s を BF16 に丸める) を試す。
+     最後に、ここまでで再現しなかったテンソルで、2 のべき乗のスケールの組 (``fp8.FP8_POW2_RULES``: スケール =
+     amax / 最大値 以上の最小の 2 のべき乗。公開されているファイルのバイトを再現する試行から決めた候補) を試す。
      どれも再現しなければ「格納済みスケールで符号を決めた」場合の符号一致数も出す。
 
 出力は ``kbi.report`` (check = "quantstatic")。判定 (``verdict``) は宣言 (``quantstatic`` 節) があれば
@@ -88,6 +90,7 @@ False。今は NVFP4 だけ) と、宣言の ``rounding_of_full_weights`` が fa
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import math
 import os
@@ -398,11 +401,15 @@ def _skipped_verdict_notes(rows: list, limit: int | None) -> list:
 # --------------------------------------------------------------------------- メモリの見張り (既定で有効)
 #
 # 明示の上限 (max_tensor_elements) を渡さない実行では、テンソルを読む前に、その測定に要るメモリを要素数から見積もり、
-# その時点で使えるメモリ (MemAvailable と cgroup の残り) の MEMORY_GUARD_FRACTION をワーカーの数で割った値に収まらない
-# テンソルを読まずに飛ばす (OS にプロセスごと止められて何も残らないより、そのテンソルを「比べていない」と記録して
-# 先へ進む方がよい)。飛ばしたテンソルは上限で飛ばしたものと同じく理由つきの未対応 (pass にならない)。何も飛ばさな
-# かった実行のレポートは、見張りの無い実行と同じバイト (見張りの記録は飛ばしたときと、使えるメモリを読めなかったとき
-# だけ足す)。見積もりは目安で、外れることがある (README の「メモリ」の節の値)。
+# 使えるメモリ (MemAvailable と cgroup の残り) の MEMORY_GUARD_FRACTION に収まらないテンソルを読まずに飛ばす (OS に
+# プロセスごと止められて何も残らないより、そのテンソルを「比べていない」と記録して先へ進む方がよい)。枠はワーカーの
+# 数で割らず、全ワーカーで 1 つの枠を分け合う (``kbi.core.memguard.SharedBudget``): 走っているテンソルは自分の
+# 見積もりを予約し、ほかのテンソルと並べて収まらないテンソルは、走っているテンソルが終わるまで来た順に待つ。飛ばす
+# のは、ほかに何も走っていない状態で使えるメモリを測り直しても収まらないテンソルだけ (1 本だけで流しても収まらない
+# テンソル)。だから飛ばす・飛ばさないはワーカーの数によらない (ワーカーが 1 つのときは、テンソルごとにその時点の
+# 使えるメモリと比べるだけになる)。飛ばしたテンソルは上限で飛ばしたものと同じく理由つきの未対応 (pass にならない)。
+# 何も飛ばさなかった実行のレポートは、見張りの無い実行と同じバイト (見張りの記録は飛ばしたときと、使えるメモリを
+# 読めなかったときだけ足す)。見積もりは目安で、外れることがある (README の「メモリ」の節の値)。
 
 MEMORY_GUARD_FRACTION = _memguard.GUARD_FRACTION
 # 1 要素あたりの見積もり (バイト)。README の測定の目安: スペクトル比を行列全体で計算する経路は約 110、部分ごとに
@@ -414,11 +421,14 @@ MEMORY_GUARD_RULE = (
     "without an explicit max_tensor_elements, the memory a tensor needs is estimated from its number of elements before "
     "it is read (bytes_per_element by path; with several full-precision sources, at least "
     f"{MEMORY_BYTES_PER_ELEMENT_PER_SOURCE} bytes per element per source), and a tensor whose estimate exceeds the "
-    f"budget ({MEMORY_GUARD_FRACTION:g} of the memory available at that moment, divided by the number of workers) is "
+    f"budget ({MEMORY_GUARD_FRACTION:g} of the memory available, measured while no other tensor is in progress) is "
     "not read and not compared: its row is unsupported with a reason and skipped_memory, it counts in "
     "counts.unsupported and fails the default rule allow_unsupported = false, and with allow_unsupported = true it "
-    "stays uncovered (not judged, which is not a pass); the estimate is a rough guide and the result depends on the "
-    "machine and its load at the time")
+    "stays uncovered (not judged, which is not a pass); with several workers the tensors in progress share that one "
+    "budget (each reserves its estimate, and a tensor that does not fit beside the others waits, in order of arrival, "
+    "until they finish), so a tensor is skipped only when it would not fit even on its own and what is skipped does "
+    "not depend on the number of workers; the estimate is a rough guide and the result depends on the machine and "
+    "its load at the time")
 MEMORY_GUARD_NOT_APPLIED = ("the available memory could not be read on this machine, so the memory guard did not "
                             "work for at least one tensor")
 MEMORY_SKIPPED_UNIT = "tensors skipped (memory guard)"     # allow_unsupported = true のときの被覆の単位
@@ -446,35 +456,81 @@ def _memory_path(full: _Source, fn, kind: str, spectral: bool, spectral_max_elem
 
 class MemoryGuard:
     """テンソルを読む前の見積もりと、使えるメモリとの比べ (MEMORY_GUARD_RULE)。``available`` は使えるメモリを返す
-    関数 (既定 ``_available_memory_bytes``。単体テストで小さい値に差し替える)。"""
+    関数 (既定 ``_available_memory_bytes``。単体テストで小さい値に差し替える)。
+
+    ``enter`` / ``release`` (か ``reserve``) が実行で使う入口で、全ワーカーで 1 つの枠を分け合う
+    (``kbi.core.memguard.SharedBudget``。枠の測り方と待ち方はそちらのコメント)。``check`` は予約をしない素の比べ
+    (そのテンソル 1 本を、いまの使えるメモリと比べる)。``workers`` は記録のためだけに持ち、枠の計算には使わない。"""
 
     def __init__(self, workers: int = 1, available: Callable[[], int | None] | None = None):
         self.workers = max(1, int(workers))
         self._available = available
-        self.unreadable = False                 # 使えるメモリを読めなかった (見張りが働かなかった) か
+        self._unreadable = False
+        self._shared = _memguard.SharedBudget(self.available, MEMORY_GUARD_FRACTION)
+
+    @property
+    def unreadable(self) -> bool:
+        """使えるメモリを読めなかった (見張りが働かなかった) ことがあるか。"""
+        return self._unreadable or self._shared.unreadable
 
     def available(self) -> int | None:
         f = self._available or _available_memory_bytes
         return f()
 
-    def check(self, full: _Source, fn, kind: str, spectral: bool, spectral_max_elems: int,
-              n_sources: int = 1, n_elements: int | None = None) -> dict | None:
-        """収まらなければ記録 (skipped_memory の中身) を返す。収まる・使えるメモリを読めないなら None。"""
+    def estimate(self, full: _Source, fn, kind: str, spectral: bool, spectral_max_elems: int,
+                 n_sources: int = 1, n_elements: int | None = None) -> dict:
+        """読む前の見積もり (要素数・経路・1 要素あたりのバイト数・見積もったバイト数)。"""
         n = _n_elements(full.shape(fn)) if n_elements is None else n_elements
         path = _memory_path(full, fn, kind, spectral, spectral_max_elems)
         bpe = MEMORY_BYTES_PER_ELEMENT[path]
         if n_sources > 1:
             bpe = max(bpe, MEMORY_BYTES_PER_ELEMENT_PER_SOURCE * n_sources)
-        est = n * bpe
+        return {"n_elements": n, "path": path, "bytes_per_element": bpe, "estimated_bytes": n * bpe}
+
+    def check(self, full: _Source, fn, kind: str, spectral: bool, spectral_max_elems: int,
+              n_sources: int = 1, n_elements: int | None = None) -> dict | None:
+        """予約をしない比べ: このテンソル 1 本が、いまの使えるメモリの枠に収まらなければ記録 (skipped_memory の中身)
+        を返す。収まる・使えるメモリを読めないなら None。"""
+        e = self.estimate(full, fn, kind, spectral, spectral_max_elems, n_sources, n_elements)
         avail = self.available()
         if avail is None:
-            self.unreadable = True
+            self._unreadable = True
             return None
-        budget = int(avail * MEMORY_GUARD_FRACTION) // self.workers
-        if est <= budget:
+        budget = int(avail * MEMORY_GUARD_FRACTION)
+        if e["estimated_bytes"] <= budget:
             return None
-        return {"n_elements": n, "path": path, "bytes_per_element": bpe, "estimated_bytes": est,
-                "available_bytes": int(avail), "budget_bytes": budget, "workers": self.workers}
+        return {**e, "available_bytes": int(avail), "budget_bytes": budget}
+
+    def enter(self, full: _Source, fn, kind: str, spectral: bool, spectral_max_elems: int,
+              n_sources: int = 1, n_elements: int | None = None) -> tuple[int, dict | None]:
+        """テンソルを始める。(予約したバイト数, 飛ばす記録) を返す。枠が空くまで待つことがある。飛ばす記録が None
+        なら進み、終わったら (例外で終わっても) ``release(予約したバイト数)`` を呼ぶ。飛ばす記録があるときは読まずに
+        飛ばし、``release`` は呼ばない (記録の ``available_bytes``・``budget_bytes`` は、ほかに何も走っていない
+        状態で測った値)。"""
+        e = self.estimate(full, fn, kind, spectral, spectral_max_elems, n_sources, n_elements)
+        held, refused = self._shared.acquire(e["estimated_bytes"])
+        return held, (None if refused is None else {**e, **refused})
+
+    def release(self, held: int) -> None:
+        self._shared.release(held)
+
+    @contextlib.contextmanager
+    def reserve(self, full: _Source, fn, kind: str, spectral: bool, spectral_max_elems: int,
+                n_sources: int = 1, n_elements: int | None = None):
+        """``enter`` と ``release`` を対にする (with の中身が飛ばす記録か None。None のときだけ予約を持っている)。"""
+        held, m = self.enter(full, fn, kind, spectral, spectral_max_elems, n_sources, n_elements)
+        if m is not None:
+            yield m
+            return
+        try:
+            yield None
+        finally:
+            self.release(held)
+
+    def abort(self) -> None:
+        """実行が止められた: 枠が空くのを待っているテンソルを起こして、測り始めさせない
+        (``kbi.core.memguard.GuardAborted``)。"""
+        self._shared.abort()
 
 
 def _gb(b: int) -> str:
@@ -484,8 +540,8 @@ def _gb(b: int) -> str:
 def _memory_skipped_reason(m: dict) -> str:
     return (f"not checked: the estimated memory for this tensor ({_gb(m['estimated_bytes'])}, {m['n_elements']} "
             f"elements x {m['bytes_per_element']} bytes) exceeds the memory budget ({_gb(m['budget_bytes'])} = "
-            f"{MEMORY_GUARD_FRACTION:g} of {_gb(m['available_bytes'])} available, / {m['workers']} worker(s)); the "
-            "tensor was not read (memory guard)")
+            f"{MEMORY_GUARD_FRACTION:g} of {_gb(m['available_bytes'])} available with no other tensor in progress); "
+            "the tensor was not read (memory guard)")
 
 
 def _memory_skipped_row(full: _Source, fn, quant: _Source, qn, tr, m: dict) -> dict:
@@ -606,10 +662,22 @@ def check_tensor(full: _Source, fn, quant: _Source, qn, tr, spectral: bool = Tru
     if unk_ is not None:                        # 知らない dtype は値を読まない (UNKNOWN_DTYPE_RULE)
         return _unknown_dtype_row(full, fn, quant, qn, tr, unk_)
     kind = _quant_kind(full, fn, quant, qn)
-    if memory_guard is not None:                # 収まらないと見積もったテンソルは読まない (MEMORY_GUARD_RULE)
-        m_ = memory_guard.check(full, fn, kind, spectral, spectral_max_elems)
+    if memory_guard is None:
+        return _measure_tensor(full, fn, quant, qn, tr, kind, spectral, spectral_max_elems, requant,
+                               spectral_device, dequant_unquantized)
+    # 収まらないと見積もったテンソルは読まない (MEMORY_GUARD_RULE)。進むときは見積もりを予約し、終わったら
+    # (例外で終わっても) 返す
+    with memory_guard.reserve(full, fn, kind, spectral, spectral_max_elems) as m_:
         if m_ is not None:
             return _memory_skipped_row(full, fn, quant, qn, tr, m_)
+        return _measure_tensor(full, fn, quant, qn, tr, kind, spectral, spectral_max_elems, requant,
+                               spectral_device, dequant_unquantized)
+
+
+def _measure_tensor(full: _Source, fn, quant: _Source, qn, tr, kind: str, spectral: bool,
+                    spectral_max_elems: int, requant: bool, spectral_device: str | None,
+                    dequant_unquantized: bool) -> dict:
+    """``check_tensor`` の本体 (上限・知らない dtype・メモリの見張りを通った後の 1 テンソルの測定)。"""
     row = {"tensor": fn, "quant_tensor": qn, "shape": list(full.shape(fn)),
            "full_dtype": full.dtype(fn), "quant_dtype": quant.dtype(qn), "transform": tr}
     if full.derived and (fn, qn) in full.derived:   # 形式が名前の規則で作った対応 (QuantFormat.derived_pairs)
@@ -710,14 +778,26 @@ def check_tensor_multi(fulls: list, fn, quant: _Source, qn, cands: list, spectra
             row = _unknown_dtype_row(fulls[k_], fn, quant, qn, tr_, unk_)
             row["unknown_dtype"] = {**unk_, "available_on": [qms.label(k) for k, _ in cands]}
             return row
-    if memory_guard is not None:                # 元のうち最大の形で、全部の元の分を見積もる (MEMORY_GUARD_RULE)
-        k0, tr0 = max(cands, key=lambda c: _n_elements(fulls[c[0]].shape(fn)))
-        m_ = memory_guard.check(fulls[k0], fn, _quant_kind(fulls[k0], fn, quant, qn), spectral, spectral_max_elems,
-                                n_sources=len(cands))
+    if memory_guard is None:
+        return _measure_tensor_multi(fulls, fn, quant, qn, cands, spectral, spectral_max_elems, requant,
+                                     spectral_device, dequant_unquantized)
+    # 元のうち最大の形で、全部の元の分を見積もる (MEMORY_GUARD_RULE)。予約は元ごとの測定をまとめて 1 つ
+    # (中の check_tensor には見張りを渡さないので、二重に予約しない・自分の予約を待たない)
+    k0, tr0 = max(cands, key=lambda c: _n_elements(fulls[c[0]].shape(fn)))
+    with memory_guard.reserve(fulls[k0], fn, _quant_kind(fulls[k0], fn, quant, qn), spectral, spectral_max_elems,
+                              n_sources=len(cands)) as m_:
         if m_ is not None:
             row = _memory_skipped_row(fulls[cands[0][0]], fn, quant, qn, cands[0][1], m_)
             row["skipped_memory"]["available_on"] = [qms.label(k) for k, _ in cands]
             return row
+        return _measure_tensor_multi(fulls, fn, quant, qn, cands, spectral, spectral_max_elems, requant,
+                                     spectral_device, dequant_unquantized)
+
+
+def _measure_tensor_multi(fulls: list, fn, quant: _Source, qn, cands: list, spectral: bool,
+                          spectral_max_elems: int, requant: bool, spectral_device: str | None,
+                          dequant_unquantized: bool) -> dict:
+    """``check_tensor_multi`` の本体 (上限・知らない dtype・メモリの見張りを通った後)。"""
     rel = []
     deq: dict = {}                               # 元ごとに、量子化済みの値を復元して比べたか (元が 2 つ以上のとき)
     ks = [k for k, _ in cands]
@@ -2037,8 +2117,10 @@ def run_quantstatic(full_path: str, quant_path: str, names=None, declaration=Non
     allow_unsupported = false で fail、true でも判定なし)。None (既定) なら飛ばさず、レポートは従来と同じバイト。
 
     memory_guard: 真 (既定) で、max_tensor_elements を渡さないとき、読む前に見積もったメモリが使えるメモリに収まらない
-    テンソルを飛ばす (``MEMORY_GUARD_RULE``。飛ばしたものの扱いは上限と同じ)。max_tensor_elements を渡すと、明示の
-    上限を優先して見張りは働かない。何も飛ばさなければレポートは見張りの無い実行と同じバイト。
+    テンソルを飛ばす (``MEMORY_GUARD_RULE``。飛ばしたものの扱いは上限と同じ)。枠は全ワーカーで分け合い、ほかの
+    テンソルと並べて収まらないテンソルは待つので、飛ばすのは 1 本だけで流しても収まらないテンソルだけ (workers に
+    よらない)。max_tensor_elements を渡すと、明示の上限を優先して見張りは働かない。何も飛ばさなければレポートは
+    見張りの無い実行と同じバイト。
 
     on_row: テンソルを 1 本測り終えるたびに (終えた本数, 選んだ本数, 行) で呼ぶ (途中経過の記録用。``workers`` > 1
     ではワーカーのスレッドから呼ぶ)。
@@ -2099,6 +2181,8 @@ def run_quantstatic(full_path: str, quant_path: str, names=None, declaration=Non
             rows = list(ex.map(one, enumerate(sel)))
         except BaseException:                   # 止められたとき (SIGTERM・Ctrl-C) は、まだ始めていない分を取り消す
             ex.shutdown(wait=False, cancel_futures=True)
+            if guard is not None:               # メモリの枠が空くのを待っているワーカーも、新しく測り始めさせない
+                guard.abort()
             raise
         ex.shutdown(wait=True)
     else:
@@ -2465,7 +2549,7 @@ def run_quantstatic(full_path: str, quant_path: str, names=None, declaration=Non
     if guard is not None and any(_mem_skipped(r) for r in rows):
         # 見張りが飛ばしたときだけ (飛ばさなければレポートは従来と同じバイト。使えるメモリを読めずに働かなかったことは
         # レポートの本体に入れず、runinfo と画面にだけ出す)
-        params["memory_guard"] = {"fraction_of_available": MEMORY_GUARD_FRACTION, "workers": guard.workers,
+        params["memory_guard"] = {"fraction_of_available": MEMORY_GUARD_FRACTION,
                                   "bytes_per_element": dict(MEMORY_BYTES_PER_ELEMENT),
                                   "bytes_per_element_per_source": MEMORY_BYTES_PER_ELEMENT_PER_SOURCE,
                                   "source": "default of this run (an explicit max_tensor_elements replaces it; "
@@ -2473,7 +2557,7 @@ def run_quantstatic(full_path: str, quant_path: str, names=None, declaration=Non
                                   "rule": MEMORY_GUARD_RULE}
         notes.append("the memory guard skipped tensors whose estimated memory exceeded what was available "
                      "(results.skipped_memory); they were not checked, and a run on a machine with more free memory "
-                     "(or with fewer workers) checks more; the run is never a pass while any tensor is skipped")
+                     "checks more; the run is never a pass while any tensor is skipped")
     inputs = {"full": full.describe(), "quant": quant.describe()}
     if multi:                                   # フル精度側を複数渡したときだけ
         inputs["full_alt"] = [s_.describe() for s_ in fulls[1:]]

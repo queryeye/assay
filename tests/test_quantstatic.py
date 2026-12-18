@@ -304,7 +304,7 @@ def test_fp8_requant_records_code_op(tmp_path):
     want = {"div_div": "amax_div_fmax:div", "div_mul": "amax_div_fmax:mul_recip",
             "inv_div": "amax_mul_inv_fmax:div", "inv_mul": "amax_mul_inv_fmax:mul_recip"}
     order = ["amax_div_fmax:div", "amax_mul_inv_fmax:div", "amax_div_fmax:mul_recip", "amax_mul_inv_fmax:mul_recip",
-             "amax_div_fmax_bf16:div_bf16"]
+             "amax_div_fmax_bf16:div_bf16", "amax_div_fmax_pow2ceil:div", "amax_div_fmax_pow2ceil:mul_recip"]
     for name, tag in want.items():
         rq = _row(rep, f"model.layers.0.mlp.{name}.weight")["requant"]
         assert rq["reproduced"] is True and rq["reproduced_by"] == [tag], name
@@ -378,8 +378,9 @@ def test_fp8_requant_other_rewrites_still_not_reproduced(tmp_path):
     for name in specs:
         rq = _row(rep, f"model.layers.0.mlp.{name}.weight")["requant"]
         assert rq["reproduced"] is False and rq["reproduced_by"] == [], name
-        # 5 組とも試して再現しない (フル精度側は BF16、スケールは F32 なので BF16 の組も試す)
-        assert len(rq["rules"]) == 5 and all(r.get("evaluated", True) for r in rq["rules"].values())
+        # 7 組とも試して再現しない (フル精度側は BF16、スケールは F32 なので BF16 の組も試す。最後の 2 つは 2 のべき乗の
+        # スケールの組)
+        assert len(rq["rules"]) == 7 and all(r.get("evaluated", True) for r in rq["rules"].values())
         assert not any(r["reproduced"] for r in rq["rules"].values())
         assert rq["stored_scale_code_bytes_match"] is not None
     # 格納済みスケールでの符号の一致数は x / s で数える: ずらした符号 1 つと、x / s と x * (1 / s) が食い違う 1 つが合わない
@@ -550,6 +551,8 @@ def test_fp8_beyond_scale_rounding_text_only_for_fp8():
 
 BF16_RULE = "amax_div_fmax_bf16:div_bf16"
 F32_RULES = ["amax_div_fmax:div", "amax_mul_inv_fmax:div", "amax_div_fmax:mul_recip", "amax_mul_inv_fmax:mul_recip"]
+# 2 のべき乗のスケールの組 (BF16 の組のあと、最後に試す)
+POW2_RULES = ["amax_div_fmax_pow2ceil:div", "amax_div_fmax_pow2ceil:mul_recip"]
 
 
 def _bf16_quant(X, fmt=E4M3, B=BLOCK):
@@ -623,9 +626,11 @@ def test_fp8_requant_bf16_rule_reproduces_and_is_recorded(tmp_path, fmt):
     for name in specs:
         rq = _row(rep, f"model.layers.0.mlp.{name}.weight")["requant"]
         assert rq["reproduced"] is True and rq["reproduced_by"] == [BF16_RULE], name
-        assert list(rq["rules"]) == F32_RULES + [BF16_RULE]
+        assert list(rq["rules"]) == F32_RULES + [BF16_RULE] + POW2_RULES
         for t in F32_RULES:
             assert rq["rules"][t]["reproduced"] is False and "checked_after_reproduction" not in rq["rules"][t]
+        for t in POW2_RULES:                       # BF16 の組で再現したので、あとの組は試さない
+            assert rq["rules"][t]["evaluated"] is False
         assert rq["rules"][BF16_RULE]["scale_bytes_match"] == rq["n_scales"]
         assert rq["rules"][BF16_RULE]["code_bytes_match"] == rq["n_codes"]
         assert rq["code_ops_reproducing"] == ["div_bf16"]
@@ -636,7 +641,7 @@ def test_fp8_requant_bf16_rule_reproduces_and_is_recorded(tmp_path, fmt):
     assert s["reproduced_by_code_op"] == {"div_bf16": 2} and s["code_op_mixed"] is False
     assert not any(n.startswith("FP8: in this input") for n in rep["notes"])
     p = rep["params"]["fp8"]
-    assert list(p["requant_rules"]) == F32_RULES + [BF16_RULE]
+    assert list(p["requant_rules"]) == F32_RULES + [BF16_RULE] + POW2_RULES
     assert "only when the full-precision tensor is BF16" in p["requant_rules"][BF16_RULE]
     assert p["requant_rule_conditions"][BF16_RULE]["full_dtype"] == ["BF16"]
     assert p["requant_rule_conditions"][BF16_RULE]["scale_dtype"] == ["BF16", "F32"]
@@ -704,7 +709,7 @@ def _bf16_mix_one(X):
 
 
 def test_fp8_requant_bf16_rule_other_rewrites_not_reproduced(tmp_path):
-    """BF16 の量子化器の出力を書き換えたものは、5 組のどれでも再現しない: 符号を 1 つずらす、F32 のスケールを 1 ulp
+    """BF16 の量子化器の出力を書き換えたものは、7 組のどれでも再現しない: 符号を 1 つずらす、F32 のスケールを 1 ulp
     ずらす、float32 の x / s と食い違う要素を 1 つだけ float32 の符号にする。宣言の既定では fail。"""
     X3 = _bf16_X(23)
     specs = {"bumped": (_bf16_X(21), "F32", _bf16_bump_code), "scaled": (_bf16_X(22), "F32", _bf16_bump_scale),
@@ -714,7 +719,8 @@ def test_fp8_requant_bf16_rule_other_rewrites_not_reproduced(tmp_path):
     for name in specs:
         rq = _row(rep, f"model.layers.0.mlp.{name}.weight")["requant"]
         assert rq["reproduced"] is False and rq["reproduced_by"] == [], name
-        assert len(rq["rules"]) == 5 and all(r.get("evaluated", True) for r in rq["rules"].values()), name
+        # 7 組 (float32 の 4 組・BF16 の組・2 のべき乗のスケールの 2 組) とも試して再現しない
+        assert len(rq["rules"]) == 7 and all(r.get("evaluated", True) for r in rq["rules"].values()), name
         assert not any(r["reproduced"] for r in rq["rules"].values()), name
         assert "code_ops_reproducing" not in rq
     r = _row(rep, "model.layers.0.mlp.mixed.weight")["requant"]["rules"][BF16_RULE]
@@ -1082,7 +1088,335 @@ def test_fp8_round_bf16_nan_guard_and_requant_order():
     order = qfp8.FORMAT.params_extra([{"kind": "fp8"}])["fp8"]["requant_order"]
     names = [t for t, _, _ in qfp8.FP8_REQUANT_RULES]
     assert order.startswith("the rules are tried in this order: " + ", ".join(names) + " (")
-    assert names == F32_RULES + [BF16_RULE]
+    assert names == F32_RULES + [BF16_RULE] + POW2_RULES
+
+
+# --------------------------------------------------------------------------- FP8: 2 のべき乗のスケールの組
+
+POW2_DIV, POW2_MUL = POW2_RULES
+# float32 の 2 のべき乗の全部 (2^-149 〜 2^127)。_pow2_ceil と別の作り方 (表を引く) で期待値を作るために使う
+_POW2_TABLE = np.array([np.ldexp(1.0, k) for k in range(-149, 128)], np.float64)
+
+
+def _pow2_ceil_ref(q):
+    """期待値: q (> 0、有限) 以上の最小の 2 のべき乗を、表を引いて作る (frexp を使わない)。0 は 0、表の外は inf。"""
+    q = np.asarray(q, np.float32)
+    i = np.searchsorted(_POW2_TABLE, q.astype(np.float64), side="left")
+    out = np.where(i < len(_POW2_TABLE), _POW2_TABLE[np.minimum(i, len(_POW2_TABLE) - 1)], np.inf)
+    return np.where(q == 0, 0.0, out).astype(np.float32)
+
+
+def _pow2_quant(X, fmt=E4M3, B=BLOCK, op="div"):
+    """この合成専用の量子化器: スケール = float32(amax) / 最大値 以上の最小の 2 のべき乗 (表を引いて作る)、
+    符号 = 形式(float32(x / スケール)) か 形式(float32(x * (1 / スケール)))。スケールが 0 のブロックの符号は 0。"""
+    fmax = np.float32(iox.float_format_max(fmt))
+    m, n = X.shape
+    A = np.abs(X).reshape(m // B, B, n // B, B).max(axis=(1, 3)).astype(np.float32)
+    s = _pow2_ceil_ref((A / fmax).astype(np.float32))
+    g = np.repeat(np.repeat(s, B, 0), B, 1)
+    safe = np.where(g == 0, np.float32(1), g).astype(np.float32)
+    with np.errstate(invalid="ignore", over="ignore", divide="ignore"):
+        t = (X / safe) if op == "div" else X * (np.float32(1) / safe)
+        t = np.where(g == 0, np.float32(0), t.astype(np.float32))
+    _, c = iox.round_to_format(np.asarray(t, np.float32), fmt)
+    return np.asarray(c, np.uint8).reshape(m, n), s
+
+
+def _make_pow2_pair(tmp_path, specs, fmt="e4m3"):
+    """specs: 名前 → (X, scale_dtype, full_dtype[, edit[, op]])。符号は _pow2_quant。edit(C, s) → (C, s): 作ったあとの
+    書き換え (None なら無し)。op: 符号の作り方 (既定 "div")。"""
+    F = io.FP8_FORMATS[fmt]
+    full, fdt, q, qdt = {}, {}, {}, {}
+    for name, (X, sdt, fd, *rest) in specs.items():
+        edit = rest[0] if rest else None
+        C, s = _pow2_quant(X, F, op=rest[1] if len(rest) > 1 else "div")
+        if edit:
+            C, s = edit(C, s)
+        k = f"model.layers.0.mlp.{name}.weight"
+        full[k], fdt[k] = X, fd
+        q[k], qdt[k] = C, "F8_E4M3" if fmt == "e4m3" else "F8_E5M2"
+        q[k[:-len("weight")] + "weight_scale_inv"] = np.asarray(s, np.float32)
+        qdt[k[:-len("weight")] + "weight_scale_inv"] = sdt
+    write_safetensors(str(tmp_path / "full" / "model.safetensors"), full, dtypes=fdt)
+    write_safetensors(str(tmp_path / "quant" / "model.safetensors"), q, dtypes=qdt)
+    with open(tmp_path / "quant" / "config.json", "w") as fh:
+        json.dump({"model_type": "toy", "quantization_config": {
+            "quant_method": "fp8", "fmt": fmt, "weight_block_size": [BLOCK, BLOCK]}}, fh)
+    return str(tmp_path / "full"), str(tmp_path / "quant")
+
+
+def _pow2_exact_X(seed, ks=(10, 11, 12, 13)):
+    """どのブロックでも amax / 448 がちょうど 2 のべき乗 (amax = 448 · 2^-k) の BF16 の値。"""
+    X = _bf16_X(seed)
+    for (bi, bj), k in zip(((0, 0), (0, 1), (1, 0), (1, 1)), ks):
+        blk = X[bi * BLOCK:(bi + 1) * BLOCK, bj * BLOCK:(bj + 1) * BLOCK]
+        a = np.float32(448.0 * 2.0 ** -k)
+        np.clip(blk, -a / 2, a / 2, out=blk)
+        blk[3, 5] = a
+    return bf16_round(X)
+
+
+def test_fp8_pow2_ceil_values():
+    """_pow2_ceil: 2 のべき乗ちょうどはその値、その前後、非正規数、端 (2^-149・2^127)、0・inf・NaN・負の値・2^127 超。
+    期待値は表を引いて作り、ビットまで比べる。"""
+    from kbi.checks.quantformats import fp8 as qfp8
+    f32 = np.float32
+    up = lambda v: np.nextafter(f32(v), f32(np.inf))            # noqa: E731
+    dn = lambda v: np.nextafter(f32(v), f32(0))                 # noqa: E731
+    cases = [(f32(1), f32(1)), (up(1), f32(2)), (dn(1), f32(1)), (f32(0.75), f32(1)), (f32(3), f32(4)),
+             (f32(2.0 ** -10), f32(2.0 ** -10)), (up(2.0 ** -10), f32(2.0 ** -9)), (dn(2.0 ** -10), f32(2.0 ** -10)),
+             # 最小の正規数とその前後 (前は非正規数)
+             (f32(2.0 ** -126), f32(2.0 ** -126)), (dn(2.0 ** -126), f32(2.0 ** -126)), (up(2.0 ** -126), f32(2.0 ** -125)),
+             # 非正規数: 最小の値 2^-149、2^-148、その間が無いこと、3 · 2^-149 → 2^-147
+             (f32(2.0 ** -149), f32(2.0 ** -149)), (f32(2.0 ** -148), f32(2.0 ** -148)),
+             (f32(3 * 2.0 ** -149), f32(2.0 ** -147)), (f32(2.0 ** -130), f32(2.0 ** -130)),
+             (up(2.0 ** -130), f32(2.0 ** -129)),
+             # 上の端: 2^127 はそのまま、それを超える有限の値は inf (float32 にそれ以上の 2 のべき乗が無い)
+             (f32(2.0 ** 127), f32(2.0 ** 127)), (dn(2.0 ** 127), f32(2.0 ** 127)), (up(2.0 ** 127), f32(np.inf)),
+             (np.finfo(np.float32).max, f32(np.inf)),
+             (f32(0), f32(0)), (f32(np.inf), f32(np.inf))]
+    q = np.array([c[0] for c in cases], np.float32)
+    want = np.array([c[1] for c in cases], np.float32)
+    got = qfp8._pow2_ceil(q)
+    assert got.dtype == np.float32
+    assert np.array_equal(got.view(np.uint32), want.view(np.uint32)), list(zip(q, got, want))
+    assert np.array_equal(_pow2_ceil_ref(q).view(np.uint32), want.view(np.uint32))      # 表の期待値も同じ
+    assert np.isnan(qfp8._pow2_ceil(np.array([np.nan], np.float32)))[0]
+    assert np.isnan(qfp8._pow2_ceil(np.array([-1.0, -np.inf], np.float32))).all()       # 負の値 (起きない) は NaN
+    # 形を保つ。乱数の正の float32 (ビットから作る。非正規数も含む) で表の期待値とビットまで同じ
+    rng = np.random.default_rng(5)
+    r = rng.integers(1, 0x7F800000, size=(50, 400), dtype=np.uint32).view(np.float32)
+    got = qfp8._pow2_ceil(r)
+    assert got.shape == r.shape
+    assert np.array_equal(got.view(np.uint32), _pow2_ceil_ref(r).view(np.uint32))
+    fin = np.isfinite(got)
+    assert (got[fin] >= r[fin]).all() and (got[fin] < 2 * r[fin].astype(np.float64)).all()
+    m, _ = np.frexp(got[fin])
+    assert (m == 0.5).all()
+
+
+def test_fp8_pow2_scale_makes_both_code_ops_equal():
+    """前提の確認: 2 のべき乗のスケールでは、1 / s が有限なら float32 の x / s と x * (1 / s) はビットまで同じ (結果が
+    非正規数・範囲外でも)。1 / s が inf になる s (2^-128 以下) では食い違う。"""
+    rng = np.random.default_rng(6)
+    x = rng.integers(0, 0xFFFFFFFF, size=20000, dtype=np.uint32).view(np.float32)
+    x = x[np.isfinite(x)]
+    with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
+        for k in (-127, -126, -100, -20, -1, 0, 1, 20, 100, 126, 127):
+            s = np.float32(np.ldexp(1.0, k))
+            assert np.isfinite(np.float32(1) / s)
+            a, b = (x / s).astype(np.float32), (x * (np.float32(1) / s)).astype(np.float32)
+            assert np.array_equal(a.view(np.uint32), b.view(np.uint32)), k
+        s = np.float32(np.ldexp(1.0, -128))
+        assert np.isinf(np.float32(1) / s)
+        xs = np.float32(3 * 2.0 ** -128)
+        assert (xs / s) == 3 and np.isinf(xs * (np.float32(1) / s))
+
+
+def test_fp8_pow2_synthetic_values_discriminate():
+    """前提の確認: 合成の 2 のべき乗の量子化器のスケールは float32 の規則・BF16 の規則のスケールとバイトが違い、
+    符号も float32 の x / s と食い違う要素を含む。"""
+    for fmt in (E4M3, E5M2):
+        X = _bf16_X(21)
+        C, s = _pow2_quant(X, fmt)
+        fmax = np.float32(iox.float_format_max(fmt))
+        A = np.abs(X).reshape(2, BLOCK, 2, BLOCK).max(axis=(1, 3)).astype(np.float32)
+        q = (A / fmax).astype(np.float32)
+        for s32 in (q, (A * np.float32(1 / float(fmax))).astype(np.float32), bf16_round(q)):
+            assert (s32 != s).all()
+            assert (_f32_div_codes(X, s32, fmt) != C).sum() > 0
+        assert (s >= q).all() and (s < 2 * q).all()
+        assert np.array_equal(_pow2_quant(X, fmt, op="mul_recip")[0], C)       # 2 つの作り方は同じ符号
+
+
+@pytest.mark.parametrize("fmt", ["e4m3", "e5m2"])
+def test_fp8_requant_pow2_rule_reproduces_and_is_recorded(tmp_path, fmt):
+    """2 のべき乗のスケールで作った FP8 は、既存の 5 組では再現せず、最後の 2 のべき乗の組で再現する (スケールの dtype・
+    フル精度側の dtype によらない)。記録は :div で、x * (1 / s) も実際に確かめて either に数える。幅は変えない。"""
+    Xz = _bf16_X(4)
+    Xz[BLOCK:, BLOCK:] = 0                                  # amax が 0 のブロック (スケール 0、符号 0。道具の決め)
+    Xz[:BLOCK, :BLOCK] = _pow2_exact_X(8)[:BLOCK, :BLOCK]   # amax / 最大値 がちょうど 2 のべき乗のブロック
+    specs = {"p_f32": (_bf16_X(1), "F32", "BF16"), "p_bf16": (_bf16_X(2), "BF16", "BF16"),
+             "p_f16": (_bf16_X(3), "F16", "BF16"), "p_full_f32": (_bf16_X(5), "F32", "F32"), "p_zero": (Xz, "F32", "BF16")}
+    f, q = _make_pow2_pair(tmp_path, specs, fmt)
+    rep = run_quantstatic(f, q)
+    order = F32_RULES + [BF16_RULE] + POW2_RULES
+    for name, (_, sdt, fd) in specs.items():
+        row = _row(rep, f"model.layers.0.mlp.{name}.weight")
+        rq = row["requant"]
+        assert rq["reproduced"] is True and rq["reproduced_by"] == [POW2_DIV], name
+        assert list(rq["rules"]) == order
+        for t in F32_RULES:
+            assert rq["rules"][t]["reproduced"] is False and "checked_after_reproduction" not in rq["rules"][t]
+        if fd == "BF16" and sdt in ("BF16", "F32"):
+            assert rq["rules"][BF16_RULE]["reproduced"] is False
+        else:
+            assert rq["rules"][BF16_RULE]["evaluated"] is False
+        assert rq["rules"][POW2_DIV]["scale_bytes_match"] == rq["n_scales"]
+        assert rq["rules"][POW2_DIV]["code_bytes_match"] == rq["n_codes"]
+        assert "power of two" in rq["rules"][POW2_DIV]["scale"]
+        r2 = rq["rules"][POW2_MUL]
+        assert r2["checked_after_reproduction"] is True and r2["reproduced"] is True
+        assert r2["code_bytes_match"] == rq["n_codes"]
+        assert rq["code_ops_reproducing"] == ["div", "mul_recip"]
+        assert rq["stored_scale_code_bytes_match"] is None
+        assert "bf16_rule_width" not in row["stats"]                    # 幅は変えない
+        assert row["stats"]["n_over_half_unexplained"] == 0 and row["stats"]["n_code_mismatch_unexplained"] == 0
+    zs = io.load_tensor(io.ShardIndex.from_dir(q)["model.layers.0.mlp.p_zero.weight_scale_inv"])
+    assert zs[1, 1] == 0                                                # amax が 0 のブロック
+    if fmt == "e4m3":                                                   # amax / 448 がちょうど 2 のべき乗のブロック
+        assert zs[0, 0] == np.float32(2.0 ** -10) == np.float32(np.abs(Xz[:BLOCK, :BLOCK]).max()) / np.float32(448)
+    s = rep["results"]["fp8"]["requant"]
+    assert s["n_attempted"] == 5 and s["n_reproduced"] == 5
+    assert s["reproduced_by"] == {POW2_DIV: 5}
+    assert s["reproduced_by_code_op"] == {"either": 5} and s["code_op_mixed"] is False
+    assert not any(n.startswith("FP8: in this input") for n in rep["notes"])
+    assert not any("bfloat16" in n for n in rep["results"]["verdict_notes"])
+    p = rep["params"]["fp8"]
+    assert list(p["requant_rules"]) == order
+    for t in POW2_RULES:
+        assert "smallest power of two >= float32(amax) / float32(fmt_max)" in p["requant_rules"][t]
+        assert "not taken from a quantizer's source" in p["requant_rules"][t]
+        assert "no evidence" in p["requant_rules"][t]
+        assert t in p["requant_order"] and t in p["code_rule"]
+    assert list(p["requant_rule_conditions"]) == [BF16_RULE]            # 2 のべき乗の組に dtype の条件は無い
+    assert "this input has no such tensors" in p["beyond_scale_rounding_u"]["note"]
+    rep2 = run_quantstatic(f, q, declaration={"kbi_declaration": "0.1", "quantstatic": {"max_n_over_one": 0}})
+    rr = {x["rule"]: x["ok"] for x in rep2["results"]["declaration_check"]["rules"]}
+    assert rr["require_requant_reproduced"] is True
+
+
+def _merge_pairs(out, pairs):
+    """合成の (フル精度側, 量子化側) のフォルダの組をまとめて 1 つの入力にする (テンソルの名前は重ならないこと)。"""
+    import shutil
+    from kbi.core.io_safetensors import ShardIndex
+    full, fdt, qq, qdt = {}, {}, {}, {}
+    for f, q in pairs:
+        for src, dst, dts in ((f, full, fdt), (q, qq, qdt)):
+            ix = ShardIndex.from_dir(src)
+            for n in ix.names():
+                info = ix[n]
+                assert n not in dst
+                dst[n] = (np.asarray(io.load_raw(info)).reshape(info.shape) if info.dtype.startswith("F8")
+                          else io.load_tensor(info))
+                dts[n] = info.dtype
+    write_safetensors(str(out / "full" / "model.safetensors"), full, dtypes=fdt)
+    write_safetensors(str(out / "quant" / "model.safetensors"), qq, dtypes=qdt)
+    shutil.copy(os.path.join(pairs[0][1], "config.json"), out / "quant" / "config.json")
+    return str(out / "full"), str(out / "quant")
+
+
+def test_fp8_requant_pow2_rule_keeps_earlier_rules_and_mixed_judgement(tmp_path):
+    """既存の組で作ったテンソルの reproduced_by は変わらず、2 のべき乗の組は試さない。2 のべき乗の組で再現したテンソルは
+    either なので、x / s だけのテンソル・x * (1 / s) だけのテンソルと同じ入力にあっても、「作り方が混ざった」の判定を
+    動かさない (float32 の 2 つだけがあれば混ざった、片方だけなら混ざっていない)。"""
+    fa, qa = _make_rule_pair(tmp_path / "a", {"div_div": (A_DIV, (X_DIV, X_DIV2), "amax_div_fmax", "div", None)})
+    fm, qm = _make_rule_pair(tmp_path / "m", {"inv_mul": (A_MUL, (X_MUL,), "amax_mul_inv_fmax", "mul_recip", None)})
+    fb, qb = _make_bf16_pair(tmp_path / "b", {"bf": (_bf16_X(3), "F32")})
+    fp, qp = _make_pow2_pair(tmp_path / "p", {"p2": (_bf16_X(9), "F32", "BF16")})
+    f, q = _merge_pairs(tmp_path / "x1", [(fa, qa), (fb, qb), (fp, qp)])
+    rep = run_quantstatic(f, q)
+    for name, tag, ops in (("div_div", "amax_div_fmax:div", ["div"]), ("bf", BF16_RULE, ["div_bf16"]),
+                           ("p2", POW2_DIV, ["div", "mul_recip"])):
+        rq = _row(rep, f"model.layers.0.mlp.{name}.weight")["requant"]
+        assert rq["reproduced_by"] == [tag] and rq["code_ops_reproducing"] == ops, name
+        if name != "p2":
+            for t in POW2_RULES:
+                assert rq["rules"][t] == {"scale": rq["rules"][t]["scale"], "codes": rq["rules"][t]["codes"],
+                                          "evaluated": False, "reason": "an earlier rule already reproduced the bytes"}
+    s = rep["results"]["fp8"]["requant"]
+    assert s["reproduced_by"] == {"amax_div_fmax:div": 1, BF16_RULE: 1, POW2_DIV: 1}
+    assert s["reproduced_by_code_op"] == {"div": 1, "div_bf16": 1, "either": 1} and s["code_op_mixed"] is False
+    assert not any(n.startswith("FP8: in this input") for n in rep["notes"])
+    # x * (1 / s) だけのテンソルを足すと、float32 の 2 つの作り方が混ざった入力 (2 のべき乗のテンソルは either のまま)
+    f, q = _merge_pairs(tmp_path / "x2", [(fa, qa), (fm, qm), (fp, qp)])
+    s = run_quantstatic(f, q)["results"]["fp8"]["requant"]
+    assert s["reproduced_by_code_op"] == {"div": 1, "either": 1, "mul_recip": 1} and s["code_op_mixed"] is True
+    # x * (1 / s) だけのテンソルと 2 のべき乗のテンソルだけなら、混ざっていない
+    f, q = _merge_pairs(tmp_path / "x3", [(fm, qm), (fp, qp)])
+    s = run_quantstatic(f, q)["results"]["fp8"]["requant"]
+    assert s["reproduced_by_code_op"] == {"either": 1, "mul_recip": 1} and s["code_op_mixed"] is False
+
+
+def test_fp8_requant_exact_pow2_scales_keep_the_float32_rule_name(tmp_path):
+    """どのブロックでも amax / 最大値 がちょうど 2 のべき乗のテンソルは、2 のべき乗の量子化器で作っても float32 の規則と
+    スケールも符号も同じバイトになるので、先に試す amax_div_fmax:div の名前で記録する (今までと同じ)。"""
+    X = _pow2_exact_X(12)
+    C, s = _pow2_quant(X)
+    assert np.array_equal(s, np.float32(2.0) ** -np.array([[10, 11], [12, 13]], np.float32))
+    A = np.abs(X).reshape(2, BLOCK, 2, BLOCK).max(axis=(1, 3)).astype(np.float32)
+    assert np.array_equal(s, (A / np.float32(448)).astype(np.float32))
+    f, q = _make_pow2_pair(tmp_path, {"exact": (X, "F32", "BF16")})
+    rq = _row(run_quantstatic(f, q), "model.layers.0.mlp.exact.weight")["requant"]
+    assert rq["reproduced_by"] == ["amax_div_fmax:div"]
+    assert rq["code_ops_reproducing"] == ["div", "mul_recip"]
+    for t in [BF16_RULE] + POW2_RULES:
+        assert rq["rules"][t]["evaluated"] is False
+
+
+def _pow2_scale_edit(i, j, fn):
+    def edit(C, s):
+        s = np.asarray(s, np.float32).copy()
+        s[i, j] = fn(s[i, j])
+        return C, s
+    return edit
+
+
+def test_fp8_requant_pow2_rule_rejects_small_rewrites(tmp_path):
+    """スケールが 1 個だけ違う (1 ulp 上・1 ulp 下・2 倍・半分)、符号が 1 個だけ違う、スケールを 2 のべき乗に切り下げた
+    (切り上げでない) ものは、どの組でも再現しない。"""
+    f32 = np.float32
+    specs = {"ulp_up": (_bf16_X(31), "F32", "BF16", _pow2_scale_edit(0, 1, lambda v: np.nextafter(v, f32(np.inf)))),
+             "ulp_down": (_bf16_X(32), "F32", "BF16", _pow2_scale_edit(1, 0, lambda v: np.nextafter(v, f32(0)))),
+             "twice": (_bf16_X(33), "F32", "BF16", _pow2_scale_edit(1, 1, lambda v: v * f32(2))),
+             "half": (_bf16_X(34), "F32", "BF16", _pow2_scale_edit(0, 0, lambda v: v / f32(2))),
+             "code": (_bf16_X(35), "F32", "BF16", _bf16_bump_code),
+             "floor": (_bf16_X(36), "F32", "BF16", lambda C, s: (C, (np.asarray(s, f32) / f32(2)).astype(f32)))}
+    f, q = _make_pow2_pair(tmp_path, specs)
+    rep = run_quantstatic(f, q)
+    for name in specs:
+        rq = _row(rep, f"model.layers.0.mlp.{name}.weight")["requant"]
+        assert rq["reproduced"] is False and rq["reproduced_by"] == [], name
+        assert "code_ops_reproducing" not in rq
+        n_s, n_c = rq["n_scales"], rq["n_codes"]
+        for t in POW2_RULES:                                # どちらも試して (:mul_recip も単独で)、再現しない
+            r = rq["rules"][t]
+            assert r["reproduced"] is False and "checked_after_reproduction" not in r, (name, t)
+            assert r["scale_bytes_match"] == (n_s if name == "code" else 0 if name == "floor" else n_s - 1), (name, t)
+            assert r["code_bytes_match"] == (n_c - 1 if name == "code" else n_c), (name, t)
+        assert isinstance(rq["stored_scale_code_bytes_match"], int)
+    s = rep["results"]["fp8"]["requant"]
+    assert s["n_attempted"] == len(specs) and s["n_reproduced"] == 0 and s["reproduced_by"] == {}
+
+
+def test_fp8_requant_pow2_rule_tiny_scale_separates_code_ops(tmp_path):
+    """1 / s が inf になるブロック (s が 2^-128 以下) があるテンソルだけ、2 つの作り方の符号が食い違う: x / s で作った
+    ものは :div だけ、x * (1 / s) で作ったもの (0 でない要素が全部最大値。0 の要素は無い合成) は :mul_recip だけで
+    再現する。"""
+    def tiny(seed):
+        X = _bf16_X(seed)
+        b = bf16_round((X[:BLOCK, :BLOCK] * np.float32(2.0 ** -118)).astype(np.float32))
+        # 0 の要素は置かない: 0 * inf は NaN で、NaN の符号はどの組でも再現としない (float32 の組の x * (1 / s) と同じ)
+        b[b == 0] = b[b != 0][0]
+        X[:BLOCK, :BLOCK] = b
+        return X
+    Xd, Xm = tiny(41), tiny(42)
+    for X in (Xd, Xm):
+        C, s = _pow2_quant(X)
+        with np.errstate(over="ignore"):
+            assert s[0, 0] <= np.float32(2.0 ** -128) and s[0, 0] > 0 and np.isinf(np.float32(1) / s[0, 0])
+        assert (_pow2_quant(X, op="mul_recip")[0] != C).any()
+    f, q = _make_pow2_pair(tmp_path, {"d": (Xd, "F32", "F32"), "m": (Xm, "F32", "F32", None, "mul_recip")})
+    rep = run_quantstatic(f, q)
+    rq = _row(rep, "model.layers.0.mlp.d.weight")["requant"]
+    assert rq["reproduced_by"] == [POW2_DIV] and rq["code_ops_reproducing"] == ["div"]
+    assert rq["rules"][POW2_MUL]["checked_after_reproduction"] is True and rq["rules"][POW2_MUL]["reproduced"] is False
+    rq = _row(rep, "model.layers.0.mlp.m.weight")["requant"]
+    assert rq["reproduced_by"] == [POW2_MUL] and rq["code_ops_reproducing"] == ["mul_recip"]
+    assert rq["rules"][POW2_DIV]["reproduced"] is False
+    assert rq["rules"][POW2_DIV]["scale_bytes_match"] == rq["n_scales"]
+    s = rep["results"]["fp8"]["requant"]
+    assert s["reproduced_by_code_op"] == {"div": 1, "mul_recip": 1}
 
 
 def test_detects_small_rewrite_in_one_tensor(tmp_path):

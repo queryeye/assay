@@ -2,6 +2,38 @@
 
 This file is in English only.
 
+## 0.2.2 (2026-12-18)
+
+### Fixed
+
+- `assay quant static`: the memory guard no longer divides its budget by the number of workers. With `--workers N`
+  the budget used to be 80% of the available memory divided by N, so large tensors that would have fitted were
+  skipped only because several workers were running. The workers now share one budget: each tensor reserves its
+  estimate before it is read, and a tensor that does not fit beside the ones in progress waits for them to finish.
+  A tensor is skipped only when its estimate exceeds 80% of the memory available with no other tensor in progress,
+  so which tensors are skipped no longer depends on `--workers`. The record of a skipped tensor
+  (`results.skipped_memory`, `params.memory_guard`) no longer has the `workers` key. `--workers 1` behaves as before.
+  The memory guard of `assay shape` is unchanged.
+
+### Added
+
+- `assay quant static`, FP8: one more scale rule among the re-quantization candidates, `amax_div_fmax_pow2ceil`
+  (scale = the smallest power of two that is not below amax / format max), with both code constructions (`:div`,
+  `:mul_recip`). It is tried last, after the five existing candidates, so tensors that were already reproduced keep
+  their `reproduced_by`. The rule was chosen because it reproduces the bytes of a published FP8 file; it is not taken
+  from a quantizer's source, and the report says so. With a power-of-two scale the two code constructions give the
+  same value, so a tensor reproduced by this rule is counted as `either` in `reproduced_by_code_op`. The case
+  amax = 0 (scale 0) is this tool's choice, with no evidence.
+
+### Changed
+
+- `assay quant static` reports of inputs with FP8 rows differ in bytes from 0.2.1: `params.fp8` (`requant_rules`
+  has seven entries, `requant_order`, `code_rule`) and each FP8 row's `requant.rules` (two more keys) and
+  `requant.code_rule`. Counts and verdicts change only for tensors that the new rule reproduces. In a run where the
+  memory guard skips tensors, the sentence of its rule (`params.memory_guard`, the reason in each skipped row) is
+  reworded. Other reports are the same as 0.2.1 except for `kbi_version`.
+- Reports carry `kbi_version` `0.2.2`.
+
 ## 0.2.1 (2026-12-15)
 
 ### Fixed

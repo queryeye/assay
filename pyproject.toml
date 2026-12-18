@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "queryeye-assay"
-version = "0.2.1"
+version = "0.2.2"
 description = "Assay: acceptance inspection of derived LLM weights against their declared modifications (files / shape / quant / behavior / report)"
 readme = "README.md"
 license = "Apache-2.0"
