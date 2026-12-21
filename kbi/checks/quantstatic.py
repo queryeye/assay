@@ -104,6 +104,7 @@ from ..core import io_safetensors as _io
 from ..core import blasthreads
 from ..core import memguard as _memguard
 from ..core import declare_sections
+from ..core import gguf_arch_rules as _gar
 from . import quantformats as qf
 # quantformats の名前をこのモジュールからも使えるように再公開する (テスト・再現スクリプト・呼び出し側が使う)
 from .quantformats.source import (ACTIVATION_SCALE_LEAVES, LENGTH1_DIMS_RULE, Source as _Source,  # noqa: F401
@@ -708,6 +709,8 @@ def _measure_tensor(full: _Source, fn, quant: _Source, qn, tr, kind: str, spectr
     if not same:
         row.update({"kind": "shape_mismatch", "quant_shape": list(quant.shape(qn))})
         return row
+    if full.valueless(fn):                      # 変換が合成するテンソルで、規則の値が読めなかったもの (SYNTHESIZED_RULE)
+        return _synthesized_uniform_row(row, quant, qn)
     # フル精度側がそれ自体量子化されているテンソルは、格納された符号を値として測らない (FULL_SIDE_QUANTIZED_RULE)。
     # 量子化側が同じ dtype なら格納のまま比べ、NVFP4 は形式の側で復元するか理由つきの未対応にする
     # (EXL3 も形式の側が同じ理由コード full_side_quantized の未対応にする)
@@ -747,6 +750,54 @@ def _measure_tensor(full: _Source, fn, quant: _Source, qn, tr, kind: str, spectr
     else:
         row["spectral"] = piecewise_spectral(mk, X.shape, spectral_max_elems, align,
                                              spectral_device)
+    return row
+
+
+# 変換が合成するテンソルで、規則の値 (config.json の値) が読めず、全要素が同じことだけを確かめた行の理由
+SYNTH_UNCHECKED_REASON = (
+    "not compared: this tensor is synthesized by the GGUF converter from a value of the full-precision side's "
+    "config.json, which could not be read (results.rows[].mapping.check); only that all its elements are equal was "
+    "checked (results.rows[].synthesized_check), which is not a pass")
+
+
+# allow_unsupported = true のときの被覆の単位: 変換が合成するテンソルで、規則の値が読めず照合できなかったもの
+SYNTH_UNCHECKED_UNIT = "synthesized tensors (value not read)"
+
+
+def _synth_unchecked(r: dict) -> bool:
+    """変換が合成するテンソルで、規則の値が読めず全要素が同じことだけを確かめた未対応の行か。"""
+    return r.get("kind") == "unsupported" and "synthesized_check" in r
+
+
+def _synth_unchecked_verdict_notes(rows: list) -> list:
+    """規則の値が読めず照合できなかった合成のテンソルがあるときの verdict の注記 (該当があるときだけ)。"""
+    sy = sorted(r["tensor"] for r in rows if _synth_unchecked(r))
+    if not sy:
+        return []
+    return [f"{len(sy)} tensor(s) synthesized by the GGUF converter (e.g. {', '.join(sy[:3])}) were not compared with the "
+            "value of the conversion rule, because that value could not be read from the full-precision side's "
+            "config.json; only that all their elements are equal was checked (results.rows[].synthesized_check, "
+            "results.summary.synthesized.value_not_read); they count as unsupported and are never a pass"]
+
+
+def _synthesized_uniform_row(row: dict, quant: _Source, qn) -> dict:
+    """変換が合成するテンソルで、規則の値が読めなかったものの行: 量子化側の全要素が同じかだけを確かめる。同じなら理由つきの
+    未対応 (照合できていないので合格にしない)、違えば量子化されていないテンソルの不一致と同じに数える (最初の要素と違う
+    要素の数。値に NaN・inf があれば quant_side_nonfinite)。"""
+    Y = quant.load_float(qn).astype(np.float64).reshape(-1)
+    nf = qf.full_nonfinite(Y)
+    first = float(Y[0]) if Y.size else float("nan")
+    n = int(np.count_nonzero(~((np.isnan(Y) & math.isnan(first)) | (Y == first))))
+    if n == 0 and nf is None:
+        row.update({"kind": "unsupported", "reason": SYNTH_UNCHECKED_REASON,
+                    "synthesized_check": {"all_elements_equal": True, "value": first}})
+        return row
+    row.update({"kind": "unquantized", "method": "values (all elements equal; no reference value)",
+                "identical": False, "values_identical": False, "n_unequal": n,
+                "synthesized_check": {"all_elements_equal": False,
+                                      "first_value": first if math.isfinite(first) else None}})
+    if nf is not None:
+        row["quant_side_nonfinite"] = nf
     return row
 
 
@@ -810,7 +861,8 @@ def _measure_tensor_multi(fulls: list, fn, quant: _Source, qn, cands: list, spec
     rel = []
     deq: dict = {}                               # 元ごとに、量子化済みの値を復元して比べたか (元が 2 つ以上のとき)
     ks = [k for k, _ in cands]
-    if len(ks) > 1:                              # 元どうしの違い (対応する全テンソルで。値だけを読む)
+    if len(ks) > 1 and not any(fulls[k].valueless(fn) for k in ks):    # 元どうしの違い (対応する全テンソルで。値だけを読む。
+        # 値の読めない合成のテンソル (SYNTHESIZED_RULE) は比べない)
         vals = {}
         for k in ks:
             vals[k] = _source_values(fulls[k], fn, quant, qn, dequant_unquantized)
@@ -997,6 +1049,12 @@ def _summarize(rows: list, excluded: Callable[[dict], bool] | None = None) -> di
     l1 = _length1_dims_summary(rows)
     if l1 is not None:                          # 長さ 1 の次元を除いて比べた行があるときだけ (LENGTH1_DIMS_RULE)
         out["length1_dims_ignored"] = l1
+    ns = _norm_shift_summary(rows)
+    if ns is not None:                          # 規則で決まった値を norm に足して比べた行があるときだけ (NORM_SHIFT_RULE)
+        out["norm_shift"] = ns
+    sy = _synthesized_summary(rows)
+    if sy is not None:                          # 変換が合成するテンソルの行があるときだけ (SYNTHESIZED_RULE)
+        out["synthesized"] = sy
     if nj:                                      # 判定なしの行があったときだけ出す
         out["not_judged"] = {
             "count": len(nj),
@@ -1447,6 +1505,39 @@ def _length1_dims_summary(rows: list) -> dict | None:
             "rule": LENGTH1_DIMS_RULE}
 
 
+def _norm_shift_summary(rows: list) -> dict | None:
+    """規則で決まった値を norm に足して比べた行 (行の transform の op が norm_shift) の集計 (無ければ None)。"""
+    ns = sorted((r for r in rows if isinstance(r.get("transform"), dict) and r["transform"].get("op") == "norm_shift"),
+                key=lambda r: r["tensor"])
+    if not ns:
+        return None
+    unq = [r for r in ns if r.get("kind") == "unquantized"]
+    return {"n_tensors": len(ns), "tensors": [r["tensor"] for r in ns[:MAX_LISTED]],
+            "add": sorted({r["transform"]["add"] for r in ns}),
+            "n_unquantized": len(unq),
+            "n_identical": sum(1 for r in unq if r.get("identical") or r.get("values_identical")),
+            "counting": "n_identical counts, among the n_unquantized rows compared as unquantized values, those whose "
+                        "values are identical after the shift; rows stored in a quantized or F16 type are measured "
+                        "like other quantized tensors (results.rows[]) and are in n_tensors only",
+            "rule": _gar.NORM_SHIFT_RULE}
+
+
+def _synthesized_summary(rows: list) -> dict | None:
+    """変換が合成するテンソル (行の mapping が gguf_arch_rules の合成の記録) の集計 (無ければ None)。値が規則の値と一致した
+    本数、違った本数と名前、規則の値が読めず全要素が同じことだけを確かめた本数 (未対応)。"""
+    sy = sorted((r for r in rows if isinstance(r.get("mapping"), dict)
+                 and r["mapping"].get("rule") == _gar.SYNTH_MAPPING_RULE), key=lambda r: r["tensor"])
+    if not sy:
+        return None
+    unq = [r for r in sy if r.get("kind") == "unquantized"]
+    differ = [r["tensor"] for r in unq if not (r.get("identical") or r.get("values_identical"))]
+    unchecked = [r["tensor"] for r in sy if r.get("kind") == "unsupported" and "synthesized_check" in r]
+    return {"n_tensors": len(sy), "n_identical": len(unq) - len(differ), "n_differ": len(differ),
+            "differ": differ[:MAX_LISTED], "n_value_not_read": len(unchecked),
+            "value_not_read": unchecked[:MAX_LISTED],
+            "n_other": len(sy) - len(unq) - len(unchecked), "rule": _gar.SYNTHESIZED_RULE}
+
+
 def _transform_choice_verdict_notes(rows: list) -> list:
     """選んだ並びが expected と違う行があるか、テンソルで割れているときの verdict の注記 (該当があるときだけ 1 行)。
     判定は変えない (expected は構造の名前だけから決めていて、名前が同じでも並べ替えない変換がありうるため)。"""
@@ -1860,6 +1951,16 @@ def _declaration_check(decl: dict | None, results: dict, partial: dict | None = 
                    "(results.rows[].full_side_nonfinite), and allow_unsupported = true takes them out of the fail rule; "
                    "they are not judged, which is not a pass")
             extra[t] = extra[t] + "; " + why if t in extra else why
+    sy_rows: list = []
+    if lim("allow_unsupported") is True:
+        # 未対応を宣言で許したとき: 変換が合成するテンソルで規則の値が読めず照合できなかったもの (SYNTHESIZED_RULE) は
+        # 被覆の外 (判定なし。pass にしない。有限でない値と同じ作法。該当の無い入力では何も足さない)
+        sy_rows = [r for r in results["rows"] if _synth_unchecked(r)]
+        if sy_rows:
+            extra[SYNTH_UNCHECKED_UNIT] = (
+                f"{len(sy_rows)} tensor(s) synthesized by the GGUF converter were not compared with the value of the "
+                "conversion rule because it could not be read from config.json (results.rows[].synthesized_check), "
+                "and allow_unsupported = true takes them out of the fail rule; they are not judged, which is not a pass")
     sk_rows: list = []
     if lim("allow_unsupported") is True:
         # 未対応を宣言で許したとき: 実行の引数の上限で飛ばしたテンソル (MAX_TENSOR_ELEMENTS_RULE) は被覆の外 (判定なし。
@@ -1962,6 +2063,12 @@ def _declaration_check(decl: dict | None, results: dict, partial: dict | None = 
             + ") were not compared because their full-precision side has values that are not finite, and "
             "allow_unsupported = true makes them not judged; not judged is not a pass, and they stay uncovered "
             "whatever rules are declared (declaration_check.coverage.uncovered); " + info["not_judged_reason"])
+    if verdict == "not_judged" and sy_rows and info.get("not_judged_reason"):
+        info["not_judged_reason"] = (
+            f"{len(sy_rows)} tensor(s) synthesized by the GGUF converter were not compared with the value of the "
+            "conversion rule because it could not be read from config.json, and allow_unsupported = true makes them "
+            "not judged; not judged is not a pass, and they stay uncovered whatever rules are declared "
+            "(declaration_check.coverage.uncovered); " + info["not_judged_reason"])
     if verdict == "not_judged" and sk_rows and info.get("not_judged_reason"):
         info["not_judged_reason"] = (
             f"{len(sk_rows)} tensor(s) were skipped and not checked because they exceed max_tensor_elements = "
@@ -2423,7 +2530,7 @@ def run_quantstatic(full_path: str, quant_path: str, names=None, declaration=Non
     gvn = _grid_verdict_notes(rows)
     if gvn:                                     # 粗い格子の元と比べなかったテンソル (元の数によらない。あるときだけ)
         dc["verdict_notes"] = list(dc.get("verdict_notes") or []) + gvn
-    nvn = _nonfinite_verdict_notes(rows) + _quant_nonfinite_verdict_notes(rows)
+    nvn = _nonfinite_verdict_notes(rows) + _quant_nonfinite_verdict_notes(rows) + _synth_unchecked_verdict_notes(rows)
     if nvn:                                     # 有限でない値のある元と比べなかった・量子化側にあるテンソル (あるときだけ)
         dc["verdict_notes"] = list(dc.get("verdict_notes") or []) + nvn
     svn = _subnormal_verdict_notes(rows)
@@ -2582,6 +2689,22 @@ def run_quantstatic(full_path: str, quant_path: str, names=None, declaration=Non
                      "with the full-precision shape and were compared in the full-precision shape, ignoring those "
                      "dimensions (results.summary.length1_dims_ignored); any other difference in shape, including extra "
                      "dimensions of length 1 on the full-precision side, is still a shape mismatch")
+    ar_ = (results.get("mapping") or {}).get("arch_rules")
+    if ar_:                                     # 構造ごとの変換規則で対応づけたときだけ (gguf_arch_rules)
+        parts_ = ["the full-precision names are looked up as the converter does"]
+        if "qk_permute" in ar_:
+            parts_.append("attn_q / attn_k are expected in the converter's row order")
+        if "norm_shift" in ar_:
+            parts_.append("the norm weights that the converter shifts are compared after the same shift "
+                          "(results.summary.norm_shift)")
+        if "synthesized" in ar_:
+            parts_.append("the tensors that the converter synthesizes are compared with the values of the rule under "
+                          f"names starting with '{_gar.SYNTH_PREFIX}' (results.summary.synthesized)")
+        if "mmproj_excluded" in ar_:
+            parts_.append("the tensors that the converter writes to a separate mmproj file are not compared "
+                          "(results.mapping.arch_rules.mmproj_excluded)")
+        notes.append(f"the quantized GGUF's architecture {ar_['arch']} has its own conversion rules in this version "
+                     "(results.mapping.arch_rules): " + "; ".join(parts_))
     if guard is not None and any(_mem_skipped(r) for r in rows):
         # 見張りが飛ばしたときだけ (飛ばさなければレポートは従来と同じバイト。使えるメモリを読めずに働かなかったことは
         # レポートの本体に入れず、runinfo と画面にだけ出す)

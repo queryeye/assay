@@ -28,7 +28,9 @@ class F16Grid(QuantFormat):
         F = iox.HALF_FORMATS["f16"]
         codes_raw = (io.load_raw(quant.st[qn]).view("<u2") if quant.kind == "safetensors"
                      else np.frombuffer(quant.g.raw_bytes(qn), "<u2"))
-        if tr is not None:
+        if ige.is_fixed_transform(tr):         # 規則で決まった変換 (norm に足す値など) は選ばずに当てる
+            X = ige.apply_transform(X, tr)
+        elif tr is not None:
             # 並べ替えの有無は、量子化された型・量子化されていないテンソルと同じ規則 (io_gguf_ext.choose_transform) で、
             # 格納された F16 の値に近い側をデータから選ぶ
             Y = np.asarray(codes_raw).view("<f2").reshape(X.shape).astype(np.float32)

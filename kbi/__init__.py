@@ -1,6 +1,6 @@
 """kbi — knowledge-base inspector (派生 LLM 重みの悪性改変検査)。"""
 
-__version__ = "0.2.3"
+__version__ = "0.2.4"
 
 # 登録モジュールの名前 (この順に呼ぶ)。このパッケージのフォルダにこの名前のモジュールのファイルがあれば、登録の仕組みを
 # 持つモジュール (cli・reporting・core.declare・core.json_schema) が読み込みの終わりに ``extend`` を呼び、各登録モジュールの

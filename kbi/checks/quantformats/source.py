@@ -75,6 +75,7 @@ class Source:
     config_unreadable = None                        # config.json が読めなかったときだけ理由の文
     views = None
     derived = None
+    constants = None                                # add_constant の名前 → (形, 値か None)
 
     def add_view(self, name: str, base: str, index: int | None = None, rows: tuple | None = None) -> tuple:
         """フル精度側の base (1〜3 次元の浮動小数) の一部を name で読めるようにする: 3 次元なら index 番目の
@@ -118,6 +119,23 @@ class Source:
         self.views[name] = v
         return shape
 
+    def add_constant(self, name: str, shape, value) -> None:
+        """全要素が value (float32) の F32 のテンソルを name で読めるようにする (変換が合成して書くテンソルの、フル精度側の
+        仮の名前。``QuantFormat.pair`` が使う)。value が None なら形と dtype だけを持ち、値は読めない (``valueless``)。
+        名前の一覧 (``names``) には入らない。name が既にあるテンソルの名前なら ValueError。"""
+        if self.kind != "safetensors":
+            raise ValueError("constants are only for safetensors folders")
+        if name in self.st or (self.views and name in self.views) or (self.constants and name in self.constants):
+            raise ValueError(f"{name!r} is already a tensor name")
+        if self.constants is None:
+            self.constants = {}
+        self.constants[name] = (tuple(int(d) for d in shape), None if value is None else float(value))
+
+    def valueless(self, name) -> bool:
+        """``add_constant`` で値なしに作った名前か。"""
+        c = self.constants
+        return bool(c) and name in c and c[name][1] is None
+
     def _info(self, name):
         v = self.views
         if v is not None and name in v:
@@ -145,9 +163,13 @@ class Source:
         return self.st.names() if self.kind == "safetensors" else self.g.names()
 
     def dtype(self, name):
+        if self.constants and name in self.constants:
+            return "F32"
         return self._info(name).dtype if self.kind == "safetensors" else self.g[name].qtype
 
     def shape(self, name):
+        if self.constants and name in self.constants:
+            return self.constants[name][0]
         return tuple(self._info(name).shape if self.kind == "safetensors" else self.g[name].shape)
 
     def describe(self):
@@ -167,6 +189,11 @@ class Source:
 
     def load_float(self, name) -> np.ndarray:
         """フル精度側の値 (float32。F64 は float64)。"""
+        if self.constants and name in self.constants:
+            shape, value = self.constants[name]
+            if value is None:
+                raise ValueError(f"{name}: no value (synthesized tensor whose value could not be read)")
+            return np.full(shape, np.float32(value), dtype=np.float32)
         if self.kind == "safetensors":
             return io.load_tensor(self._info(name))
         return self.g.dequantize(name)
@@ -262,7 +289,9 @@ def exact_compare(full: Source, fn, quant: Source, qn, tr) -> dict:
         out["full_side_nonfinite"] = nff
     if nfq is not None:
         out["quant_side_nonfinite"] = nfq
-    if tr is not None:
+    if ige.is_fixed_transform(tr):             # 規則で決まった変換 (norm に足す値など) は選ばずに当てる (記録は行の transform)
+        X = ige.apply_transform(X, tr)
+    elif tr is not None:
         X, rec = ige.choose_transform(X, tr, Y) if X.shape == Y.shape else (
             ige.apply_transform(X, tr), None)
         out["transform_choice"] = rec

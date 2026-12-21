@@ -2,6 +2,44 @@
 
 This file is in English only.
 
+## 0.2.4 (2026-12-21)
+
+### Added
+
+- `assay quant static`, safetensors to GGUF: a GGUF whose architecture is `muse-glimmer` (text model) can now be compared
+  with its full-precision safetensors folder. Before, nothing was matched ("unknown architecture or block_count") when the
+  installed `gguf` package did not know the name, and the converter's own rules were not applied in any case. Assay now
+  carries a small table of conversion rules per architecture name (only `muse-glimmer` in this version), written to match
+  the GGUF converter of llama.cpp (`conversion/muse_glimmer.py`, `MuseGlimmerModel`): `language_model.` is removed from
+  the names before they are looked up; the vision tensors, which the converter writes to a separate mmproj file, are not
+  matched and not counted as unmatched (`mapping.arch_rules.mmproj_excluded`); attn_q / attn_k are expected in the
+  reordered arrangement (the choice from the data is recorded as before, with `expected` `permuted`); the per-layer norms
+  whose names end in `layernorm.weight` are compared after adding 1.0 in the converter's arithmetic (float32, or float16
+  for an F16 tensor), as a fixed rule and not a choice from the data (the row's `transform` has `op` `norm_shift`,
+  counted in `results.summary.norm_shift`); and `attn_q_norm` / `attn_k_norm`, which the converter synthesizes without a
+  full-precision counterpart, are compared with the values of the rule (every element `qk_scale_factor` of
+  `config.json`, and every element 1.0) under the names `synthesized:<GGUF name>` (`results.summary.synthesized`). A
+  wrong value counts like any other difference of an unquantized tensor, and a missing one as an unmatched name; when
+  the value cannot be read from `config.json`, only that every element is equal is checked and the row is unsupported,
+  not a pass (with `allow_unsupported = true` it stays uncovered, and `verdict_notes` says so); when `head_dim` cannot
+  be read either, the length is taken from the GGUF's `key_length`, so the length of `attn_k_norm` is then not checked
+  against the full-precision side. With several full-precision sources, a source without a readable value leaves
+  these tensors not compared between the sources, which fails the default rule `allow_inconsistent_sources = false`.
+  Names that do not fit the rule are not matched and are listed with the reason in `mapping.arch_rules.not_mapped`. When
+  the installed `gguf` knows the architecture, its tensor name map is used as well and only names on which both tables
+  agree are matched (`mapping.map_source`, `mapping.arch_rules.name_table_check`), so the result does not depend on the
+  `gguf` version. New report items, present only for such an architecture: `results.mapping.arch_rules`,
+  `results.summary.norm_shift` (`n_identical` counts the `n_unquantized` rows compared as unquantized values; the
+  field `counting` says so), `results.summary.synthesized` (what `n_other` counts is in its `rule`),
+  `results.rows[].mapping` and `results.rows[].synthesized_check` for the synthesized tensors, the coverage unit
+  `synthesized tensors (value not read)` and one line in `verdict_notes` when such a value could not be read, and one
+  line in `notes`. Reports for other
+  architectures and for GGUF-to-GGUF comparisons do not change.
+
+### Changed
+
+- Reports carry `kbi_version` `0.2.4`.
+
 ## 0.2.3 (2026-12-21)
 
 ### Fixed

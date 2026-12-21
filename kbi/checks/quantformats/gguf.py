@@ -2,7 +2,9 @@
 
 - 種別の判定: 量子化側が GGUF で、型が ``io_gguf_ext.AFFINE_TYPES`` にある。
 - 名前の対応づけ: GGUF どうしは同名。safetensors → GGUF は gguf パッケージの TensorNameMap で引き、
-  llama 系の attn_q / attn_k は変換時の行の並べ替えの有無を実データで選ぶ (``io_gguf_ext``)。
+  llama 系の attn_q / attn_k は変換時の行の並べ替えの有無を実データで選ぶ (``io_gguf_ext``)。構造ごとの変換規則が
+  ある構造 (``kbi.core.gguf_arch_rules``) は、その規則で名前を引き、norm に足す値を当て、変換が合成するテンソルを
+  フル精度側の仮の名前と対にする。
 - 復元と測定: 復元値 y とフル精度値 x の差を (小) ブロックのスケール単位で測る (``measure.measure_affine``)。
 - 再量子化: ``gguf.quants.quantize`` が持つ型だけ、自前で量子化してバイト列を照合する。K 系は再現しない
   (imatrix の記録があればその旨も理由に書く)。
@@ -53,8 +55,31 @@ class GGUFAffine(QuantFormat):
             info["method"] = "identical names (gguf to gguf)"
         elif full.kind == "safetensors" and quant.kind == "gguf":
             scale = []
-            mp, un_f, minfo = ige.hf_to_gguf_map(quant.g, fnames, {n: full.shape(n) for n in fnames})
+            mp, un_f, minfo, syn = ige.hf_to_gguf_map_ex(quant.g, fnames, {n: full.shape(n) for n in fnames},
+                                                         {n: full.dtype(n) for n in fnames}, full.config)
             pairs = [(hn, gn, tr) for hn, (gn, tr) in sorted(mp.items())]
+            if syn is not None:
+                # 変換が合成して書くテンソル (構造ごとの規則。gguf_arch_rules): フル精度側に仮の名前 (全要素が規則の値の
+                # テンソル) を作って対にする。量子化側に無いものは、仮の名前を対応しなかったフル精度側の名前に数える
+                taken = []
+                for s_ in syn["pairs"]:
+                    try:
+                        full.add_constant(s_["full"], s_["shape"], s_["value"])
+                    except ValueError:          # フル精度側に同じ名前のテンソルがある: 対にしない (量子化側は対応なし)
+                        taken.append(s_["full"])
+                        continue
+                    if full.derived is None:
+                        full.derived = {}
+                    full.derived[(s_["full"], s_["quant"])] = s_["record"]
+                    pairs.append((s_["full"], s_["quant"], None))
+                un_f = list(un_f) + list(syn["missing"])
+                si_ = (minfo.get("arch_rules") or {}).get("synthesized")
+                if taken and si_ is not None:   # 記録の本数を、実際に対にした本数に合わせる (名前が既にあったものは除く)
+                    si_["n_tensors"] -= len(taken)
+                    si_["n_name_taken"] = len(taken)
+                    si_["name_taken"] = taken[:50]
+                    si_["name_taken_rule"] = ("the full-precision side already has a tensor with this name, so the "
+                                              "synthesized tensor was not paired and the GGUF tensor is unmatched")
             used = {gn for _, gn, _ in pairs}
             un_q = sorted(set(qnames) - used)
             info.update(minfo)
@@ -75,7 +100,9 @@ class GGUFAffine(QuantFormat):
         except ig.UnsupportedQuantType as e:
             row.update({"kind": "unsupported", "reason": str(e)})
             return None
-        if tr is not None:
+        if ige.is_fixed_transform(tr):         # 規則で決まった変換 (norm に足す値など) は選ばずに当てる
+            X = ige.apply_transform(X, tr)
+        elif tr is not None:
             X, row["transform_choice"] = ige.choose_transform(X, tr, Y)
         step, off, lo, hi, unrounded = ige.affine_params(g, qn)
         qt = g[qn].qtype

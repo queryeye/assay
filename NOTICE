@@ -3,7 +3,7 @@ Copyright 2026 QueryEye Inc.
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 This product includes code derived from, or written to match, third-party software
-licensed under the MIT License (items 1 to 5 and 7) or the Apache License 2.0 (items 6 and 8).
+licensed under the MIT License (items 1 to 5, 7 and 9) or the Apache License 2.0 (items 6 and 8).
 The parts concerned and their origins:
 
 1. kbi/core/io_gguf_ext.py — block_affine()
@@ -132,7 +132,27 @@ The parts concerned and their origins:
    safetensors: https://github.com/huggingface/safetensors
    Apache License 2.0
 
-The MIT License text (applies to the works named in items 1 to 5 and 7):
+9. kbi/core/gguf_arch_rules.py — ARCH_RULES (the muse-glimmer entry), strip_name(), lookup(),
+   text_config(); kbi/core/io_gguf_ext.py — the norm_shift transform of apply_transform(),
+   _rule_map(), _rule_synth()
+   The conversion rules of the muse-glimmer architecture (the removal of "language_model." from
+   the tensor names, the vision tensors written to the mmproj file instead of the text model,
+   the names of the text tensors in GGUF, the reordering of attn_q / attn_k, the 1.0 added to
+   the norm weights whose names end in "layernorm.weight" after the conversion to float32 (an F16
+   tensor is kept in float16 and the 1.0 is added in float16), and
+   the attn_q_norm / attn_k_norm tensors filled with qk_scale_factor and 1.0) are written to match
+   the GGUF converter of llama.cpp (conversion/muse_glimmer.py, MuseGlimmerModel;
+   conversion/base.py, ModelBase.filter_tensors, TextModel and prepare_tensors) and the tensor
+   lists and name maps of gguf-py (gguf/constants.py, gguf/tensor_mapping.py), as read on the
+   master branch at commit 6b9ba4f on 2026-12-21. The reordering itself is item 2.
+   llama.cpp: https://github.com/ggml-org/llama.cpp
+   Copyright (c) 2023-2026 The ggml authors (LICENSE at that commit)
+   MIT License
+   gguf-py: https://github.com/ggml-org/llama.cpp/tree/master/gguf-py
+   Copyright (c) 2023 Georgi Gerganov (gguf-py/LICENSE at that commit)
+   MIT License
+
+The MIT License text (applies to the works named in items 1 to 5, 7 and 9):
 
   Permission is hereby granted, free of charge, to any person obtaining a copy
   of this software and associated documentation files (the "Software"), to deal

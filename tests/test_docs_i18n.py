@@ -851,7 +851,7 @@ def test_notice_nvfp4_item():
                   "https://github.com/vllm-project/compressed-tensors", "Copyright contributors to the vLLM project"):
             assert _squash(k) in _squash(item), (p, k)
         assert _flat(txt[i:j]).count("Apache License 2.0") >= 2, p
-        assert _squash("licensed under the MIT License (items 1 to 5 and 7) or the Apache License 2.0 (items 6 and 8)") in _squash(
+        assert _squash("licensed under the MIT License (items 1 to 5, 7 and 9) or the Apache License 2.0 (items 6 and 8)") in _squash(
             _flat(txt)), p
     assert all(x == items[0] for x in items)
 
@@ -883,21 +883,24 @@ def test_notice_nvfp4_item_names_upstream_versions():
 
 @pytest.mark.skipif(not _notice_paths(), reason="NOTICE is not at the repository root")
 def test_notice_items_7_and_8():
-    """NOTICE の 7 番 (llama.cpp に合わせた files.py の表) と 8 番 (safetensors に合わせた値): 対象、上流の URL、
-    ライセンス、読んだ日。NOTICE が 2 つあれば項が同じ。"""
+    """NOTICE の 7 番 (llama.cpp に合わせた files.py の表)、8 番 (safetensors に合わせた値)、9 番 (llama.cpp の変換に
+    合わせた構造ごとの規則): 対象、上流の URL、ライセンス、読んだ日。NOTICE が 2 つあれば項が同じ。"""
     items = []
     for p in _notice_paths():
         txt = _read(p)
-        i, k, j = (txt.index("7. kbi/checks/files.py"), txt.index("8. kbi/core/safetensors_layout.py"),
-                   txt.index("The MIT License text"))
-        assert i < k < j, p
-        seven, eight = _flat(txt[i:k]), _flat(txt[k:j])
+        i, k, n, j = (txt.index("7. kbi/checks/files.py"), txt.index("8. kbi/core/safetensors_layout.py"),
+                      txt.index("9. kbi/core/gguf_arch_rules.py"), txt.index("The MIT License text"))
+        assert i < k < n < j, p
+        seven, eight, nine = _flat(txt[i:k]), _flat(txt[k:n]), _flat(txt[n:j])
         assert "https://github.com/ggml-org/llama.cpp" in seven and "MIT License" in seven, p
         assert "2026-11-28" in seven and "HF_GGUF_CONFIG_MAP" in seven, p
         assert "https://github.com/huggingface/safetensors" in eight and "Apache License 2.0" in eight, p
         assert "2026-11-29" in eight and "MAX_HEADER_BYTES" in eight and "DTYPE_BITS" in eight, p
-        assert "items 1 to 5 and 7" in _flat(txt[j:]), p
-        items.append((seven, eight))
+        # 9 番 (llama.cpp の変換に合わせた構造ごとの規則): 対象、上流の URL、ライセンス、読んだ版と日
+        assert "https://github.com/ggml-org/llama.cpp" in nine and "MIT License" in nine, p
+        assert "conversion/muse_glimmer.py" in nine and "6b9ba4f" in nine and "2026-12-21" in nine, p
+        assert "items 1 to 5, 7 and 9" in _flat(txt[j:]), p
+        items.append((seven, eight, nine))
     assert len(set(items)) == 1
 
 
