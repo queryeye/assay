@@ -108,6 +108,9 @@ class QuantFormat:
     # フル精度側の値が有限かを形式の measure の中で確かめる (復元してから比べる値が決まる形式など)。False なら quantstatic が
     # measure の前に ctx.X を確かめ、有限でない値があれば未対応の行にする (measure.full_nonfinite)
     checks_full_finite: bool = False
+    # 測った数値が BLAS のスレッド数で変わる形式 (float32 の行列積で復元する形式など)。この形式のテンソルを選んだ実行
+    # では、quantstatic はワーカーを並べても BLAS のスレッド数を変えない (レポートを --workers によらず同じにするため)
+    blas_thread_sensitive: bool = False
 
     def detect(self, full, fn, quant, qn) -> bool:
         return False
@@ -221,6 +224,11 @@ def quant_kinds() -> tuple:
 def unscaled_kinds() -> tuple:
     """スケールを持たない形式の種別。"""
     return tuple(f.kind for f in _FORMATS if not f.has_scale)
+
+
+def blas_thread_sensitive_kinds() -> tuple:
+    """測った数値が BLAS のスレッド数で変わる形式の種別。"""
+    return tuple(f.kind for f in _FORMATS if f.blas_thread_sensitive)
 
 
 def detect_kind(full, fn, quant, qn):

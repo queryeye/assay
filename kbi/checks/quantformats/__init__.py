@@ -14,7 +14,7 @@
 """
 from __future__ import annotations
 
-from .base import (MeasureContext, QuantFormat, derived_pairs_all, detect_kind, formats,  # noqa: F401
+from .base import (MeasureContext, QuantFormat, blas_thread_sensitive_kinds, derived_pairs_all, detect_kind, formats,  # noqa: F401
                    full_name_for_any, get, full_side_aux_for, is_aux_name_any, mapping_info_all, pair_with_formats, quant_kinds, register,
                    unscaled_kinds)
 from .measure import (FULL_NONFINITE_RULE, QUANT_NONFINITE_RULE, full_nonfinite,  # noqa: F401

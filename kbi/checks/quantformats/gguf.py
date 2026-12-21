@@ -53,7 +53,7 @@ class GGUFAffine(QuantFormat):
             info["method"] = "identical names (gguf to gguf)"
         elif full.kind == "safetensors" and quant.kind == "gguf":
             scale = []
-            mp, un_f, minfo = ige.hf_to_gguf_map(quant.g, fnames)
+            mp, un_f, minfo = ige.hf_to_gguf_map(quant.g, fnames, {n: full.shape(n) for n in fnames})
             pairs = [(hn, gn, tr) for hn, (gn, tr) in sorted(mp.items())]
             used = {gn for _, gn, _ in pairs}
             un_q = sorted(set(qnames) - used)

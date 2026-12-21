@@ -659,7 +659,7 @@ arrangement could not be chosen from the data: its `transform_choice` has the fi
 the arrangement used for the comparison, and it is counted only in `n_undetermined`; `rule` has the details. When a
 choice differs from `expected`, or the choices are mixed, one line says so in `verdict_notes` and on the screen; the
 verdict and the exit code do not change. A file whose attn_q / attn_k are stored in the other arrangement matches the full-precision weights
-here but can compute differently; that is for `assay quant cross` to show, not for this check. EXL3 is described separately in "EXL3 in `assay quant static`" below.
+here but can compute differently; that is for `assay quant cross` to show, not for this check. When the quantized side is a GGUF file and a tensor's stored shape has extra dimensions of length 1 compared with the full-precision shape (some files write every tensor with four dimensions, so a `[4096, 4096]` weight is stored as `[1, 1, 4096, 4096]`), the tensor is compared in the full-precision shape: dimensions of length 1 do not change the order of the elements, and GGUF blocks follow that order. The stored shape is kept in the row as `length1_dims_ignored.quant_shape`, the tensors are counted in `summary.length1_dims_ignored`, and one line in `notes` says so. Any other difference in shape is still a shape mismatch (`kind: "shape_mismatch"`, not compared): extra dimensions of length 1 on the full-precision side instead, the same elements in another arrangement such as (2, 3) and (3, 2), and for a block-quantized type a different innermost dimension. When both sides store a tensor with the same extra dimensions of length 1, the shapes are equal and the tensor is compared as before, in the stored shape; its spectral ratio is then computed on a single row and is much less sensitive. Give a full-precision side in the ordinary shape. EXL3 is described separately in "EXL3 in `assay quant static`" below.
 
 ### What is measured
 
@@ -1114,6 +1114,11 @@ Memory grows with rows × hidden size (about 11 to 16 bytes per element in these
 more; we have not measured them. Each worker of `--workers` holds its own tensor, so memory grows with the number of
 workers, up to the budget of the memory guard, which the workers share (see "Memory, the memory guard and skipping
 large tensors" above). The time depends on the machine and its load; on a heavily loaded machine it can be several times longer.
+While `--workers` is above 1, the BLAS library used by numpy is limited to the number of cores divided by the number
+of workers (at least 1 thread), so that the workers do not get in each other's way; the report does not change. Set
+`OPENBLAS_NUM_THREADS` (or `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `BLIS_NUM_THREADS`) to choose the number yourself.
+Large tensors are limited by the memory speed of the machine more than by the number of cores, so adding workers
+shortens a run with many large tensors only a little.
 
 **Spectral ratio**
 

@@ -101,13 +101,15 @@ import numpy as np
 
 from ..core import declare, json_schema
 from ..core import io_safetensors as _io
+from ..core import blasthreads
 from ..core import memguard as _memguard
 from ..core import declare_sections
 from . import quantformats as qf
 # quantformats の名前をこのモジュールからも使えるように再公開する (テスト・再現スクリプト・呼び出し側が使う)
-from .quantformats.source import (ACTIVATION_SCALE_LEAVES, Source as _Source,  # noqa: F401
+from .quantformats.source import (ACTIVATION_SCALE_LEAVES, LENGTH1_DIMS_RULE, Source as _Source,  # noqa: F401
                                   exact_compare as _exact_compare,
                                   is_activation_scale as _is_activation_scale,
+                                  length1_dims_only as _length1_dims_only,
                                   unquantized_or_unsupported as _unquantized_or_unsupported)
 from .quantformats.measure import (CHUNK_ELEMS, HIST_EDGES, HIST_LABELS, RATIO_EDGES,  # noqa: F401
                                    RATIO_LABELS, REL_EDGES, REL_LABELS, K_ZERO_STEP_RULE, SUBNORMAL_SCALE_RULE,
@@ -696,6 +698,13 @@ def _measure_tensor(full: _Source, fn, quant: _Source, qn, tr, kind: str, spectr
     fmt = qf.get(kind) if kind in qf.quant_kinds() else None
     same = (fmt.shape_matches(full, fn, quant, qn) if fmt is not None
             else full.shape(fn) == quant.shape(qn))
+    if not same and quant.kind == "gguf" and _length1_dims_only(full.shape(fn), quant.shape(qn), quant.dtype(qn)):
+        # フル精度側の形に長さ 1 の次元を足しただけの GGUF のテンソルは、フル精度側の形として読んで比べる
+        # (LENGTH1_DIMS_RULE。同じ形の入力や逆向きの組ではここに来ないので、その行は変わらない)。格納されていた形は
+        # 行に残す
+        row["length1_dims_ignored"] = {"quant_shape": list(quant.shape(qn))}
+        quant = quant.with_shape(qn, full.shape(fn))
+        same = True
     if not same:
         row.update({"kind": "shape_mismatch", "quant_shape": list(quant.shape(qn))})
         return row
@@ -985,6 +994,9 @@ def _summarize(rows: list, excluded: Callable[[dict], bool] | None = None) -> di
     tcs = _transform_choice_summary(rows)
     if tcs is not None:                         # 並べ替えの有無をデータから選んだ行があるときだけ (TRANSFORM_CHOICE_RULE)
         out["transform_choice"] = tcs
+    l1 = _length1_dims_summary(rows)
+    if l1 is not None:                          # 長さ 1 の次元を除いて比べた行があるときだけ (LENGTH1_DIMS_RULE)
+        out["length1_dims_ignored"] = l1
     if nj:                                      # 判定なしの行があったときだけ出す
         out["not_judged"] = {
             "count": len(nj),
@@ -1422,6 +1434,17 @@ def _transform_choice_summary(rows: list) -> dict | None:
             "mixed": 0 < n_p < len(det),
             "n_differs_from_expected": len(diff), "differs_from_expected": diff[:MAX_LISTED],
             "rule": TRANSFORM_CHOICE_RULE}
+
+
+def _length1_dims_summary(rows: list) -> dict | None:
+    """長さ 1 の次元を除いて比べた行 (``length1_dims_ignored``) の集計 (無ければ None)。本数、名前 (先頭 MAX_LISTED 本)、
+    格納されていた次元の数ごとの本数。"""
+    l1 = sorted((r for r in rows if "length1_dims_ignored" in r), key=lambda r: r["tensor"])
+    if not l1:
+        return None
+    return {"n_tensors": len(l1), "tensors": [r["tensor"] for r in l1[:MAX_LISTED]],
+            "by_stored_ndim": _count_by(str(len(r["length1_dims_ignored"]["quant_shape"])) for r in l1),
+            "rule": LENGTH1_DIMS_RULE}
 
 
 def _transform_choice_verdict_notes(rows: list) -> list:
@@ -2177,14 +2200,21 @@ def run_quantstatic(full_path: str, quant_path: str, names=None, declaration=Non
         return r
     if workers > 1:
         ex = ThreadPoolExecutor(max_workers=workers)
-        try:
-            rows = list(ex.map(one, enumerate(sel)))
-        except BaseException:                   # 止められたとき (SIGTERM・Ctrl-C) は、まだ始めていない分を取り消す
-            ex.shutdown(wait=False, cancel_futures=True)
-            if guard is not None:               # メモリの枠が空くのを待っているワーカーも、新しく測り始めさせない
-                guard.abort()
-            raise
-        ex.shutdown(wait=True)
+        # ワーカーを並べているあいだは、BLAS のスレッドをコアの数 ÷ ワーカーの数に絞る (並べた BLAS が互いに邪魔を
+        # しないように。環境変数で指定があれば触らない)。数値が BLAS のスレッド数で変わる形式 (EXL3) のテンソルを
+        # 1 本でも選んでいたら絞らない (レポートを workers によらず同じにする)
+        sens = qf.blas_thread_sensitive_kinds()
+        keep = bool(sens) and any(
+            _quant_kind(fulls[cands[(fn, qn)][0][0]] if multi else full, fn, quant, qn) in sens for fn, qn, _ in sel)
+        with (contextlib.nullcontext(0) if keep else blasthreads.limit(blasthreads.threads_per_worker(workers))):
+            try:
+                rows = list(ex.map(one, enumerate(sel)))
+            except BaseException:               # 止められたとき (SIGTERM・Ctrl-C) は、まだ始めていない分を取り消す
+                ex.shutdown(wait=False, cancel_futures=True)
+                if guard is not None:           # メモリの枠が空くのを待っているワーカーも、新しく測り始めさせない
+                    guard.abort()
+                raise
+            ex.shutdown(wait=True)
     else:
         rows = [one(x) for x in enumerate(sel)]
     rows.sort(key=lambda r: r["tensor"])
@@ -2546,6 +2576,12 @@ def run_quantstatic(full_path: str, quant_path: str, names=None, declaration=Non
                      "full-precision side is itself quantized (results.rows[].full_side_quantized); they count as "
                      "unsupported, and the run is never a pass while they are there; give the full-precision original "
                      "as the full side")
+    n_l1 = sum(1 for r in rows if "length1_dims_ignored" in r)
+    if n_l1:                                    # 長さ 1 の次元を除いて比べた行があるときだけ (LENGTH1_DIMS_RULE)
+        notes.append(f"{n_l1} tensor(s) of the quantized GGUF file are stored with extra dimensions of length 1 compared "
+                     "with the full-precision shape and were compared in the full-precision shape, ignoring those "
+                     "dimensions (results.summary.length1_dims_ignored); any other difference in shape, including extra "
+                     "dimensions of length 1 on the full-precision side, is still a shape mismatch")
     if guard is not None and any(_mem_skipped(r) for r in rows):
         # 見張りが飛ばしたときだけ (飛ばさなければレポートは従来と同じバイト。使えるメモリを読めずに働かなかったことは
         # レポートの本体に入れず、runinfo と画面にだけ出す)

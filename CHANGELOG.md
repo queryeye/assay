@@ -2,6 +2,38 @@
 
 This file is in English only.
 
+## 0.2.3 (2026-12-21)
+
+### Fixed
+
+- `assay quant static`, GGUF on the quantized side: a file that writes its tensors with extra dimensions of length 1
+  (every tensor with four dimensions, so a `[4096, 4096]` weight is stored as `[1, 1, 4096, 4096]` and a `[4096]` norm
+  as `[1, 1, 1, 4096]`) had every tensor reported as a shape mismatch, and nothing was compared. A tensor whose stored
+  shape has extra dimensions of length 1 compared with the full-precision shape (the full-precision shape is the stored
+  shape with some dimensions of length 1 deleted, the others in the same order) is now compared in the full-precision
+  shape, GGUF to GGUF and safetensors to GGUF alike: dimensions of length 1 do not change the order of the elements,
+  and GGUF dequantization and quantization blocks follow that order, so the values, scales, re-quantization, spectral
+  ratio and the attn_q / attn_k reordering choice are measured exactly as for the same file written without those
+  dimensions (the reordering candidate is now also found for such attn_q / attn_k). Any other difference in shape is
+  still a shape mismatch: extra dimensions of length 1 on the full-precision side instead, the same elements in another
+  arrangement, and for a block-quantized type a different innermost dimension. When such tensors are present, the
+  report has three new items: the row keeps the stored shape in `length1_dims_ignored.quant_shape`,
+  `results.summary.length1_dims_ignored` gives the count, the first 50 names, the count by stored number of dimensions
+  and the rule, and one line in `notes` says so. Reports for inputs without such tensors do not change. When both
+  sides store a tensor with the same extra dimensions of length 1, the shapes are equal and the tensor is compared as
+  before, in the stored shape; its spectral ratio is then computed on a single row and is much less sensitive. Give a
+  full-precision side in the ordinary shape.
+
+### Changed
+
+- `assay quant static`: with `--workers` above 1, the BLAS library used by numpy is limited to the number of cores
+  divided by the number of workers (at least 1 thread) while the workers run, and restored afterwards. Each worker's
+  BLAS used to start one thread per core, so the workers got in each other's way. On our 16-thread machine, 15 large
+  tensors with `--workers 14` took 420 s instead of 550 s. The report does not change. Nothing is done when
+  `OPENBLAS_NUM_THREADS`, `GOTO_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS` or `BLIS_NUM_THREADS` is set, or
+  when no OpenBLAS, MKL or BLIS is found (Linux, or any system where `threadpoolctl` is installed).
+- Reports carry `kbi_version` `0.2.3`.
+
 ## 0.2.2 (2026-12-18)
 
 ### Fixed

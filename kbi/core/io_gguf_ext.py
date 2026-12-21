@@ -211,11 +211,35 @@ _PERMUTE_ARCHS = {"llama"}
 MAP_NOTE_BLOCK_COUNT = "block_count out of range"
 
 
-def hf_to_gguf_map(g: GGUFIndex, hf_names) -> tuple:
+def extra_length1_dims(full_shape, quant_shape, quant_type: str) -> bool:
+    """量子化側 (GGUF) の形が、フル精度側の形に長さ 1 の次元を足しただけのものか: 量子化側の次元の数が多く、量子化側の
+    形から長さ 1 の次元をいくつか消す (残りの順は変えない) とフル精度側の形になる。浮動小数でない型 (ブロック量子化) では、
+    いちばん内側の次元 (ブロックを切る向き) も同じであること。同じ形、フル精度側に量子化側に無い長さ 1 の次元がある形、
+    長さ 1 でない次元の違いは False。"""
+    f, q = tuple(int(d) for d in full_shape), tuple(int(d) for d in quant_shape)
+    if len(q) <= len(f):
+        return False
+    j = 0
+    for d in q:                                  # f が q の部分列で、q の残り (消す次元) が全部長さ 1 か
+        if j < len(f) and d == f[j]:
+            j += 1
+        elif d != 1:
+            return False
+    if j != len(f):
+        return False
+    if quant_type not in FLOAT_TYPES and (f[-1:] or (1,)) != q[-1:]:
+        return False
+    return True
+
+
+def hf_to_gguf_map(g: GGUFIndex, hf_names, full_shapes: dict | None = None) -> tuple:
     """HF のテンソル名 → (GGUF の名前, 変換) の対応表と、対応しなかった HF 名。
 
     gguf パッケージの TensorNameMap (convert_hf_to_gguf.py と同じ表) を使う。変換は
     ``{"op": "llama_permute", "n_head": .., "n_head_kv": ..}`` か None。
+    full_shapes: HF 名 → フル精度側の形 (省略可)。GGUF 側の形がフル精度側の形に長さ 1 の次元を足しただけのもの
+    (``extra_length1_dims``) のときだけ、並べ替えの候補の行の数をフル精度側の形から取る (比べるのはその形なので)。
+    ほかは GGUF 側の形の先頭の長さ。
     """
     _require()
     arch = g.arch
@@ -250,7 +274,10 @@ def hf_to_gguf_map(g: GGUFIndex, hf_names) -> tuple:
                       "n_head_kv": int(n_head_kv or n_head), "expected": arch in _PERMUTE_ARCHS}
             if tr is not None:
                 try:                             # 形が並べ替えに合わなければ候補にしない
-                    rows = g[gn].shape[0]
+                    shp = g[gn].shape
+                    fs = (full_shapes or {}).get(hn)
+                    rows = (int(fs[0]) if fs is not None and extra_length1_dims(fs, shp, g[gn].qtype)
+                            else shp[0])
                     nh = tr["n_head_kv"] if tr["n_head"] != tr["n_head_kv"] else tr["n_head"]
                     if rows % (2 * nh):
                         tr = None

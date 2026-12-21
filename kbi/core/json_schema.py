@@ -5,7 +5,7 @@
 ```
 {
   "schema": "kbi.report/0.3",
-  "kbi_version": "0.2.2",
+  "kbi_version": "0.2.3",
   "check": "shape.diff" | "shape.spectral" | "shape" | "files" | "files.gguf" | ...,   # KNOWN_CHECKS (register_check で増える)
   "inputs": {"base": {...ShardIndex.describe()}, "deriv": {...}},
   "params": {...},           # 検査の設定 (topk、method、対象テンソルなど)

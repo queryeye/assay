@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 
 import numpy as np
@@ -169,6 +170,44 @@ class Source:
         if self.kind == "safetensors":
             return io.load_tensor(self._info(name))
         return self.g.dequantize(name)
+
+    def with_shape(self, name, shape) -> "Source":
+        """GGUF のテンソル name を、要素の数が同じ別の形 shape として読む写し (``length1_dims_only`` が真の組だけに
+        使う)。元の読み口は変えない (ほかのテンソル・ほかのワーカーには影響しない)。写しでは ``shape``・``g[name]``・
+        ``g.dequantize``・``affine_params`` がこの形を返す。GGUF の格納は行優先の平らな並びで、復元も量子化のブロックも
+        その並びに沿うので、形を付け替えても値とブロックの対応は変わらない。"""
+        import copy
+        from dataclasses import replace
+        if self.kind != "gguf":
+            raise ValueError("with_shape is only for GGUF files")
+        t = self.g[name]
+        shape = tuple(int(d) for d in shape)
+        if math.prod(shape) != math.prod(t.shape):
+            raise ValueError(f"{name}: {list(shape)} does not have the same number of elements as {list(t.shape)}")
+        g = copy.copy(self.g)
+        g.tensors = {**self.g.tensors, name: replace(t, shape=shape)}
+        src = copy.copy(self)
+        src.g = g
+        return src
+
+
+# 量子化側が GGUF で、フル精度側の形に長さ 1 の次元を足しただけの形のテンソルの扱い (quantstatic の行の
+# length1_dims_ignored)
+LENGTH1_DIMS_RULE = (
+    "a GGUF tensor on the quantized side whose stored shape has extra dimensions of length 1 compared with the "
+    "full-precision shape (the full-precision shape is obtained by deleting dimensions of length 1 from the stored shape, "
+    "keeping the order of the others; for example a file that writes every tensor with four dimensions) is compared in "
+    "the full-precision shape (results.rows[].length1_dims_ignored.quant_shape is the stored shape): dimensions of length "
+    "1 do not change the row-major order of the elements, and GGUF dequantization and quantization blocks follow that "
+    "order; for a block-quantized type the innermost dimension must also be the same on both sides; any other "
+    "difference in shape is a shape mismatch, including a full-precision side with dimensions of length 1 that the "
+    "quantized side does not have, and the same number of elements in another arrangement")
+
+
+def length1_dims_only(full_shape, quant_shape, quant_type: str) -> bool:
+    """量子化側 (GGUF) の形が、フル精度側の形に長さ 1 の次元を足しただけのものか (``LENGTH1_DIMS_RULE``。判定は
+    ``io_gguf_ext.extra_length1_dims``)。同じ形・逆向き (フル精度側に余分な長さ 1 の次元がある) は False。"""
+    return ige.extra_length1_dims(full_shape, quant_shape, quant_type)
 
 
 # 活性化 (入力・KV キャッシュなど) のスケール。重みの復元には使わず、実行系によっては活性化の量子化に使う

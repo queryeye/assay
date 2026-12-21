@@ -1043,6 +1043,7 @@ class EXL3(QuantFormat):
     kind = "exl3"
     has_scale = False            # 丸めの格子のスケールを持たない (ブロックの規則と再量子化の保証の被覆の対象外)
     checks_full_finite = True    # 配置の理由 (未対応の符号など) を先に書き、そのあとで確かめる (measure の中)
+    blas_thread_sensitive = True  # float32 の行列積で復元するので、数値の末尾が BLAS のスレッド数で変わる
     results_key = "exl3"
     results_optional = True
     spectral_metric = ("sigma1 of the error in the rotated basis / the value expected for independent noise of the "

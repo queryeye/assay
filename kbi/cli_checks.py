@@ -664,11 +664,15 @@ def setup_quant(p) -> None:
     q.add_argument("--workers", type=int, default=1,
                    help=_h("同時に調べるテンソルの数 (スレッド。既定 1。1 つにつき 1 本のテンソルをメモリに持つ。レポートは"
                            "この数によらない。メモリの見張りの枠は全ワーカーで分け合い、並べて収まらないテンソルは前の"
-                           "テンソルが終わるのを待つので、大きいテンソルが続くあいだは同時に調べる数がこれより減る)",
+                           "テンソルが終わるのを待つので、大きいテンソルが続くあいだは同時に調べる数がこれより減る。"
+                           "2 以上のあいだは、BLAS のスレッドをコアの数 ÷ この数に絞る。EXL3 のテンソルを選んだ実行と、"
+                           "OPENBLAS_NUM_THREADS などの環境変数があるときは触らない)",
                            "number of tensors checked at the same time (threads; default 1); each holds one tensor in "
                            "memory; the report does not depend on this number. The workers share the one budget of the "
                            "memory guard, and a tensor that does not fit beside the ones in progress waits for them to "
-                           "finish, so while large tensors are being checked fewer run at the same time"))
+                           "finish, so while large tensors are being checked fewer run at the same time. "
+                           "Above 1, the BLAS threads are limited to the number of cores divided by this number, unless "
+                           "an EXL3 tensor is selected or an environment variable such as OPENBLAS_NUM_THREADS is set"))
     q.add_argument("--spectral-device", help=_h("スペクトル比を torch で計算するデバイス (例 cuda:0)",
                                                 "device for computing the spectral ratio with torch (e.g. cuda:0)"))
     q.add_argument("--full-alt", action="append", metavar="PATH",
