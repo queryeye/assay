@@ -209,21 +209,21 @@ def test_multisource_padded_quant_measures_the_same(tmp_path, kq_blocks):
 
 
 def test_unsupported_type_padded_keeps_reason(tmp_path):
-    """この版が比べられない型 (IQ4_NL) の 4 次元のテンソル: 行は従来と同じ理由の unsupported に length1_dims_ignored が
+    """この版が比べられない型 (TQ2_0) の 4 次元のテンソル: 行は従来と同じ理由の unsupported に length1_dims_ignored が
     付き、宣言つきでも pass にならない。"""
     rng = np.random.default_rng(17)
-    x = rng.standard_normal((64, 128)).astype(np.float32) * 0.02
-    raw = rng.integers(0, 256, size=(64, 128 // 32 * 18), dtype=np.uint8)
-    raw.reshape(-1, 18)[:, 1] = 0x10                     # 各ブロックの F16 の d を小さな有限の値にする
+    x = rng.standard_normal((64, 256)).astype(np.float32) * 0.02
+    raw = rng.integers(0, 256, size=(64, 66), dtype=np.uint8)     # TQ2_0: 256 要素 / 66 バイト
+    raw.reshape(-1, 66)[:, 65] = 0x10                    # 各ブロックの末尾の F16 の d を小さな有限の値にする
     name = "blk.0.ffn_down.weight"
     f = _write(tmp_path / "full.gguf", {name: (x, "F32")})
-    q = _write(tmp_path / "q.gguf", {name: (raw, "IQ4_NL")})
-    p = _write(tmp_path / "q4d.gguf", {name: (raw, "IQ4_NL")}, pad=True)
+    q = _write(tmp_path / "q.gguf", {name: (raw, "TQ2_0")})
+    p = _write(tmp_path / "q4d.gguf", {name: (raw, "TQ2_0")}, pad=True)
     decl = {"kbi_declaration": "0.1", "quantstatic": {"max_tensor_rel_error": 0.5}}
     plain, padded = run_quantstatic(f, q, declaration=decl), run_quantstatic(f, p, declaration=decl)
     rp, rq = plain["results"]["rows"][0], padded["results"]["rows"][0]
     assert rp["kind"] == rq["kind"] == "unsupported" and rp["reason"] == rq["reason"]
-    assert rq[KEY] == {"quant_shape": [1, 1, 64, 128]}
+    assert rq[KEY] == {"quant_shape": [1, 1, 64, 256]}
     assert padded["results"]["verdict"] == plain["results"]["verdict"] != "pass"
     _assert_same_measurement(plain, padded, 1)
 

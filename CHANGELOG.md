@@ -2,6 +2,45 @@
 
 This file is in English only.
 
+## 0.2.5 (2026-12-22)
+
+### Added
+
+- `assay quant static`, GGUF: the IQ types (IQ4_XS, IQ3_S, IQ4_NL, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_S and IQ1_M) are
+  now compared. Before, their rows were `unsupported` ("dequantization or step definition not available") and nothing
+  was measured. They store weights as indices into a fixed non-uniform grid or a grid of 4- or 8-element vectors, so
+  no uniform step per element exists: they get their own kind `codebook`, measured from the dequantized values only,
+  in the same way as EXL3. Each row gives the tensor relative error (the same definition as for the other types), the
+  relative error per storage block (`stats.storage_block_rel_error`, record only) and a spectral ratio: the largest
+  singular value of the error divided by that of the same error with pseudo-random sign flips (`params.codebook.spectral`).
+  It is about 1 for errors like independent noise and grows when a low-rank component stands out, but it is not 1 for
+  every unchanged tensor: where the weights have a strong low-rank component, the quantization error has one too, the
+  more so the fewer the bits per weight (without any change, 1.00 to 1.13 for IQ4_XS and up to 1.87 for IQ3_S on a few tensors of
+  released files, up to 3.17 for IQ1_S on synthetic weights; `params.codebook.spectral.baseline`). Compare it
+  between tensors of the same type and the same kind of layer. Deviations in steps, step ratios, clipped counts and
+  byte comparison with a re-quantization are not defined for these types (`stats.not_applicable`; `requant.attempted`
+  is false with the reason). These types have **no pass criterion** in this version: declared `max_tensor_rel_error`
+  and `spectral_ratio_max` (one number, applied both to the ratio of the other types and to this one) are applied to
+  them and fail when exceeded, but the types stay uncovered, so the verdict of an input with IQ tensors is at most
+  `not_judged`; rules on steps and blocks do not apply to them and, when no other tensor has steps, fail as not
+  evaluable with the reason. Quantized-side IQ tensors that were not compared (unsupported, shape mismatch, or not
+  matched) also keep their type uncovered when `allow_unsupported` / `allow_unmatched` is true
+  (`results.codebook.compared`). The dequantization is that of the installed `gguf` package; it agreed bit for bit
+  with the C dequantization of llama.cpp on blocks made by its quantizer, on random bytes and on blocks of released
+  files. With a `gguf` that cannot dequantize a type, its tensors stay `unsupported` as before.
+  New report items, present only when IQ tensors are in the input: rows of kind `codebook` (with `quant_type`,
+  `scheme.format` `gguf_iq_codebook`, `stats.storage_block_rel_error`, and `spectral.ratio_noise_bound` /
+  `sigma_sign_flipped_top`), `results.codebook` (with `compared` when some IQ tensors were not compared),
+  `params.codebook`, `params.expected_step.codebook`, the `codebook` record in the result of the rule
+  `spectral_ratio_max`, `summary.spectral.by_metric` and `summary.spectral.top_ratio[].metric` (which definition of
+  the ratio applies), one or two lines in `verdict_notes` and two lines in `notes`. These rows are also counted in
+  `summary.requant.no_guarantee` and `summary.blocks` (as tensors without blocks) and in `summary.spectral`. Reports of
+  inputs without IQ tensors do not change.
+
+### Changed
+
+- Reports carry `kbi_version` `0.2.5`.
+
 ## 0.2.4 (2026-12-21)
 
 ### Added

@@ -17,7 +17,8 @@
   | Q4_K / Q5_K | 256 (8×32) | d·sc | −dmin·m | 0..15 / 0..31 |
   | Q6_K | 256 (16×16) | d·sc | 0 | −32..31 |
 
-  I 系 (IQ*) / TQ* / MXFP4 / NVFP4 は格子・符号表型でステップが一様でないので対象外 (``None``)。
+  I 系 (IQ*) / TQ* / MXFP4 / NVFP4 は格子・符号表型でステップが一様でないので対象外 (``None``)。IQ 系は quantstatic の
+  種別 "codebook" (``kbi.checks.quantformats.gguf_codebook``) が復元値だけで比べる。
   F32 / F16 / BF16 は量子化ではなく浮動小数 (F16 は格子として扱える)。
 
 - 量子化器のふるまい (誤差の許容の根拠。llama.cpp ``ggml-quants.c`` の参照実装): Q8_0 / Q4_0 / Q4_1 /

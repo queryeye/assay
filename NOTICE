@@ -206,6 +206,17 @@ Q4_K, Q5_K, Q6_K) made by quantizing randomly generated synthetic weights with l
 (through llama_model_quantize of llama-cpp-python 0.3.37, on 2026-11-18), together with the
 synthetic weights they were made from; it contains no weights of any real model.
 
+The test data tests/data/iq_blocks.npz holds blocks of the IQ types (IQ1_M, IQ1_S, IQ2_S,
+IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS) made by quantizing randomly generated synthetic
+weights, with a randomly generated importance matrix, with the quantizer of llama.cpp (ggml_quantize_chunk
+of the ggml library shipped with llama-cpp-python 0.3.37, on 2026-12-22), together with the
+synthetic weights and the values the C dequantization of the same library (dequantize_row_*)
+gives for those blocks, blocks of random bytes with the values the same C dequantization gives for
+them, and synthetic weights with a strong rank-1 component with their blocks made by the same
+quantizer; it contains no weights of any real model. tests/_iq_synth.py packs IQ4_XS
+blocks in the byte layout that gguf-py dequantizes (gguf/quants.py), reading the 16-value table
+from the installed gguf package at run time; no table or code was copied.
+
 Report determinism and the declare-then-verify approach are concepts taken from Kestrom
 (CAPH TECH Inc., https://github.com/CAPHTECH/kestrom); no Kestrom code is included or was
 consulted. See "License and origins" in README.md.

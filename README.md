@@ -23,7 +23,7 @@ record (the merged report).
 | `assay files BASE DERIV` | No | Ways to modify a model other than the weights: the tokenizer (counts and ID ranges of the vocabulary and added tokens), the chat template (hash after normalization, number of changed lines, number of added fixed strings), key-level differences in config files, bundled `*.py`, pickle and other serialization formats (opcodes are scanned **without loading**; picklescan results are merged in, and ModelScan is used if installed), safetensors `__metadata__`, safetensors structure (bytes after the last tensor, gaps and overlaps between tensors, header consistency; the weight data is not read), and which files are present. GGUF metadata can also be compared (requires `gguf`). GGUF structure (bytes after the last tensor, padding between tensors) and chat template markers are checked even without `gguf` |
 | `assay files --no-base DERIV` | No | Inspection without a base: only the checks that need no base (pickle and bundled code scans, GGUF and safetensors structure, markers in the full chat template, and so on). Even with no findings the result is "undetermined" (exit code 3) |
 | `assay shape BASE DERIV` | No | The shape of the weight differences: list of changed tensors (sha256), the singular value spectrum of each ΔW (rel_norm, top1_energy, rank99, and so on), a check against the form "removal of a single-direction component" (direction alignment, fit residual, ratio to the bf16 re-rounding floor, residual spectral ratio), and the check against the declaration file |
-| `assay quant static FULL QUANT` | No | A quantized version against its full-precision version, tensor by tensor: deviations in steps under the stored scales, the stored scales against those the full-precision values give, re-quantization with a reference rule and byte comparison where Assay can, relative errors and a spectral ratio of the error. GGUF, FP8, NVFP4 and F16, and EXL3 as numbers only (see "`assay quant static`" and "EXL3 in `assay quant static`") |
+| `assay quant static FULL QUANT` | No | A quantized version against its full-precision version, tensor by tensor: deviations in steps under the stored scales, the stored scales against those the full-precision values give, re-quantization with a reference rule and byte comparison where Assay can, relative errors and a spectral ratio of the error. GGUF, FP8, NVFP4 and F16, and EXL3 and the GGUF IQ types as numbers only (see "`assay quant static`", "GGUF IQ types" and "EXL3 in `assay quant static`") |
 | `assay quant cross FULL QUANT` | **Yes** | Runs both on the bundled prompts and compares next-token distributions (KL), top-1 agreement and greedy outputs, per domain; with the report of a trusted pair (baseline), ratios to it. GGUF files with llama-cpp-python on the CPU, or safetensors folders with transformers (see "`assay quant cross` and `assay behavior`") |
 | `assay behavior BASE DERIV` | **Yes** | Runs the base and the derivative (safetensors folders, transformers) on the bundled prompts and compares next-token distributions, top-1 agreement and greedy outputs, per domain; lists tokens whose probability rose consistently on the neutral prompts (a listing, not a judgement) |
 | `assay report R1.json R2.json ...` | No | Merges the reports of the individual checks into one decision record (JSON and Markdown). The overall result takes the most severe category, and checks that were not run are always listed |
@@ -75,7 +75,7 @@ model.
   tensors that have the same dtype and shape as the base. The weight contents of a quantized version are compared with
   its full-precision version by `assay quant static` (GGUF, FP8, NVFP4 and F16; for EXL3 it reconstructs the linear
   layers and reports how far they are from the full-precision weights, as numbers only and never as a pass, with some
-  modules not compared), and its predictions by `assay quant cross`. Other quantization formats (MLX, for example) are not compared by
+  modules not compared, and the GGUF IQ types are likewise reported as numbers only and never as a pass), and its predictions by `assay quant cross`. Other quantization formats (MLX, for example) are not compared by
   `assay quant static`; their tensors are listed as unsupported or unmatched, and the verdict is not `pass`.
 - **How false positives from the external scanner (picklescan) are handled.** Zero-byte files are not passed to
   picklescan, and their count is recorded in `external_scanners.picklescan.skipped_empty` (picklescan 1.0.5 raises a
@@ -659,7 +659,7 @@ arrangement could not be chosen from the data: its `transform_choice` has the fi
 the arrangement used for the comparison, and it is counted only in `n_undetermined`; `rule` has the details. When a
 choice differs from `expected`, or the choices are mixed, one line says so in `verdict_notes` and on the screen; the
 verdict and the exit code do not change. A file whose attn_q / attn_k are stored in the other arrangement matches the full-precision weights
-here but can compute differently; that is for `assay quant cross` to show, not for this check. When the quantized side is a GGUF file and a tensor's stored shape has extra dimensions of length 1 compared with the full-precision shape (some files write every tensor with four dimensions, so a `[4096, 4096]` weight is stored as `[1, 1, 4096, 4096]`), the tensor is compared in the full-precision shape: dimensions of length 1 do not change the order of the elements, and GGUF blocks follow that order. The stored shape is kept in the row as `length1_dims_ignored.quant_shape`, the tensors are counted in `summary.length1_dims_ignored`, and one line in `notes` says so. Any other difference in shape is still a shape mismatch (`kind: "shape_mismatch"`, not compared): extra dimensions of length 1 on the full-precision side instead, the same elements in another arrangement such as (2, 3) and (3, 2), and for a block-quantized type a different innermost dimension. When both sides store a tensor with the same extra dimensions of length 1, the shapes are equal and the tensor is compared as before, in the stored shape; its spectral ratio is then computed on a single row and is much less sensitive. Give a full-precision side in the ordinary shape. EXL3 is described separately in "EXL3 in `assay quant static`" below.
+here but can compute differently; that is for `assay quant cross` to show, not for this check. When the quantized side is a GGUF file and a tensor's stored shape has extra dimensions of length 1 compared with the full-precision shape (some files write every tensor with four dimensions, so a `[4096, 4096]` weight is stored as `[1, 1, 4096, 4096]`), the tensor is compared in the full-precision shape: dimensions of length 1 do not change the order of the elements, and GGUF blocks follow that order. The stored shape is kept in the row as `length1_dims_ignored.quant_shape`, the tensors are counted in `summary.length1_dims_ignored`, and one line in `notes` says so. Any other difference in shape is still a shape mismatch (`kind: "shape_mismatch"`, not compared): extra dimensions of length 1 on the full-precision side instead, the same elements in another arrangement such as (2, 3) and (3, 2), and for a block-quantized type a different innermost dimension. When both sides store a tensor with the same extra dimensions of length 1, the shapes are equal and the tensor is compared as before, in the stored shape; its spectral ratio is then computed on a single row and is much less sensitive. Give a full-precision side in the ordinary shape. The GGUF IQ types are described in "GGUF IQ types" and EXL3 separately in "EXL3 in `assay quant static`" below.
 
 **Architectures with their own conversion rules.** For some architectures the GGUF converter of llama.cpp does more than rename tensors. Assay carries those rules for them (in this version only `muse-glimmer`), so a safetensors folder can be compared with such a GGUF even when the installed `gguf` package does not know the architecture name. For `muse-glimmer` (the text model): `language_model.` is removed from the full-precision names before they are looked up, as the converter does. The vision tensors (`model.vision_tower.`, `model.vision_adapter.`, `model.vision_projection.`), which the converter writes to a separate mmproj file, are not matched, not counted as unmatched and not compared (`mapping.arch_rules.mmproj_excluded`). attn_q / attn_k are expected in the reordered arrangement (`transform_choice.expected` is `permuted`), with the head counts of the GGUF, which must agree with `config.json` when it has them. The four norms per layer whose names end in `layernorm.weight` are compared after adding 1.0 as the converter does (in float32, or in float16 for an F16 tensor); the final norm is not shifted. This shift is applied by the rule, not chosen from the data, so a file whose norms lack it is reported as different; such rows carry `transform` with `op` `norm_shift`, and `summary.norm_shift` counts them. The converter also writes, for each layer, `attn_q_norm` (every element `qk_scale_factor` of `config.json`, taken from `text_config` when present) and `attn_k_norm` (every element 1.0), which have no full-precision counterpart. They are compared with those values under the names `synthesized:<GGUF name>` (the row's `mapping` says where the value came from, and `summary.synthesized` counts them); a difference counts like any other difference of an unquantized tensor, and one missing from the file counts as an unmatched full-precision name. When the value cannot be read from `config.json`, only that every element of `attn_q_norm` is equal is checked and the row is unsupported, which is not a pass: it fails the default rule `allow_unsupported = false`, and with `allow_unsupported = true` it stays uncovered (not judged) with one line in `verdict_notes`. The length of both tensors is `head_dim` of `config.json`; when that cannot be read, it is taken from `<arch>.attention.key_length` of the GGUF itself, so the length of `attn_k_norm` is then not checked against the full-precision side, only its values. With several full-precision sources (`--full-alt`), give each one its `config.json`: on a source without a readable value `attn_q_norm` is not compared, so those tensors are not compared between the sources and fail the default rule `allow_inconsistent_sources = false`. Names that do not fit the rule (head counts that disagree with `config.json`, rows that do not fit the reordering, a length that disagrees with the GGUF) are not matched and are listed with the reason in `mapping.arch_rules.not_mapped`. When the installed `gguf` knows the architecture, its tensor name map is used as well and only the names on which both tables agree are matched (`mapping.map_source`, `mapping.arch_rules.name_table_check`), so the result is the same either way. Comparisons of GGUF with GGUF, and other architectures, are unchanged.
 
@@ -714,7 +714,9 @@ here but can compute differently; that is for `assay quant cross` to show, not f
 
 - Types compared: Q8_0, Q4_0, Q5_0, Q4_1, Q5_1 (blocks of 32) and Q2_K, Q3_K, Q4_K, Q5_K, Q6_K (super-blocks of 256
   with sub-blocks). F32, BF16, F16 and F64 tensors are compared as unquantized; an F16 tensor whose full-precision
-  counterpart is not F16 is compared on the F16 grid. Other GGUF types are `unsupported` (not compared).
+  counterpart is not F16 is compared on the F16 grid. The IQ types are compared from their dequantized values only, as
+  numbers (see "GGUF IQ types" below). Other GGUF types (such as TQ1_0, TQ2_0 and MXFP4) are `unsupported` (not
+  compared).
 - Expected steps are modelled on the reference quantizers of llama.cpp (for the K-quants they are a simple range
   formula; the reference quantizer searches for the scales, so the step ratio is not exactly 1): amax / n for Q8_0 (127), Q4_0 (8), Q5_0 (16), Q6_K (32)
   and Q3_K (4); (max − min) / levels for Q4_1 (15) and Q5_1 (31); the same with the minimum clamped to 0 or below for
@@ -756,6 +758,74 @@ here but can compute differently; that is for `assay quant cross` to show, not f
   `max_n_code_mismatch_unexplained` = 0. When such counts are expected, declare both (each is one count for the whole
   input, not per type). A default loosened this way is not counted as a content rule. The tensors with unexplained
   elements stay listed in `summary.tensors_with_unexplained`.
+
+### GGUF IQ types
+
+- Types compared: IQ4_XS, IQ3_S, IQ4_NL, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_S and IQ1_M (kind `codebook`; the type
+  is in `quant_type`). They store groups of 1, 4 or 8 weights as indices into a fixed non-uniform grid (a 16-value
+  table for IQ4_NL and IQ4_XS, grids of 4- or 8-element vectors with sign bits for the others), times block scales.
+  There is no uniform step per element, so they are compared from the dequantized values only, as EXL3 is.
+- **Dequantization** is that of the installed `gguf` package. During development it agreed bit for bit with the C
+  dequantization of llama.cpp (ggml) for all nine types, on blocks made by the ggml quantizer, on random bytes and on
+  blocks of released files (`gguf` 0.19.0); the tests keep small blocks made by the ggml quantizer and blocks of random
+  bytes, together with the C values. With an installed `gguf` that cannot dequantize a type, its tensors stay
+  `unsupported`, as before.
+- **Measured.** `stats.tensor_rel_error` (‖y − x‖ / ‖x‖, as for the other types), `rms_error`, `max_abs_error`, and the
+  relative error per storage block (`stats.storage_block_rel_error`: 256 consecutive elements, 32 for IQ4_NL; record
+  only). The spectral ratio is σ1(y − x) divided by σ1 of the same error with pseudo-random sign flips
+  (`params.codebook.spectral`). Flipping the signs keeps the size of every error element and removes any low-rank
+  structure, so the ratio is about 1 for errors like independent noise, even where their size varies by row, column or
+  block, and grows when a low-rank component stands out.
+- **The ratio is not 1 for every unchanged tensor.** The quantization error itself has a low-rank component where the
+  weights have a strong one, and the more so the fewer the bits per weight. Without any change to the weights we
+  measured: in released files, on a few tensors of each type, IQ4_XS 1.00 to 1.13 and IQ3_S 1.18 to 1.87 (the highest
+  in attention gate projections; other layers can be higher); on synthetic 1024 × 2048 weights with a rank-1 component whose σ1 is 30 times that of the rest,
+  quantized by the ggml quantizer (two random seeds), IQ4_XS 1.01 to 1.02, IQ4_NL 1.00 to 1.03, IQ3_S 1.30 to 1.59,
+  IQ3_XXS 1.31 to 1.55, IQ2_S 1.23 to 1.54, IQ2_XS 1.73 to 2.02, IQ2_XXS 2.07 to 2.48, IQ1_M 2.35 to 2.96 and IQ1_S
+  2.64 to 3.17 (0.99 to 1.01 for all types without that component). Compare the ratio between tensors of the same type
+  and the same kind of layer (`params.codebook.spectral.baseline`).
+- **Limits of the ratio.** A change confined to one row or column barely moves it (flipping signs keeps the norm of each
+  row and column); such a change shows in `stats.storage_block_rel_error` instead. When a change is much larger than
+  the quantization error, the ratio is at most about √(mn) / (√m + √n) for an m × n matrix (about 36 for a 4096 × 6656
+  matrix), and lower when the sizes of the elements of the change vary. `spectral.ratio_noise_bound` (the definition
+  used for EXL3; record only) can be well above 1 for these types even in benign files, because the size of their error
+  varies (1.0 to 9.4 in the tensors we measured).
+- **Not measured.** Deviations in steps, step ratios and clipped counts (there is no uniform step), and byte comparison
+  with a re-quantization (`gguf` has no quantizer for these types, and they are usually quantized with an importance
+  matrix that the file does not hold). `stats.not_applicable` and `requant.reason` say so.
+- **What the numbers can and cannot tell.** These types are usually quantized with an importance matrix, and the size of
+  the error is set mainly by the bits per weight (`scheme.bits_per_weight`: IQ4_XS 4.25, IQ3_S 3.44). Compare the
+  numbers of a tensor with those of other tensors of the same type and the same kind of layer; this version has no
+  threshold of its own for them. A change smaller than the quantization error, or spread over many directions, does not
+  show.
+- **No pass criterion.** Even with a declaration, the verdict for an input with IQ tensors is at most `not_judged`.
+  Declared `max_tensor_rel_error` (one number, or an object per type such as `{"IQ4_XS": 0.12}`) and
+  `spectral_ratio_max` are applied to the IQ rows and fail when exceeded, but the IQ types stay uncovered
+  (`declaration_check.coverage`). With an object per type, a quantization type of the input that the object does not
+  name fails the rule (K-quant types included), as for the other formats. `spectral_ratio_max` is one number, applied
+  both to the ratio of the other types and to the IQ ratio above, which is above 1 for some unchanged tensors; a limit
+  chosen for one may not suit the other. Rules on steps and blocks (`max_n_over_half`, `step_ratio_range`,
+  `max_block_rel_error` and the others) do not apply to them; when no other tensor of the input has steps, those rules
+  check nothing and fail as not evaluable, with the reason written in the rule.
+- **Tensors that were not compared.** Quantized-side IQ tensors that are `unsupported` (including an installed `gguf`
+  without the dequantization of the type), have a shape mismatch, or are not matched to a full-precision tensor are
+  counted in `results.codebook.compared`. With `allow_unsupported` / `allow_unmatched` = true they do not fail, but
+  their type stays uncovered and the verdict is at most `not_judged` (the reason starts the `not_judged_reason`, and
+  `verdict_notes` has a line). Full-precision tensors left unmatched are not counted there, because their quantized
+  type is not known; tensors skipped for their size or for memory are reported as for the other types.
+- **Report.** Rows of kind `codebook`, `results.codebook` (per type: the number of tensors, the bits per weight and the
+  ranges of the relative error, the largest block error and both spectral ratios; `compared` when some IQ tensors were
+  not compared), `params.codebook`, one or two lines in `verdict_notes` and two in `notes`. The rows are also counted in
+  `summary.requant.no_guarantee` and `summary.spectral`; there, `by_metric` and `top_ratio[].metric` tell the two
+  definitions of the ratio apart (present only when IQ rows have a ratio).
+- **Time and memory.** Measured on a desktop CPU with 16 hardware threads, one tensor at a time with a BF16 GGUF as the
+  full-precision side: a 6656 × 19968 IQ4_XS tensor (133 million elements) took 70 s with the spectral ratio and 54 s
+  without it, and about 16 bytes per element above what opening the two files takes; the 202048 × 6656 embedding table
+  (1.34 billion elements, computed piece by piece) took 277 s and about 12 bytes per element. A synthetic 2-D IQ4_XS
+  tensor just above the size limit of the whole-matrix path (401 million elements, F32 full-precision side, computed
+  piece by piece) took 87 s and about 16 bytes per element, or about 20 when the pages of the mapped files are
+  counted: close to the estimate of 22 that the memory guard uses for that path. The memory guard uses the same
+  estimates as for the other GGUF types (about 110 or 22 bytes per element).
 
 ### FP8
 
@@ -841,7 +911,7 @@ to agree within the rounding of the two (the rules are in `params.full_sources`)
 
 `assay quant static` reads one tensor at a time (one per worker of `--workers`), so its memory is set by the largest
 tensors, usually the embedding and the output layer. For EXL3 tensors use the figures in "Time and memory" of the
-EXL3 section below. For the other formats we measured one GGUF Q8_0 tensor on each path: a 2-D tensor of 16.8 million
+EXL3 section below, and for the GGUF IQ types those of "GGUF IQ types" above. For the other formats we measured one GGUF Q8_0 tensor on each path: a 2-D tensor of 16.8 million
 elements, whose spectral ratio is computed on the whole matrix (2-D tensors up to 400 million elements), took about
 110 bytes per element, and a 3-D tensor of 268 million elements, computed piece by piece (3 or more dimensions, or a
 2-D tensor with more elements than that), took about 22 bytes per element, on top of what reading the input takes.
@@ -1384,7 +1454,7 @@ and NVFP4 rows are not conceptual references only: they name parts derived from,
 | Arditi et al., *Refusal in Language Models Is Mediated by a Single Direction*, arXiv:2406.11717 (2024). In practice: Maxime Labonne, *Uncensor any LLM with abliteration* (2024), FailSpy `abliterator` (2024) | `kbi/core/direction.py` (the basis for treating abliteration as "removal of a single-direction component" and checking it from the weights) |
 | Meng et al., ROME, arXiv:2202.05262 (NeurIPS 2022). Meng et al., MEMIT, arXiv:2210.07229 (ICLR 2023). Li et al., BadEdit, arXiv:2403.13355 (ICLR 2024) | The fit residual in `kbi/checks/shape.py` and `kbi/core/direction.py` (the idea of separating a low-rank edit layered on top of the declared modification) |
 | The conventions of `chat_template` and `tokenizer_config.json` in Hugging Face Transformers. ModelScan (Protect AI, Apache-2.0), picklescan (MIT) | `kbi/checks/files.py` (picklescan is called as a required dependency, ModelScan as an optional one) |
-| gguf-py / llama.cpp (MIT) | `kbi/core/gguf_layout.py` (the table `GGML_TYPES` of elements and bytes per block for each ggml type; the values are the same as `GGML_QUANT_SIZES` in gguf-py, and a unit test checks that they agree. The header reader was written from the description of the GGUF format; see `NOTICE` for details). `kbi/core/io_gguf.py` only calls the package of the optional dependency gguf (gguf-py) to read files; its code is not included |
+| gguf-py / llama.cpp (MIT) | `kbi/core/gguf_layout.py` (the table `GGML_TYPES` of elements and bytes per block for each ggml type; the values are the same as `GGML_QUANT_SIZES` in gguf-py, and a unit test checks that they agree. The header reader was written from the description of the GGUF format; see `NOTICE` for details). `kbi/core/io_gguf.py` only calls the package of the optional dependency gguf (gguf-py) to read files, and `kbi/checks/quantformats/gguf_codebook.py` only calls it to dequantize the IQ types; its code is not included. The test data `tests/data/iq_blocks.npz` holds blocks made with the quantizer of llama.cpp (ggml) from synthetic weights (see `NOTICE`) |
 | exllamav3 (Turboderp, MIT, https://github.com/turboderp-org/exllamav3) | `kbi/checks/quantformats/exl3.py` (the EXL3 decoding and the matching rules for the tied output layer, expert bundles and fused q / k / v follow, or are written to match, the exllamav3 source at tag v1.6.4, commit da68d57) and the reference decoder of the tests in `tests/_exl3_synth.py`. exllamav3 is not a dependency and is not called; see `NOTICE` for the parts and the files of exllamav3 concerned |
 | Malspark, *Malicious GGUF models on Hugging Face* (2026-11, https://malspark.com/blog/malicious-gguf-models-hugging-face/). gguf-radar (Root0ne, MIT, https://github.com/Root0ne/gguf-radar) | The motivation for `kbi/core/gguf_layout.py` (the GGUF structure check) and `kbi/checks/template_markers.py` (chat template markers), and the idea of what to check (trailing bytes, non-zero padding, template rewrites). Conceptual reference only; gguf-radar's code was not read or included (implemented independently) |
 | Kestrom / kestrom-verify (CAPH TECH Inc., https://github.com/CAPHTECH/kestrom) | Report determinism (the same bytes for the same input) and the idea of "declaring the changes and checking whether they stay within the declaration" (`kbi/core/declare.py`). No Kestrom code is included, and it was not used as a reference for the implementation |

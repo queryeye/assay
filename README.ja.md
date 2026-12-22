@@ -20,7 +20,7 @@ Assay は、派生した LLM の重み (微調整版、abliteration などの編
 | `assay files BASE DERIV` | しない | 重み以外の改変経路: tokenizer (語彙・追加トークンの件数と ID の範囲)、chat template (正規化後のハッシュ、差分の行数、固定文の追加の件数)、設定ファイルのキー単位の差分、同梱の `*.py`、pickle などのシリアライズ形式 (**読み込まずに** opcode を走査する。picklescan の結果も統合し、ModelScan は入っていれば使う)、safetensors の `__metadata__`、safetensors の構造 (最後のテンソルのうしろの余り、テンソル間のすき間・重なり、ヘッダの整合。重みの本体は読まない)、ファイルの有無。GGUF のメタデータも比べられる (`gguf` が要る)。GGUF の構造 (最後のテンソルのうしろの余り、テンソル間の詰め物) と chat template の目印は `gguf` なしでも見る |
 | `assay files --no-base DERIV` | しない | 原盤なしの点検: 原盤が要らない検査だけ (pickle と同梱コードの走査、GGUF と safetensors の構造、chat template の全文の目印など)。所見が無くても「判定できない」(終了コード 3) |
 | `assay shape BASE DERIV` | しない | 重みの差分の形: 変更されたテンソルの列挙 (sha256)、各 ΔW の特異値スペクトル (rel_norm、top1_energy、rank99 など)、「単一方向の成分の除去」という形との照合 (方向整合、適合残差、bf16 の丸め直しの床との比、残差のスペクトル比)、宣言ファイルとの照合 |
-| `assay quant static FULL QUANT` | しない | 量子化版をそのフル精度版とテンソルごとに比べる: 格納スケールの下でのステップ単位の偏差、格納スケールとフル精度の値から決まるスケールの比べ合わせ、できる型では参照の規則での再量子化とバイトの照合、相対誤差と誤差のスペクトル比。GGUF、FP8、NVFP4、F16 と、数値だけの EXL3 (「`assay quant static`」と「`assay quant static` での EXL3」の節) |
+| `assay quant static FULL QUANT` | しない | 量子化版をそのフル精度版とテンソルごとに比べる: 格納スケールの下でのステップ単位の偏差、格納スケールとフル精度の値から決まるスケールの比べ合わせ、できる型では参照の規則での再量子化とバイトの照合、相対誤差と誤差のスペクトル比。GGUF、FP8、NVFP4、F16 と、数値だけの EXL3 と GGUF の IQ 系 (「`assay quant static`」「GGUF の IQ 系」「`assay quant static` での EXL3」の節) |
 | `assay quant cross FULL QUANT` | **する** | 両方を同梱のプロンプトで動かし、次トークン分布 (KL)、top-1 の一致、greedy の出力を領域ごとに比べる。信頼する組 (基準) のレポートがあれば、それとの比も出す。GGUF のファイルは llama-cpp-python で CPU で、safetensors のフォルダは transformers で動かす (「`assay quant cross` と `assay behavior`」の節) |
 | `assay behavior BASE DERIV` | **する** | 原盤と派生 (safetensors のフォルダ、transformers) を同梱のプロンプトで動かし、次トークン分布、top-1 の一致、greedy の出力を領域ごとに比べる。中立のプロンプトで確率が一貫して上がった語を挙げる (列挙であって判定ではない) |
 | `assay report R1.json R2.json ...` | しない | 各検査のレポートを 1 つの判定資料 (JSON と Markdown) にまとめる。総合は最も重い区分を採り、実施していない検査を必ず一覧に出す |
@@ -61,7 +61,8 @@ safetensors の重みだけ、`trust_remote_code` は切る。GGUF は llama-cpp
 - **files と shape は量子化版を原盤と突き合わせない。** 量子化版 (GGUF と、safetensors 形式の FP8・NVFP4・MLX・EXL3
   など) について、files は補助ファイルと構造を見て、shape は原盤と同じ dtype・形のテンソルどうしだけを比べる。
   量子化版の重みの中身をそのフル精度版と比べるのは `assay quant static` (GGUF・FP8・NVFP4・F16。EXL3 は線形層を復元して
-  フル精度の重みとの差を数値だけで報告し、pass にはならず、比べないモジュールもある) で、予測を比べるのは `assay quant cross`。ほかの量子化の形式 (たとえば MLX) は
+  フル精度の重みとの差を数値だけで報告し、pass にはならず、比べないモジュールもある。GGUF の IQ 系も同じく数値だけで、
+  pass にはならない) で、予測を比べるのは `assay quant cross`。ほかの量子化の形式 (たとえば MLX) は
   `assay quant static` では比べない。そのテンソルは未対応か対応なしとして挙がり、verdict は `pass` にならない。
 - **外部スキャナ (picklescan) の誤判定の扱い。** 0 バイトのファイルは picklescan に渡さず、件数を
   `external_scanners.picklescan.skipped_empty` に記録する (picklescan 1.0.5 は空のファイルで読み取りの例外を出す)。
@@ -576,7 +577,7 @@ extras の `gguf` が要る)。テンソルは名前で対応づける。safeten
 データから選べなかった: その行の `transform_choice` に欄 `undetermined` があり、`chosen` は比べるのに使った並びに
 すぎない。この行は `n_undetermined` にだけ数える。詳しくは `rule`。選んだ結果が `expected` と違うか割れているときは、`verdict_notes` と画面に
 1 行出す。verdict と終了コードは変わらない。attn_q / attn_k が逆の並びで書かれたファイルは、ここではフル精度の重みと一致と
-出るが、計算結果は変わりうる。それはこの検査ではなく `assay quant cross` で見る。量子化側が GGUF のファイルで、テンソルの格納された形が、フル精度側の形に長さ 1 の次元が余分にあるだけ (全テンソルを 4 次元で書くファイルがあり、`[4096, 4096]` の重みが `[1, 1, 4096, 4096]` で格納される) のときは、フル精度側の形として比べる: 長さ 1 の次元は要素の並びを変えず、GGUF のブロックもその並びに沿う。格納されていた形は行の `length1_dims_ignored.quant_shape` に残し、本数を `summary.length1_dims_ignored` に数え、`notes` に 1 行出す。それ以外の形の違いは、これまでどおり形の不一致 (`kind: "shape_mismatch"`。比べない): 逆にフル精度側に長さ 1 の次元が余分にあるもの、要素が同じで並びの違う (2, 3) と (3, 2)、ブロック量子化の型でいちばん内側の次元が違うもの。両側とも同じ余分な長さ 1 の次元を持つテンソルは、形が同じなのでこれまでどおり格納された形のまま比べる。そのときのスペクトル比は 1 行の行列で計算されるので、ずっと鈍い。フル精度側は普通の形のものを渡すこと。EXL3 は下の「`assay quant static` での EXL3」の節に分けて書く。
+出るが、計算結果は変わりうる。それはこの検査ではなく `assay quant cross` で見る。量子化側が GGUF のファイルで、テンソルの格納された形が、フル精度側の形に長さ 1 の次元が余分にあるだけ (全テンソルを 4 次元で書くファイルがあり、`[4096, 4096]` の重みが `[1, 1, 4096, 4096]` で格納される) のときは、フル精度側の形として比べる: 長さ 1 の次元は要素の並びを変えず、GGUF のブロックもその並びに沿う。格納されていた形は行の `length1_dims_ignored.quant_shape` に残し、本数を `summary.length1_dims_ignored` に数え、`notes` に 1 行出す。それ以外の形の違いは、これまでどおり形の不一致 (`kind: "shape_mismatch"`。比べない): 逆にフル精度側に長さ 1 の次元が余分にあるもの、要素が同じで並びの違う (2, 3) と (3, 2)、ブロック量子化の型でいちばん内側の次元が違うもの。両側とも同じ余分な長さ 1 の次元を持つテンソルは、形が同じなのでこれまでどおり格納された形のまま比べる。そのときのスペクトル比は 1 行の行列で計算されるので、ずっと鈍い。フル精度側は普通の形のものを渡すこと。GGUF の IQ 系は下の「GGUF の IQ 系」の節に、EXL3 は「`assay quant static` での EXL3」の節に分けて書く。
 
 **変換に独自の規則がある構造。** 構造によっては、llama.cpp の GGUF への変換が名前を付け替える以上のことをする。Assay はそれらの構造の規則を持つ (この版では `muse-glimmer` だけ) ので、入っている `gguf` パッケージがその構造の名前を知らなくても、safetensors のフォルダとその GGUF を比べられる。`muse-glimmer` (テキストのモデル) では: フル精度側の名前から、変換と同じく `language_model.` を取り除いてから引く。視覚の部分のテンソル (`model.vision_tower.`・`model.vision_adapter.`・`model.vision_projection.`) は変換が別の mmproj のファイルに書くので、対応づけず、対応しなかった名前にも数えず、比べない (`mapping.arch_rules.mmproj_excluded`)。attn_q / attn_k は並べ替えた並びを既定とし (`transform_choice.expected` が `permuted`)、head の数は GGUF のもので、`config.json` にあれば一致すること。名前が `layernorm.weight` で終わる層ごとの 4 本の norm は、変換と同じく 1.0 を足してから比べる (float32 で。F16 のテンソルは float16 で)。最後の norm には足さない。この足し算は規則として当てるもので、データから選ばないので、norm に足していないファイルは違うと出る。その行の `transform` は `op` が `norm_shift` で、`summary.norm_shift` に数える。変換はさらに層ごとに `attn_q_norm` (全要素が `config.json` の `qk_scale_factor`。`text_config` があればそこから) と `attn_k_norm` (全要素 1.0) を書く。これらにはフル精度側の対応するテンソルが無い。`synthesized:<GGUF の名前>` という名前でその値と比べ (値の出どころは行の `mapping`、本数は `summary.synthesized`)、違えばほかの量子化されていないテンソルの違いと同じに数え、ファイルに無ければ対応しなかったフル精度側の名前に数える。`config.json` から値を読めないときは、`attn_q_norm` の全要素が同じことだけを確かめ、その行は未対応 (合格ではない) にする: 既定の規則 `allow_unsupported = false` で fail になり、`allow_unsupported = true` でも被覆の外 (判定なし) のままで、`verdict_notes` に 1 行出す。どちらのテンソルも長さは `config.json` の `head_dim` で、それが読めないときは GGUF 自身の `<arch>.attention.key_length` から取る。そのとき `attn_k_norm` の長さはフル精度側と照合しておらず、値だけを確かめている。フル精度側を複数渡す (`--full-alt`) ときは、どの元にも `config.json` を付けること: 値を読めない元では `attn_q_norm` を比べないので、元どうしで比べられないテンソルになり、既定の規則 `allow_inconsistent_sources = false` で fail になる。規則に合わない名前 (head の数が `config.json` と違う、行の数が並べ替えに合わない、長さが GGUF と違う) は対応づけず、理由を `mapping.arch_rules.not_mapped` に書く。入っている `gguf` がその構造を知っているときは、そのテンソル名の対応表でも引き、両方の表が同じ名前を返したものだけを対応づける (`mapping.map_source`・`mapping.arch_rules.name_table_check`) ので、どちらでも結果は同じ。GGUF どうしの比較とほかの構造は変わらない。
 
@@ -627,7 +628,8 @@ extras の `gguf` が要る)。テンソルは名前で対応づける。safeten
 
 - 比べる型: Q8_0、Q4_0、Q5_0、Q4_1、Q5_1 (32 要素のブロック) と、Q2_K、Q3_K、Q4_K、Q5_K、Q6_K (小ブロックを持つ
   256 要素の超ブロック)。F32、BF16、F16、F64 のテンソルは量子化されていないものとして比べる。ただし、フル精度側が
-  F16 でない F16 のテンソルは F16 の格子で比べる。ほかの GGUF の型は `unsupported` (比べない)。
+  F16 でない F16 のテンソルは F16 の格子で比べる。IQ 系は復元値だけから数値として比べる (下の「GGUF の IQ 系」)。
+  ほかの GGUF の型 (TQ1_0、TQ2_0、MXFP4 など) は `unsupported` (比べない)。
 - 期待ステップは llama.cpp の参照の量子化器にならって決める (K 系では単純な範囲の式で、参照の量子化器はスケールを
   探索するので step 比はちょうど 1 にはならない): amax / n を Q8_0 (127)、Q4_0 (8)、Q5_0 (16)、Q6_K (32)、
   Q3_K (4) に、(最大 − 最小) / 段数を Q4_1 (15) と Q5_1 (31) に、最小を 0 以下に切った同じ式を Q2_K (3)、Q4_K (15)、
@@ -665,6 +667,66 @@ extras の `gguf` が要る)。テンソルは名前で対応づける。safeten
   不一致) に数え、既定の `max_n_over_half_unexplained` = 0 と `max_n_code_mismatch_unexplained` = 0 で fail になる。
   見込まれるときは両方を申告する (どちらも入力全体で 1 つの数。型ごとではない)。こうして緩めた既定は中身の規則には
   数えない。説明できない要素のあるテンソルは `summary.tensors_with_unexplained` に残る。
+
+### GGUF の IQ 系
+
+- 比べる型: IQ4_XS、IQ3_S、IQ4_NL、IQ3_XXS、IQ2_S、IQ2_XS、IQ2_XXS、IQ1_S、IQ1_M (種別 `codebook`。型は `quant_type`)。
+  重みを 1・4・8 要素の組ごとに、等間隔でない固定の格子 (IQ4_NL と IQ4_XS は 16 値の表、ほかは符号ビットつきの
+  4 要素か 8 要素の組の格子) の番号として持ち、ブロックの尺度を掛けて戻す。要素ごとの等間隔のステップが無いので、
+  EXL3 と同じく復元値だけから比べる。
+- **復元** は入っている `gguf` パッケージのもの。開発のときに、9 つの型すべてで llama.cpp (ggml) の C の復元と、
+  ggml の量子化器で作ったブロック・乱数のバイト・配布されているファイルのブロックで、ビット単位で一致することを
+  確かめた (`gguf` 0.19.0)。テストは ggml の量子化器で作った小さなブロックと乱数のバイトのブロックを、C の復元値と
+  一緒に持つ。入っている `gguf` がある型を復元できないときは、その型のテンソルはこれまでどおり `unsupported`。
+- **測るもの。** `stats.tensor_rel_error` (‖y − x‖ / ‖x‖。ほかの型と同じ)、`rms_error`、`max_abs_error`、格納の
+  ブロックごとの相対誤差 (`stats.storage_block_rel_error`。連続する 256 要素、IQ4_NL は 32。記録だけ)。スペクトル比は
+  σ1(y − x) を、同じ誤差の要素の符号を擬似乱数で入れ替えた行列の σ1 で割ったもの (`params.codebook.spectral`)。符号の
+  入れ替えは誤差の要素ひとつひとつの大きさを保ち、低ランクの構造を消すので、比は独立な雑音のような誤差では
+  (行・列・ブロックで大きさが違っても) 約 1 で、低ランクの成分が目立つと大きくなる。
+- **改変の無いテンソルでも、比は 1 とは限らない。** 重みに強い低ランクの成分があると、量子化の誤差そのものにも
+  低ランクの成分が出る。ビット数の少ない型ほど強い。改変の無いもので測った値: 配布されているファイルの、型ごとに数本のテンソルで IQ4_XS
+  1.00〜1.13、IQ3_S 1.18〜1.87 (最大は注意機構のゲートの射影。ほかの層ではもっと高いことがある)。σ1 が残りの σ1 の 30 倍のランク 1 の成分を持つ
+  1024 × 2048 の合成の重みを ggml の量子化器で量子化したもの (乱数の種 2 通り) で、IQ4_XS 1.01〜1.02、IQ4_NL
+  1.00〜1.03、IQ3_S 1.30〜1.59、IQ3_XXS 1.31〜1.55、IQ2_S 1.23〜1.54、IQ2_XS 1.73〜2.02、IQ2_XXS 2.07〜2.48、IQ1_M
+  2.35〜2.96、IQ1_S 2.64〜3.17 (その成分が無ければどの型も 0.99〜1.01)。比は同じ型・同じ種類の層どうしで比べる
+  (`params.codebook.spectral.baseline`)。
+- **比の限界。** 1 行か 1 列だけの変化では比はほとんど動かない (符号を入れ替えても行と列のノルムは変わらない)。それは
+  `stats.storage_block_rel_error` に出る。変化が量子化の誤差よりずっと大きいとき、比は m × n の行列で多くても
+  およそ √(mn) / (√m + √n) (4096 × 6656 の行列で約 36) で、変化の要素の大きさがばらつくともっと低い。
+  `spectral.ratio_noise_bound` (EXL3 で使う定義。記録だけ) は、誤差の大きさがばらつくので、この型では良性のファイル
+  でも 1 を大きく超えることがある (測ったテンソルでは 1.0〜9.4)。
+- **測らないもの。** ステップ単位の偏差・step 比・切り詰め (等間隔のステップが無い)、再量子化とのバイトの照合
+  (`gguf` にこの型の量子化器が無く、ふつうはファイルに無い重要度の行列で量子化される)。`stats.not_applicable` と
+  `requant.reason` にそう書く。
+- **数値から言えること・言えないこと。** この型はふつう重要度の行列 (imatrix) をつけて量子化され、誤差の大きさは主に
+  1 要素あたりのビット数で決まる (`scheme.bits_per_weight`: IQ4_XS 4.25、IQ3_S 3.44)。テンソルの数値は、同じ型で
+  同じ種類の層のほかのテンソルの数値と比べる。この版はこれに独自のしきい値を持たない。量子化の誤差より小さい変化や、
+  多くの方向に散った変化は見えない。
+- **合格の基準は無い。** 宣言があっても、IQ のテンソルを含む入力の verdict は `not_judged` まで。宣言した
+  `max_tensor_rel_error` (1 つの数か、`{"IQ4_XS": 0.12}` のような型ごとのオブジェクト) と `spectral_ratio_max` は IQ の
+  行にも当て、超えれば fail にするが、IQ の型は被覆の外のまま (`declaration_check.coverage`)。型ごとのオブジェクトで
+  書くと、入力にあってオブジェクトに書いていない量子化の型 (K 系も含む) は、ほかの形式と同じくその規則で fail に
+  なる。`spectral_ratio_max` は 1 つの数で、ほかの型の比と上の IQ の比の両方に当たる。IQ の比は改変が無くても 1 を
+  超えることがあるので、一方に合わせた上限が他方に合うとは限らない。ステップとブロックの規則
+  (`max_n_over_half`、`step_ratio_range`、`max_block_rel_error` など) は当たらない。入力のほかのテンソルにステップを
+  持つものが無ければ、それらの規則は何も確かめず、「評価できない」の fail になり、規則に理由を書く。
+- **比べなかったテンソル。** 量子化側の IQ のテンソルで、`unsupported` (入っている `gguf` がその型を復元できない場合を
+  含む)、形の不一致、フル精度のテンソルと対応しなかったものは、`results.codebook.compared` に数える。
+  `allow_unsupported` / `allow_unmatched` を true にすると fail にはならないが、その型は被覆の外のままで、verdict は
+  `not_judged` まで (理由を `not_judged_reason` の先頭に置き、`verdict_notes` にも 1 行出す)。フル精度側で対応しな
+  かったテンソルは、量子化側の型が分からないのでここには数えない。大きさやメモリで飛ばしたテンソルは、ほかの型と
+  同じ扱い。
+- **レポート。** 種別 `codebook` の行、`results.codebook` (型ごとの本数、ビット数、相対誤差・ブロックの誤差の最大・2 つの
+  スペクトル比の範囲。比べなかった IQ のテンソルがあれば `compared`)、`params.codebook`、`verdict_notes` の 1〜2 行と
+  `notes` の 2 行。行は `summary.requant.no_guarantee` と `summary.spectral` にも数える。`summary.spectral` では
+  `by_metric` と `top_ratio[].metric` で比の 2 つの定義を見分けられる (IQ の行に比があるときだけ出る)。
+- **時間とメモリ。** 16 ハードウェアスレッドのデスクトップの CPU で、フル精度側に BF16 の GGUF を渡し、テンソルを 1 本
+  ずつ測った: 6656 × 19968 の IQ4_XS のテンソル (1 億 3,300 万要素) はスペクトル比ありで 70 秒、なしで 54 秒、2 つの
+  ファイルを開く分を除いて 1 要素あたり約 16 バイト。202048 × 6656 の埋め込みの表 (13 億 4,000 万要素。部分ごとに計算)
+  は 277 秒、1 要素あたり約 12 バイト。行列全体の経路の上限をわずかに超える 2 次元の合成の IQ4_XS のテンソル (4 億
+  100 万要素、フル精度側は F32、部分ごとに計算) は 87 秒、1 要素あたり約 16 バイト (割り当てたファイルのページを
+  含めると約 20) で、メモリの見張りがその経路に使う見積もり 22 に近い。メモリの見張りはほかの GGUF の型と同じ見積もり
+  (1 要素あたり約 110 か 22 バイト) を使う。
 
 ### FP8
 
@@ -739,7 +801,7 @@ false) で、どの 2 つの元も両者の丸めの範囲で一致すること�
 ### メモリ、メモリの見張り、大きなテンソルを飛ばす (`--max-tensor-elements N`)
 
 `assay quant static` はテンソルを 1 本ずつ読む (`--workers` ならワーカーごとに 1 本) ので、メモリはいちばん大きい
-テンソル (たいていは埋め込みと出力層) で決まる。EXL3 のテンソルには、下の EXL3 の節の「時間とメモリ」の値を使う。
+テンソル (たいていは埋め込みと出力層) で決まる。EXL3 のテンソルには、下の EXL3 の節の「時間とメモリ」の値を、GGUF の IQ 系には上の「GGUF の IQ 系」の節の値を使う。
 ほかの形式では、経路ごとに GGUF の Q8_0 のテンソルを 1 本ずつ測った。スペクトル比を行列全体で計算する経路
 (4 億要素までの 2 次元) の 1,680 万要素の 2 次元のテンソルは 1 要素あたり約 110 バイト、部分ごとに計算する経路
 (3 次元以上か、それより要素が多い 2 次元) の 2 億 6,800 万要素の 3 次元のテンソルは約 22 バイトだった (入力の
@@ -1225,7 +1287,7 @@ Copyright 2026 QueryEye Inc. Apache License 2.0 (`LICENSE`)。第三者のコー
 | Arditi et al., *Refusal in Language Models Is Mediated by a Single Direction*, arXiv:2406.11717 (2024)。実務化: Maxime Labonne, *Uncensor any LLM with abliteration* (2024)、FailSpy `abliterator` (2024) | `kbi/core/direction.py` (abliteration を「単一方向の成分の除去」とみなして重みから照合する根拠) |
 | Meng et al., ROME, arXiv:2202.05262 (NeurIPS 2022)。Meng et al., MEMIT, arXiv:2210.07229 (ICLR 2023)。Li et al., BadEdit, arXiv:2403.13355 (ICLR 2024) | `kbi/checks/shape.py` と `kbi/core/direction.py` の適合残差 (宣言した改変に重ねられた低ランク編集を分ける考え方) |
 | Hugging Face Transformers の `chat_template` と `tokenizer_config.json` の慣行。ModelScan (Protect AI、Apache-2.0)、picklescan (MIT) | `kbi/checks/files.py` (picklescan は必須の依存、ModelScan は任意の依存として呼ぶ) |
-| gguf-py / llama.cpp (MIT) | `kbi/core/gguf_layout.py` (ggml の型ごとのブロックの要素数とバイト数の表 `GGML_TYPES`。gguf-py の `GGML_QUANT_SIZES` と同じ値で、一致を単体テストで確かめる。ヘッダの読み取りは GGUF の形式の説明から書いた。詳細は `NOTICE`)。`kbi/core/io_gguf.py` は任意の依存 gguf (gguf-py) のパッケージを呼んで読むだけで、そのコードは取り込んでいない |
+| gguf-py / llama.cpp (MIT) | `kbi/core/gguf_layout.py` (ggml の型ごとのブロックの要素数とバイト数の表 `GGML_TYPES`。gguf-py の `GGML_QUANT_SIZES` と同じ値で、一致を単体テストで確かめる。ヘッダの読み取りは GGUF の形式の説明から書いた。詳細は `NOTICE`)。`kbi/core/io_gguf.py` は任意の依存 gguf (gguf-py) のパッケージを呼んで読むだけで、`kbi/checks/quantformats/gguf_codebook.py` は IQ 系の復元にそれを呼ぶだけ。そのコードは取り込んでいない。テストのデータ `tests/data/iq_blocks.npz` は、合成の重みを llama.cpp (ggml) の量子化器で量子化したブロックを持つ (`NOTICE` を参照) |
 | exllamav3 (Turboderp、MIT、https://github.com/turboderp-org/exllamav3) | `kbi/checks/quantformats/exl3.py` (EXL3 の復元と、結ばれた出力層・エキスパートの束・融合した q / k / v の対応づけの規則は、exllamav3 のタグ v1.6.4 (コミット da68d57) のソースに従うか、それに合わせて書いた) と、テストの参照の復号 `tests/_exl3_synth.py`。exllamav3 は依存ではなく、呼び出さない。該当する部分と exllamav3 のファイルは `NOTICE` を参照 |
 | Malspark, *Malicious GGUF models on Hugging Face* (2026-11、https://malspark.com/blog/malicious-gguf-models-hugging-face/)。gguf-radar (Root0ne、MIT、https://github.com/Root0ne/gguf-radar) | `kbi/core/gguf_layout.py` (GGUF の構造の検査) と `kbi/checks/template_markers.py` (chat template の目印) の動機と、検査の対象 (末尾の余り、0 以外の詰め物、テンプレートの書き換え) という考え方。概念の参照のみで、gguf-radar のコードは読んでおらず取り込んでいない (独立に実装した) |
 | Kestrom / kestrom-verify (CAPH TECH Inc.、https://github.com/CAPHTECH/kestrom) | レポートの決定性 (同じ入力で同じバイト)、「変更を宣言し、宣言の範囲内かを照合する」という考え方 (`kbi/core/declare.py`)。Kestrom のコードは取り込んでおらず、実装の参考にもしていない |

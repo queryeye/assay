@@ -125,6 +125,7 @@ from .quantformats.spectral import (SPECTRAL_EXACT_MAX_DIM, SPECTRAL_MAX_ELEMS, 
                                     top_sigmas)
 from .quantformats import multisource as qms
 from .quantformats import nvfp4 as _nvfp4
+from .quantformats import gguf_codebook as _codebook
 from .quantformats.fp8 import (FP8_SCALE_RULES, _format_data_check, _fp8_block_stats,  # noqa: F401
                                _scale_candidate, fp8_requant)
 
@@ -1040,6 +1041,12 @@ def _summarize(rows: list, excluded: Callable[[dict], bool] | None = None) -> di
                                 "an importance matrix); there is no requantization guarantee for "
                                 "them, only the step / error statistics"}},
     }
+    bm = _spectral_by_metric(spec)
+    if bm is not None:                          # 定義の違う比 (GGUF の IQ 系) の行があるときだけ。無い入力は変わらない
+        out["spectral"]["by_metric"] = bm
+        cb = {r["tensor"] for r in spec if _codebook_row(r)}
+        for e in out["spectral"]["top_ratio"]:
+            e["metric"] = "codebook" if e["tensor"] in cb else "default"
     kzt = _k_zero_step_totals(q)
     if kzt is not None:                         # K 系の step 0 の小ブロックに違いがあった行があるときだけ (K_ZERO_STEP_RULE)
         out["k_zero_step"] = kzt
@@ -1081,6 +1088,26 @@ def _count_by(it) -> dict:
     for k in it:
         out[k] = out.get(k, 0) + 1
     return dict(sorted(out.items()))
+
+
+def _codebook_row(r: dict) -> bool:
+    return (r.get("scheme") or {}).get("format") == _codebook.FORMAT_NAME
+
+
+def _spectral_by_metric(spec: list) -> dict | None:
+    """スペクトル比の定義ごとの本数と範囲。GGUF の IQ 系の行 (符号を入れ替えた誤差との比) があるときだけ。"""
+    cb = [r["spectral"]["ratio"] for r in spec if _codebook_row(r)]
+    if not cb:
+        return None
+    other = [r["spectral"]["ratio"] for r in spec if not _codebook_row(r)]
+
+    def rng(v):
+        return {"n": len(v), "min": min(v) if v else None, "max": max(v) if v else None}
+    return {"codebook": {**rng(cb), "metric": _codebook.SPECTRAL_METRIC},
+            "default": {**rng(other), "metric": "params.spectral.ratio (sigma1(D) / sigma1(Nind)), or the ratio "
+                                                "defined in the params of the format of the row"},
+            "rule": "summary.spectral.ratio and top_ratio mix both definitions; top_ratio[].metric says which "
+                    "applies; one declared spectral_ratio_max applies to both"}
 
 
 def _block_summary(q: list) -> dict:
@@ -1600,15 +1627,24 @@ STEP_RULES = ("max_n_over_half", "max_n_over_one", "max_n_over_half_unexplained"
 BLOCK_RULES = ("step_ratio_range", "max_clipped_per_block", "max_block_rel_error")
 
 
-def _explain_not_evaluable(rules: list, n_nosteps: int) -> None:
-    """偏差・ブロックの規則が照合 0 件で「評価できない」の fail になったとき、要素ごとの丸めでない形式 (EXL3) の行が
-    あるなら、その理由を規則の結果に足す (fail は変えない)。"""
+def _explain_not_evaluable(rules: list, n_nosteps: int, kinds=("exl3",)) -> None:
+    """偏差・ブロックの規則が照合 0 件で「評価できない」の fail になったとき、要素ごとの丸めでない形式 (EXL3) や等間隔の
+    ステップを持たない形式 (GGUF の IQ 系) の行があるなら、その理由を規則の結果に足す (fail は変えない)。kinds: その
+    行の種別 (EXL3 だけのときの文は従来と同じ)。"""
+    kinds = set(kinds)
+    if kinds <= {"exl3"}:
+        fmt = "format that does not round weights element by element (EXL3)"
+    elif kinds <= {"codebook"}:
+        fmt = "format without a uniform quantization step (GGUF IQ codebook types)"
+    else:
+        fmt = ("format that does not round weights element by element (EXL3) or has no uniform quantization step "
+               "(GGUF IQ codebook types)")
     for r in rules:
         if not r.get("not_evaluable") or r["rule"] not in STEP_RULES + BLOCK_RULES:
             continue
         what = ("a quantization step per element" if r["rule"] in STEP_RULES else "a block scale")
         why = (f"nothing was checked: no quantized tensor here has {what}; {n_nosteps} quantized tensor(s) are of a "
-               "format that does not round weights element by element (EXL3), for which steps, re-quantization and "
+               + fmt + ", for which steps, re-quantization and "
                "block statistics are not defined (results.rows[].stats.not_applicable)")
         r["not_evaluable_reason"] = why
         if r.get("failures") and "detail" not in r["failures"][0]:
@@ -2089,8 +2125,8 @@ def _declaration_check(decl: dict | None, results: dict, partial: dict | None = 
             "and have no pass criterion in this version; they stay uncovered whatever rules are declared "
             "(declaration_check.coverage.uncovered); " + info["not_judged_reason"])
     n_nosteps = len(q_rows) - n_step
-    if n_nosteps:                               # 偏差を持たない行 (EXL3) があり、照合 0 件の規則: 理由を足す
-        _explain_not_evaluable(info["rules"], n_nosteps)
+    if n_nosteps:                               # 偏差を持たない行 (EXL3・GGUF の IQ 系) があり、照合 0 件の規則: 理由を足す
+        _explain_not_evaluable(info["rules"], n_nosteps, {r["kind"] for r in q_rows if not _has_steps(r)})
     if skipped:
         info["rules_not_applied"] = {
             "rules": sorted(set(skipped)),
