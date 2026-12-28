@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from ...core import gguf_arch_rules as gar
 from ...core import io_gguf as ig
 from ...core import io_gguf_ext as ige
 from .base import MeasureContext, QuantFormat
@@ -83,6 +84,14 @@ class GGUFAffine(QuantFormat):
             used = {gn for _, gn, _ in pairs}
             un_q = sorted(set(qnames) - used)
             info.update(minfo)
+            if gar.ROPE_FREQS in un_q:          # 変換が config.json から計算して書くテンソル: 式の値と照合する
+                rec = gar.check_rope_freqs(minfo.get("arch"), quant.g[gar.ROPE_FREQS].qtype, quant.shape(gar.ROPE_FREQS),
+                                           lambda: quant.load_float(gar.ROPE_FREQS), full.config)
+                if rec is not None:
+                    info["converter_tensors"] = {"rule": gar.ROPE_FREQS_RULE, "tolerance_rule": gar.ROPE_FREQS_TOLERANCE_RULE,
+                                                 "tensors": [rec]}
+                    if rec["status"] == "confirmed":        # 値を確かめたので、対応しなかった名前には数えない
+                        un_q.remove(gar.ROPE_FREQS)
             info["method"] = "gguf TensorNameMap (hf -> gguf)"
             info["n_transformed"] = sum(1 for p in pairs if p[2])
             info["transforms"] = sorted({p[2]["op"] for p in pairs if p[2]})

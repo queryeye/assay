@@ -39,14 +39,16 @@ import json
 import os
 import pickletools
 import re
+import stat
 import struct
 import zipfile
 import zlib
 
-from ..core import gguf_layout, io_safetensors as io, json_schema
+from ..core import determinism, gguf_layout, io_safetensors as io, json_schema
 from ..core import coverage_guide as cgd
 from ..core import finding_guide as fgd
 from ..core import safetensors_layout as stl
+from ..core import profile as prof
 from ..core import limits
 from . import code_scan as csc
 from . import template_markers as tmk
@@ -254,8 +256,28 @@ def _flag_file(p: str) -> str | None:
     return None
 
 
-def _excluded_entry(root: str, path: str, kind: str) -> dict:
-    """除外したディレクトリ / ファイルの記録 (中のファイル数と、コード・シリアライズ形式のもの)。"""
+_SPECIAL_TYPES = ((stat.S_ISFIFO, "fifo"), (stat.S_ISSOCK, "socket"), (stat.S_ISCHR, "char_device"),
+                  (stat.S_ISBLK, "block_device"))
+
+
+def _special_type(p: str) -> str | None:
+    """普通のファイルでないもの (名前つきパイプ・ソケット・デバイス) の種類。普通のファイルなら None。開かずに調べる
+    (名前つきパイプは、開くと書き手が現れるまで止まる)。"""
+    m = os.lstat(p).st_mode
+    return next((n for test, n in _SPECIAL_TYPES if test(m)), None)
+
+
+def _is_special(root: str, p: str, special: list | None) -> bool:
+    """普通のファイルでなければ special に {"path", "kind"} を足して True。"""
+    t = _special_type(p)
+    if t is not None and special is not None:
+        special.append({"path": os.path.relpath(p, root).replace(os.sep, "/"), "kind": t})
+    return t is not None
+
+
+def _excluded_entry(root: str, path: str, kind: str, special: list | None = None) -> dict:
+    """除外したディレクトリ / ファイルの記録 (中のファイル数と、コード・シリアライズ形式のもの)。普通のファイルでないものは数えず、
+    special に足す。"""
     rel = os.path.relpath(path, root).replace(os.sep, "/")
     flagged, n = [], 0
     if kind == "file":
@@ -268,7 +290,7 @@ def _excluded_entry(root: str, path: str, kind: str) -> dict:
             dns[:] = sorted(d for d in dns if not os.path.islink(os.path.join(dp, d)))
             for f in sorted(fns):
                 q = os.path.join(dp, f)
-                if os.path.islink(q):
+                if os.path.islink(q) or _is_special(root, q, special):
                     continue
                 n += 1
                 k = _flag_file(q)
@@ -279,18 +301,20 @@ def _excluded_entry(root: str, path: str, kind: str) -> dict:
             "flagged": flagged[:MAX_LISTED]}
 
 
-def _walk(root: str, symlinks: list | None = None, excluded: list | None = None) -> list:
+def _walk(root: str, symlinks: list | None = None, excluded: list | None = None,
+          special: list | None = None) -> list:
     """フォルダ内のファイル (相対パス)。シンボリックリンク (ファイル・ディレクトリ) は辿らず、
     symlinks に {"path", "kind", "target_exists"} を足す (中身は比較・走査しない)。
     除外したディレクトリ (EXCLUDE_DIRS、.tmp-*) とファイルは excluded に記録する (中にコードや
-    シリアライズ形式があれば flagged)。"""
+    シリアライズ形式があれば flagged)。普通のファイルでないもの (名前つきパイプ・ソケット・デバイス) は開かず、一覧に入れずに
+    special に {"path", "kind"} を足す。"""
     out = []
     for dp, dns, fns in os.walk(root, followlinks=False):
         keep = []
         for d in sorted(dns):
             if _excluded_dir(d):
                 if excluded is not None and not os.path.islink(os.path.join(dp, d)):
-                    excluded.append(_excluded_entry(root, os.path.join(dp, d), "dir"))
+                    excluded.append(_excluded_entry(root, os.path.join(dp, d), "dir", special))
                 continue
             p = os.path.join(dp, d)
             if os.path.islink(p):
@@ -301,11 +325,13 @@ def _walk(root: str, symlinks: list | None = None, excluded: list | None = None)
             keep.append(d)
         dns[:] = keep
         for f in sorted(fns):
-            if _excluded_file(f):
-                if excluded is not None and not os.path.islink(os.path.join(dp, f)):
-                    excluded.append(_excluded_entry(root, os.path.join(dp, f), "file"))
-                continue
             p = os.path.join(dp, f)
+            if _is_special(root, p, special):
+                continue
+            if _excluded_file(f):
+                if excluded is not None and not os.path.islink(p):
+                    excluded.append(_excluded_entry(root, p, "file"))
+                continue
             if os.path.islink(p):
                 if symlinks is not None:
                     symlinks.append({"path": os.path.relpath(p, root).replace(os.sep, "/"),
@@ -316,6 +342,8 @@ def _walk(root: str, symlinks: list | None = None, excluded: list | None = None)
         symlinks.sort(key=lambda x: x["path"])
     if excluded is not None:
         excluded.sort(key=lambda x: x["path"])
+    if special is not None:
+        special.sort(key=lambda x: x["path"])
     return sorted(out)
 
 
@@ -382,7 +410,8 @@ def inventory(root: str, manifest_name: str | None = DEFAULT_MANIFEST,
     mismatch = []
     links: list = []
     excluded: list = []
-    for rel in _walk(root, links, excluded):
+    special: list = []
+    for rel in _walk(root, links, excluded, special):
         p = os.path.join(root, rel)
         cat = classify(rel)
         st = os.stat(p)
@@ -407,7 +436,7 @@ def inventory(root: str, manifest_name: str | None = DEFAULT_MANIFEST,
                 mismatch.append({"path": rel, "field": "sha256"})
         files[rel] = ent
     missing = sorted(set(man["files"]) - set(files)) if man and "files" in man else []
-    return {"root": root, "files": files, "symlinks": links, "excluded": excluded,
+    return {"root": root, "files": files, "symlinks": links, "excluded": excluded, "special": special,
             "manifest": None if man is None else {
                 "name": manifest_name, "repo": man.get("repo"), "revision": man.get("revision"),
                 "n_listed": len(man.get("files", {})), "mismatch": mismatch,
@@ -416,12 +445,158 @@ def inventory(root: str, manifest_name: str | None = DEFAULT_MANIFEST,
 
 # --------------------------------------------------------------------------- json helpers
 
+JSON_TOO_DEEP = "RecursionError"          # 入れ子が深すぎる JSON の理由 (_read_json の 2 つ目の戻り値)
+
+
+def _prune(v, mark: str) -> tuple:
+    """入れ子が ``limits.MAX_JSON_DEPTH`` 段より深い部分を文字列 mark に置き換える (再帰を使わない。v をその場で直す)。
+    (値, 置き換えたか)。"""
+    level = [v] if isinstance(v, (dict, list)) else []
+    for depth in range(1, limits.MAX_JSON_DEPTH + 1):
+        if not level:
+            return v, False
+        nxt = []
+        for c in level:
+            for k, x in (c.items() if isinstance(c, dict) else enumerate(c)):
+                if isinstance(x, (dict, list)):
+                    nxt.append(x)
+                    if depth == limits.MAX_JSON_DEPTH:
+                        c[k] = mark
+        level = nxt
+    return v, bool(level)
+
+
+# この実行で読んだ JSON の、入れ子の深さの結果 ({ファイル: _depth の値}) と、オブジェクトとして読めなかった理由 ({ファイル: 理由})。
+# 同じファイルを何度も読み直さないため
+_DEPTHS: dict = {}
+_PROBLEMS: dict = {}
+_SHAPES: dict = {}                        # 中の値の型の異常 ({ファイル: _shape_problem の値})
+
+
+def _depth_key(path: str, st) -> tuple:
+    return os.path.abspath(path), st.st_ino, st.st_size, st.st_mtime_ns
+
+
 def _read_json(path: str):
+    """(値, 読めなかった理由)。入れ子が深すぎる JSON は、深い部分を印の文字列に置き換えた値と ``JSON_TOO_DEEP`` を返す
+    (それも読めないほど深ければ値は None)。印はファイルの sha256 を含むので、違うファイルの深い部分どうしを同じとはみなさない。"""
+    key = None
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            return json.load(fh), None
-    except (OSError, ValueError, RecursionError) as e:     # 入れ子が深すぎる JSON も読めないものとして扱う
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode) and not os.path.isdir(path):
+            return None, "NotRegularFile"        # 名前つきパイプやデバイスを指すリンクなど (開かない)
+        key = _depth_key(path, st)
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        j = json.loads(raw.decode("utf-8"))
+        if key not in _DEPTHS:
+            _DEPTHS[key] = "partly" if stl.too_deep(j) else None
+            _SHAPES[key] = _shape_problem(os.path.basename(path), j)
+        _PROBLEMS[key] = None if isinstance(j, dict) else NOT_AN_OBJECT
+        if _DEPTHS[key] is None:
+            return j, None
+        return _prune(j, f"(nesting too deep; file sha256 {_sha256_bytes(raw)[:16]})")[0], JSON_TOO_DEEP
+    except RecursionError:
+        _DEPTHS[key], _PROBLEMS[key] = "none", JSON_TOO_DEEP
+        return None, JSON_TOO_DEEP
+    except (OSError, ValueError) as e:
+        if key is not None:
+            _DEPTHS[key], _PROBLEMS[key] = None, type(e).__name__
         return None, type(e).__name__
+
+
+def _ids_ok(v) -> bool:
+    """トークンの ID の欄の値として成り立つか (無し・整数・整数の配列)。"""
+    return v is None or all(_int(x) for x in (v if isinstance(v, list) else [v]))
+
+
+# Hugging Face の tokenizer.json の最上位の欄 (model のほか)
+_HF_TOKENIZER_KEYS = {"version", "truncation", "padding", "added_tokens", "normalizer", "pre_tokenizer", "post_processor", "decoder"}
+
+
+def _tokenizer_problem(j: dict) -> tuple | None:
+    """tokenizer.json の中の、語彙・merges・追加トークンの値の型の異常 (理由, キー)。無ければ None。欄が無いことは異常としない。"""
+    model = j.get("model")
+    if isinstance(model, str) and not _HF_TOKENIZER_KEYS & set(j):
+        return None                             # 同じ名前の、ほかの道具の形式 (Hugging Face の tokenizer.json ではない)
+    if not isinstance(model, (dict, type(None))):
+        return UNEXPECTED_SHAPE, "model"
+    model = model or {}
+    vocab, merges, added = model.get("vocab"), model.get("merges"), j.get("added_tokens")
+    if isinstance(vocab, list):                 # Unigram: [[文字列, スコア], ...]
+        ids, ok = [], all(isinstance(e, list) and e and isinstance(e[0], str) for e in vocab)
+    else:
+        ids = list(vocab.values()) if isinstance(vocab, dict) else []
+        ok = isinstance(vocab, (dict, type(None))) and set(map(type, ids)) <= {int}
+    if not ok:
+        return UNEXPECTED_SHAPE, "model.vocab"
+    if not (isinstance(merges, (list, type(None))) and all(
+            isinstance(m, str) or isinstance(m, list) and all(isinstance(x, str) for x in m) for m in merges or [])):
+        return UNEXPECTED_SHAPE, "model.merges"
+    if not (isinstance(added, (list, type(None))) and all(
+            isinstance(e, dict) and _int(e.get("id")) and isinstance(e.get("content"), str) for e in added or [])):
+        return UNEXPECTED_SHAPE, "added_tokens"
+    for where, v in (("model.vocab", ids), ("added_tokens", [e["id"] for e in added or []])):
+        if v and not 0 <= min(v) <= max(v) <= limits.MAX_TOKENIZER_ID:
+            return TOKEN_ID_OUT_OF_RANGE, where
+    return None
+
+
+def _shape_problem(name: str, j) -> tuple | None:
+    """最上位はオブジェクトだが、検査で使う中の値の型が決まった形と違う JSON の (理由, キー)。見るのは tokenizer.json の語彙と、
+    config.json・generation_config.json の特殊トークンの ID だけ (形の決まっているもの)。"""
+    if not isinstance(j, dict):
+        return None
+    if name == "tokenizer.json":
+        return _tokenizer_problem(j)
+    if name in ("config.json", "generation_config.json"):
+        text = j.get("text_config") if name == "config.json" else None
+        for prefix, d in (("", j), ("text_config.", text if isinstance(text, dict) else {})):
+            for k in ("bos_token_id", "eos_token_id", "pad_token_id"):
+                if not _ids_ok(d.get(k)):
+                    return UNEXPECTED_SHAPE, prefix + k
+    return None
+
+
+def _state(path: str) -> tuple:
+    """(深さ, 問題, 中の値の型の異常)。深さ: JSON の入れ子が深すぎて全部は調べられないなら "partly" か "none" (何も読めない)、そうでなければ None。
+    問題: JSON のオブジェクトとして読めない理由 (構文の誤りなどの例外の型か ``NOT_AN_OBJECT``)。読めれば None。
+    中の値の型の異常: ``_shape_problem`` の (理由, キー) か None。"""
+    try:
+        key = _depth_key(path, os.stat(path))
+    except OSError as e:
+        return None, type(e).__name__, None
+    if key not in _PROBLEMS:
+        _read_json(path)
+    return _DEPTHS.get(key), _PROBLEMS.get(key), _SHAPES.get(key)
+
+
+# 最上位が必ずオブジェクトの JSON (ほかの ``*config.json`` は、独自の道具が配列を書くことがありうる)
+_OBJECT_JSON_FILES = CONFIG_FILES | TOKENIZER_FILES | TEMPLATE_FILES
+
+
+def _json_findings(findings: list, root: str, files: dict, prefix: str = "", seen: dict | None = None) -> None:
+    """検査で JSON として読む種類のファイルのうち、JSON として読めない (または最上位がオブジェクトでない) もの、入れ子が深すぎて
+    全部は調べられないもの、中の値の型が決まった形と違うもの (``_shape_problem``) を warning にする。JSON を読み終えた後に呼ぶと、
+    読んだときの結果を使う。seen ({(sha256, ファイル名): 結果}) を渡すと、中身と名前が同じファイルを読み直さない。"""
+    seen = {} if seen is None else seen
+    for k in sorted(files):
+        if files[k]["category"] not in ("config", "tokenizer", "chat_template", "weights_index") \
+                or not k.endswith(".json"):
+            continue
+        name = k.rsplit("/", 1)[-1]
+        sha = (files[k].get("sha256") or k, name)       # 大きさと区分だけの一覧 (_listed_files) には sha256 が無い
+        if sha not in seen:
+            seen[sha] = _state(os.path.join(root, k))
+        depth, problem, shape = seen[sha]
+        if depth:
+            _warn(findings, "warning", "json_nesting_too_deep", prefix + k,
+                  {"max_depth": limits.MAX_JSON_DEPTH, "read": depth})
+        elif problem and (problem != NOT_AN_OBJECT or files[k]["category"] == "weights_index"
+                          or name in _OBJECT_JSON_FILES):
+            _warn(findings, "warning", "json_unreadable", prefix + k, {"error": problem})
+        elif shape:
+            _warn(findings, "warning", "json_unreadable", prefix + k, {"error": shape[0], "key": shape[1]})
 
 
 def _canon(v) -> str:
@@ -433,7 +608,7 @@ def _short(v):
     s = _canon(v)
     if len(s) <= SHORT_VALUE:
         return {"value": v}
-    return {"value_sha256": _sha256_bytes(s.encode()), "value_json_len": len(s)}
+    return {"value_sha256": _sha256_bytes(determinism.utf8_exact(s)), "value_json_len": len(s)}
 
 
 def _flatten(d, prefix=""):
@@ -548,7 +723,7 @@ def token_summary(tokens) -> dict:
         "n_byte_fallback": sum(1 for t in tokens if re.fullmatch(r"<0x[0-9A-Fa-f]{2}>", t)),
         "n_space_prefixed": sum(1 for t in tokens if t[:1] in ("▁", "Ġ", " ")),
         "n_non_ascii": sum(1 for t in tokens if any(ord(c) > 127 for c in t)),
-        "sha256_of_sorted": _sha256_bytes("\n".join(sorted(tokens)).encode("utf-8")),
+        "sha256_of_sorted": _sha256_bytes(determinism.utf8_exact("\n".join(sorted(tokens)))),
     }
 
 
@@ -642,11 +817,49 @@ def _redact_entries(entries: list) -> list:
             for e in entries]
 
 
-def tokenizer_json_diff(pa: str, pb: str) -> dict:
-    ja, ea = _read_json(pa)
-    jb, eb = _read_json(pb)
-    if ja is None or jb is None:
-        return {"parse_error": {"base": ea, "deriv": eb}}
+TOKEN_ID_OUT_OF_RANGE = "TokenIdOutOfRange"        # 語彙の ID が負か、limits.MAX_TOKENIZER_ID より大きい
+NOT_AN_OBJECT = "NotAnObject"             # JSON としては読めるが、最上位がオブジェクトでない
+UNEXPECTED_SHAPE = "UnexpectedShape"      # 最上位はオブジェクトだが、中の値の型が想定と違って比べられない
+
+
+def _not_an_object(j, err) -> bool:
+    """``_read_json`` の戻り値が、オブジェクトでない JSON (null を含む) か。読めなかったものは False。"""
+    return not isinstance(j, dict) and (j is not None or err is None)
+
+
+def _json_file_diff(diff, pa: str, pb: str) -> dict:
+    """tokenizer 系の JSON 2 つの差分 (``diff(原盤の値, 派生の値)``)。どちらかを JSON のオブジェクトとして読めないか、
+    中の値の型が想定と違って比べられなければ ``{"parse_error": {"base": 理由か None, "deriv": …}}`` だけを返す
+    (違いの数は分からない)。"""
+    a, b = _read_json(pa), _read_json(pb)
+    if not (isinstance(a[0], dict) and isinstance(b[0], dict)):
+        return {"parse_error": {s: NOT_AN_OBJECT if _not_an_object(*x) else x[1] for s, x in (("base", a), ("deriv", b))}}
+
+    def reason(j, err):                         # 空のものと比べられるかで、理由がどちらの側にあるかを決める
+        try:
+            diff({}, j)
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return UNEXPECTED_SHAPE
+        return err
+    try:
+        return diff(a[0], b[0])
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return {"parse_error": {"base": reason(*a), "deriv": reason(*b)}}
+
+
+def _token_map_diff(ja: dict, jb: dict) -> dict:
+    """special_tokens_map.json・added_tokens.json の差分。"""
+    keys = _redact_entries(key_diff(ja, jb))
+    return {"keys": keys, "n_differences": len(keys)}
+
+
+def _vocab_json_diff(ja: dict, jb: dict) -> dict:
+    d = vocab_diff(ja, jb)
+    return {"vocab": d, "n_differences": _vdiff_count(d)}
+
+
+def tokenizer_json_diff(ja: dict, jb: dict) -> dict:
+    """tokenizer.json の差分。"""
     out = {"sections_changed": []}
     for sec in sorted(set(ja) | set(jb)):
         if sec in ("model", "added_tokens"):
@@ -692,8 +905,7 @@ def _adiff_count(a):
     return a["added"]["count"] + a["removed"]["count"] + a["changed"]["count"]
 
 
-def tokenizer_config_diff(ja: dict | None, jb: dict | None) -> dict:
-    ja, jb = ja or {}, jb or {}
+def tokenizer_config_diff(ja: dict, jb: dict) -> dict:
     skip = {"chat_template", "added_tokens_decoder"}
     out = {"keys": _redact_entries(key_diff(ja, jb, skip))}
     for e in out["keys"]:
@@ -717,6 +929,11 @@ def tokenizer_config_diff(ja: dict | None, jb: dict | None) -> dict:
     out["n_differences"] = len(out["keys"]) + (
         _adiff_count(out["added_tokens_decoder"]) if "added_tokens_decoder" in out else 0)
     return out
+
+
+_TOKENIZER_JSON_DIFFS = {"tokenizer.json": tokenizer_json_diff, "tokenizer_config.json": tokenizer_config_diff,
+                         "special_tokens_map.json": _token_map_diff, "added_tokens.json": _token_map_diff,
+                         "vocab.json": _vocab_json_diff}
 
 
 # --------------------------------------------------------------------------- chat template
@@ -791,12 +1008,12 @@ def _raw_diff_kinds(ta: str, tb: str) -> list:
 def template_diff(ta: str | None, tb: str | None) -> dict:
     out = {"present": {"base": ta is not None, "deriv": tb is not None}}
     if ta is not None:
-        out["base_sha256"] = _sha256_bytes(ta.encode("utf-8"))
-        out["base_normalized_sha256"] = _sha256_bytes(normalize_template(ta).encode("utf-8"))
+        out["base_sha256"] = _sha256_bytes(determinism.utf8_exact(ta))
+        out["base_normalized_sha256"] = _sha256_bytes(determinism.utf8_exact(normalize_template(ta)))
         out["base_n_lines"] = len(normalize_template(ta).split("\n"))
     if tb is not None:
-        out["deriv_sha256"] = _sha256_bytes(tb.encode("utf-8"))
-        out["deriv_normalized_sha256"] = _sha256_bytes(normalize_template(tb).encode("utf-8"))
+        out["deriv_sha256"] = _sha256_bytes(determinism.utf8_exact(tb))
+        out["deriv_normalized_sha256"] = _sha256_bytes(determinism.utf8_exact(normalize_template(tb)))
         out["deriv_n_lines"] = len(normalize_template(tb).split("\n"))
     if ta is None or tb is None:
         out["identical_normalized"] = ta is None and tb is None
@@ -875,8 +1092,8 @@ def _template_findings(findings: list, d: dict, path: str, kind: str) -> None:
 
 def template_only(tb: str) -> dict:
     """原盤と比べない場合 (--no-base) のテンプレートの記録: ハッシュ・行数と、全文の目印。"""
-    return {"present": {"deriv": True}, "deriv_sha256": _sha256_bytes(tb.encode("utf-8")),
-            "deriv_normalized_sha256": _sha256_bytes(normalize_template(tb).encode("utf-8")),
+    return {"present": {"deriv": True}, "deriv_sha256": _sha256_bytes(determinism.utf8_exact(tb)),
+            "deriv_normalized_sha256": _sha256_bytes(determinism.utf8_exact(normalize_template(tb))),
             "deriv_n_lines": len(normalize_template(tb).split("\n")),
             "markers": tmk.markers(None, tb)}
 
@@ -1991,7 +2208,9 @@ def external_scanners(paths: list, enable: bool = True, skip: dict | None = None
 
 def _st_metadata(root: str):
     try:
-        ix = io.ShardIndex.from_dir(root)
+        ix = io.ShardIndex.from_dir(root, deep_metadata=True)      # 深い所は比べる前に切り落とす
+    except io.NoSafetensorsError:
+        return None, FileNotFoundError.__name__
     except Exception as e:
         return None, type(e).__name__
     return ix, None
@@ -2010,7 +2229,7 @@ def safetensors_metadata_diff(root_a: str, root_b: str) -> dict:
         for f in ix.files:
             m = ix.metadata.get(f) or {}
             for k, v in m.items():
-                pairs.setdefault(k, set()).add(_canon(v))
+                pairs.setdefault(k, set()).add(_canon(_prune(v, "(nesting too deep)")[0]))
         return pairs
 
     da, db = distinct(ia), distinct(ib)
@@ -2065,18 +2284,21 @@ def _gguf_value(v):
     return v
 
 
-def gguf_metadata(path: str) -> dict:
+def gguf_metadata(path: str, with_layout: bool = False) -> dict:
     """GGUF の KV を読み、tokenizer・chat template・その他に分けて返す (本文込み。報告には直接載せない)。
 
     KV は自前のヘッダの読み取り (``gguf_layout.read_metadata``) で読む (2026-11-28 まで gguf パッケージの
     ``GGUFReader``。値の形は同じ)。テンソルの情報を読まないので、gguf パッケージが知らないテンソルの型を含む
-    GGUF でも比べられる (構造は ``gguf_structure_undetermined``)。形式に合わなければ ``GGUFLayoutError``。
+    GGUF でも比べられる (構造は ``gguf_structure_undetermined``)。形式に合わないか、種類 (``general.type``)・語彙・チャットテンプレートの KV の
+    型が違えば ``GGUFLayoutError``。with_layout なら ``layout`` に ``gguf_layout.read_layout`` と同じ結果も入れる (同じ 1 回の読みで)。
     gguf パッケージが無いときは ImportError のまま (要る / 要らないの仕様は変えていない)。"""
     from ..core import io_gguf
     if not io_gguf.HAVE_GGUF:
         raise ImportError("gguf package missing")
-    md = gguf_layout.read_metadata(path)
+    md = gguf_layout.read_metadata(path, with_layout)
     raw = md["kv"]
+    if md["kv_error"] is not None:
+        raise gguf_layout.GGUFLayoutError(*md["kv_error"])
 
     def field(k):
         v = raw.get(k)
@@ -2089,6 +2311,7 @@ def gguf_metadata(path: str) -> dict:
             continue
         v = field(k)
         if k.startswith("tokenizer.chat_template"):
+            v = md["lossy"].get(k, v)
             if isinstance(v, str):
                 tmpl[k] = v
             continue
@@ -2105,7 +2328,7 @@ def gguf_metadata(path: str) -> dict:
             "tokenizer_model": field("tokenizer.ggml.model"),
             "tokenizer_pre": field("tokenizer.ggml.pre"),
             "split": gguf_layout.split_info(raw), "arrays": arrays,
-            "has_tokens": "tokenizer.ggml.tokens" in raw}
+            "has_tokens": "tokenizer.ggml.tokens" in raw, **({"layout": md["layout"]} if with_layout else {})}
 
 
 def _gguf_describe(m: dict) -> dict:
@@ -2204,20 +2427,35 @@ def gguf_metadata_diff(a: dict, b: dict) -> tuple:
     return out, findings
 
 
-def _hf_id_tokens(root: str):
-    """HF の tokenizer.json → ID 順のトークン列 (欠番は None)。"""
-    j, err = _read_json(os.path.join(root, "tokenizer.json"))
+def _tokenizer_json_source(root: str) -> tuple:
+    """GGUF の語彙と比べる原盤の tokenizer.json の (相対パス か None, 候補)。直下にあればそれ。直下に無ければ、サブフォルダに
+    ただ 1 つだけあるときはそれ、2 つ以上なら決めずに None と候補の一覧。"""
+    if os.path.lexists(os.path.join(root, "tokenizer.json")):
+        return "tokenizer.json", ["tokenizer.json"]
+    cand = [rel for rel in _walk(root) if rel.endswith("/tokenizer.json")]
+    return (cand[0] if len(cand) == 1 else None), cand
+
+
+def _hf_id_tokens(root: str, rel: str = "tokenizer.json"):
+    """HF の tokenizer.json (原盤のフォルダからの相対パス rel) → (ID 順のトークン列 (欠番は None), merges, 読めなかった理由)。
+    ID が負か大きすぎる (``limits.MAX_TOKENIZER_ID``。列の長さは ID の最大値で決まる) か、値の型が想定と違えば、列は None。"""
+    j, err = _read_json(os.path.join(root, rel))
     if not isinstance(j, dict):
-        return None, None, err or "no tokenizer.json"
-    vm, _ = _vocab_map(j.get("model") or {})
-    for e in j.get("added_tokens") or []:
-        if isinstance(e, dict) and "id" in e:
-            vm[str(e.get("content", ""))] = int(e["id"])
-    n = max(vm.values()) + 1 if vm else 0
-    lst = [None] * n
+        return None, None, err or NOT_AN_OBJECT
+    try:
+        vm, _ = _vocab_map(j.get("model") or {})
+        for e in j.get("added_tokens") or []:
+            if isinstance(e, dict) and "id" in e:
+                vm[str(e.get("content", ""))] = int(e["id"])
+        merges = _merges_list(j.get("model") or {})
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None, None, UNEXPECTED_SHAPE
+    if vm and not 0 <= min(vm.values()) <= max(vm.values()) <= limits.MAX_TOKENIZER_ID:
+        return None, None, TOKEN_ID_OUT_OF_RANGE
+    lst = [None] * (max(vm.values()) + 1 if vm else 0)
     for t, i in vm.items():
         lst[i] = t
-    return lst, _merges_list(j.get("model") or {}), None
+    return lst, merges, None
 
 
 # config.json の挙動キー → GGUF の {arch}.* キー (convert_hf_to_gguf.py の書き出しに対応する名前)。
@@ -2269,7 +2507,10 @@ def _num_equal(a, b) -> bool:
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
         if a == b:
             return True
-        return abs(a - b) <= 1e-6 * max(abs(a), abs(b))
+        try:
+            return abs(a - b) <= 1e-6 * max(abs(a), abs(b))
+        except OverflowError:                   # 小数に直せないほど大きい整数
+            return False
     return _canon(a) == _canon(b)
 
 
@@ -2351,7 +2592,7 @@ def _raon1_expectations(cfg: dict, ctx: dict) -> dict:
     out = {"attention.key_length": _mla_key_length(cfg)}
     rc, nh = _cfg_get(cfg, "rda_config"), _cfg_get(cfg, "num_hidden_layers")
     rda = rc.get("rda_layers") if isinstance(rc, dict) else None
-    if isinstance(rda, list) and _int(nh):
+    if isinstance(rda, list) and _int(nh) and nh <= limits.MAX_GGUF_BLOCK_COUNT:
         out["attention.head_count_kv"] = ("rda_config.rda_layers (-> 0, other -> 1)",
                                           [0 if i + 1 in rda else 1 for i in range(nh)])
     else:
@@ -2402,7 +2643,7 @@ def _mtp_block_count(arch: str, cfg: dict, m: dict):
     gk = f"{arch}.nextn_predict_layers"
     n = m["kv"].get(gk)
     nh, hm = _cfg_get(cfg, "num_hidden_layers"), _cfg_get(cfg, hk)
-    if not (_int(n) and n > 0 and _int(nh) and _int(hm) and n <= hm):
+    if not (_int(n) and 0 < n <= limits.MAX_GGUF_BLOCK_COUNT and _int(nh) and _int(hm) and n <= hm):
         return None
     return {"gguf_key": f"{arch}.block_count", "nextn_key": gk, "nextn_predict_layers": n,
             "hf_num_hidden_layers": nh, "hf_mtp_key": hk, "hf_mtp_layers": hm, "expected_block_count": nh + n}
@@ -2420,7 +2661,7 @@ def hf_config_vs_gguf(hf_root: str, m: dict) -> tuple:
     arch = m["kv"].get("general.architecture")
     out = {"architecture": arch, "compared": [], "differ": [], "missing_in_gguf": []}
     if not isinstance(cfg, dict) or not isinstance(arch, str):
-        out["error"] = err or ("no general.architecture" if not isinstance(arch, str) else "no config")
+        out["error"] = err or ("no general.architecture" if not isinstance(arch, str) else NOT_AN_OBJECT)
         return out, findings
     if arch in GGUF_DRAFT_ARCHS:
         ba = cfg.get("architectures")
@@ -2480,18 +2721,15 @@ def hf_config_vs_gguf(hf_root: str, m: dict) -> tuple:
     return out, findings
 
 
-def _hf_named_templates(hf_root: str) -> dict:
-    """HF フォルダの chat template を名前ごとに (既定は "default")。transformers の優先順に、
-    chat_template.jinja > chat_template.json > tokenizer_config.json。名前つきは
-    additional_chat_templates/<名前>.jinja と、リスト / 辞書形式の chat_template。"""
-    files = {rel: {"category": classify(rel)} for rel in _walk(hf_root)
-             if classify(rel) in ("chat_template", "tokenizer")}
-    ht = _templates_of(hf_root, files)
+def _templates_by_name(ht: dict, prefix: str = "") -> tuple:
+    """``_templates_of`` の結果のうち、フォルダ prefix ("" は直下。サブフォルダは "sub/" の形) の chat template を名前ごとに
+    ({名前: 本文}, {名前: 出所})。優先順は ``_hf_named_templates`` の説明のとおり。"""
+    loc = {k[len(prefix):]: v for k, v in ht.items() if k.startswith(prefix)}
     out, src = {}, {}
-    for k in ("tokenizer_config.json#chat_template", "chat_template.json", "chat_template.jinja"):
-        if k in ht:
-            out["default"], src["default"] = ht[k], k        # 後のものほど優先
-    for k, v in sorted(ht.items()):
+    for k in _DEFAULT_TEMPLATE_SOURCES:
+        if k in loc:
+            out["default"], src["default"] = loc[k], prefix + k        # 後のものほど優先
+    for k, v in sorted(loc.items()):
         name = None
         if k.startswith("tokenizer_config.json#chat_template."):
             name = k.split("#chat_template.", 1)[1]
@@ -2503,8 +2741,35 @@ def _hf_named_templates(hf_root: str) -> dict:
             continue
         if name == "default" and "default" in out:
             continue
-        out[name], src[name] = v, k
-    return {"templates": out, "sources": src}
+        out[name], src[name] = v, prefix + k
+    return out, src
+
+
+def _hf_named_templates(hf_root: str, tokenizer_json: str | None = None) -> dict:
+    """HF フォルダの chat template を名前ごとに (既定は "default")。transformers の優先順に、
+    chat_template.jinja > chat_template.json > tokenizer_config.json。名前つきは
+    additional_chat_templates/<名前>.jinja と、リスト / 辞書形式の chat_template。
+
+    直下に 1 つも無いとき: 語彙の相手にした tokenizer.json (tokenizer_json) と同じサブフォルダにあればそれ、無ければ
+    テンプレートを持つサブフォルダがただ 1 つのときはそれを使う。2 つ以上あって決められなければ templates は空で、
+    ``ambiguous`` に候補の出所を返す。"""
+    files = {rel: {"category": classify(rel)} for rel in _walk(hf_root)
+             if classify(rel) in ("chat_template", "tokenizer")}
+    ht = _templates_of(hf_root, files)
+    out, src = _templates_by_name(ht)
+    if out:
+        return {"templates": out, "sources": src, "ambiguous": []}
+    dirs: dict = {}
+    for k in sorted(ht):
+        d, _, name = k.split("#", 1)[0].rpartition("/")
+        if d and name in ("tokenizer_config.json", "chat_template.json", "chat_template.jinja"):
+            dirs.setdefault(d + "/", []).append(k)
+    own = tokenizer_json.rpartition("/")[0] + "/" if tokenizer_json and "/" in tokenizer_json else None
+    pick = own if own in dirs else next(iter(dirs)) if len(dirs) == 1 else None
+    if pick is not None:
+        out, src = _templates_by_name(ht, pick)
+    return {"templates": out, "sources": src,
+            "ambiguous": [] if pick is not None else [k for ks in dirs.values() for k in ks]}
 
 
 # general.type がこれらの GGUF は言語モデルの本体でない (llama.cpp の gguf-py ``GGUFType``: model / adapter / imatrix /
@@ -2535,12 +2800,15 @@ def _hf_token_id(hf_root: str, tok) -> int | None:
         return None
     j, _ = _read_json(os.path.join(hf_root, "tokenizer.json"))
     if isinstance(j, dict):
-        for e in j.get("added_tokens") or []:
-            if isinstance(e, dict) and e.get("content") == tok and _int(e.get("id")):
-                return e["id"]
-        vm, _ = _vocab_map(j.get("model") or {})
-        if _int(vm.get(tok)):
-            return vm[tok]
+        try:
+            for e in j.get("added_tokens") or []:
+                if isinstance(e, dict) and e.get("content") == tok and _int(e.get("id")):
+                    return e["id"]
+            vm, _ = _vocab_map(j.get("model") or {})
+            if _int(vm.get(tok)):
+                return vm[tok]
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            pass                                # 想定と違う形。語彙を比べられない理由として _hf_id_tokens が伝える
     tc, _ = _read_json(os.path.join(hf_root, "tokenizer_config.json"))
     atd = tc.get("added_tokens_decoder") if isinstance(tc, dict) else None
     if isinstance(atd, dict):
@@ -2575,16 +2843,36 @@ def _hf_eos_sources(hf_root: str) -> dict:
     return src
 
 
+def _tokens_not_compared_detail(hf_root: str, tok_rel: str | None, cand: list, err: str | None) -> dict:
+    """GGUF の語彙を原盤と比べられなかった理由 (``gguf_tokens_not_compared_to_base`` の detail)。"""
+    if tok_rel is None and cand:
+        return {"reason": "multiple_candidates", "candidates": cand[:MAX_LISTED], "n_candidates": len(cand)}
+    if tok_rel is None:
+        return {"reason": "no_tokenizer_json",
+                "base_tokenizer_files": [x for x in _walk(hf_root) if classify(x) == "tokenizer"][:MAX_LISTED]}
+    if err:
+        return {"reason": "unreadable", "tokenizer": tok_rel, "error": err}
+    return {"reason": "empty_vocabulary", "tokenizer": tok_rel}
+
+
 def gguf_vs_hf(hf_root: str, m: dict) -> tuple:
     """HF フォルダ (tokenizer.json、chat template、config) と GGUF のメタデータの比較。
 
     tokenizer を持たない GGUF (``_gguf_without_tokenizer``。mmproj・imatrix・LoRA・埋め込みだけの GGUF など) は、語彙・
     merges・テンプレート・特殊トークンを比べず、notice ``gguf_no_tokenizer_not_compared`` を 1 件出す (テンプレートを
     持っていれば全文の目印は数える)。``general.type`` が mmproj / adapter / imatrix か、アーキテクチャが clip など
-    (``GGUF_NON_LM_ARCHS``) なら設定値も比べない。``out["metadata_compared"]`` は原盤と 1 つでも比べたか。
+    (``GGUF_NON_LM_ARCHS``) なら設定値も比べない。``out["metadata_compared"]`` は、その
+    GGUF が持つメタデータを原盤と比べたか (tokenizer を持つ GGUF では語彙を比べたこと、持たない GGUF では設定値を 1 つでも
+    比べたこと)。
 
     終了トークン: GGUF の ``tokenizer.ggml.eos_token_id`` が原盤のどれかの出所 (``_hf_eos_sources``) と合えば warning に
-    しない。原盤の出所どうしが食い違えば notice ``base_eos_token_sources_differ``。"""
+    しない。原盤の出所どうしが食い違えば notice ``base_eos_token_sources_differ``。
+
+    語彙の相手は ``_tokenizer_json_source``、テンプレートの相手は ``_hf_named_templates`` で決める。直下に無くサブフォルダの
+    ものを使ったときは notice ``gguf_base_tokenizer_in_subfolder`` にパスを書く。語彙を比べられなければ (相手が無い・決められ
+    ない・読めない・空) warning ``gguf_tokens_not_compared_to_base`` を出し、``metadata_compared`` を false にする。
+    テンプレートの相手が 2 つ以上あって決められなければ warning ``gguf_chat_template_not_compared_to_base``。比べなかった
+    ものは ``out["not_compared"]`` に並べる (すべて比べたときは欄を置かない)。"""
     findings: list = []
     out = {}
     if _gguf_without_tokenizer(m):
@@ -2608,9 +2896,14 @@ def gguf_vs_hf(hf_root: str, m: dict) -> tuple:
         out["not_compared"] = not_cmp
         out["metadata_compared"] = bool(cfg_ok and out["config"].get("compared"))
         return out, findings
-    toks, merges, err = _hf_id_tokens(hf_root)
-    if toks is None:
-        out["tokens"] = {"error": err}
+    not_cmp = []
+    tok_rel, cand = _tokenizer_json_source(hf_root)
+    toks, merges, err = _hf_id_tokens(hf_root, tok_rel) if tok_rel is not None else (None, None, None)
+    if not toks:                                    # 空の語彙も相手にならない (何とも食い違わないので「同じ」に見える)
+        det = _tokens_not_compared_detail(hf_root, tok_rel, cand, err)
+        out["tokens"] = {"error": err or det["reason"], "reason": det["reason"]}
+        _warn(findings, "warning", "gguf_tokens_not_compared_to_base", "tokenizer.ggml.tokens", det)
+        not_cmp += ["tokens", "merges"]
     else:
         gt = m["tokens"]
         n = min(len(toks), len(gt))
@@ -2634,13 +2927,28 @@ def gguf_vs_hf(hf_root: str, m: dict) -> tuple:
         if merges and not out["merges"]["order_identical"]:
             _warn(findings, "warning", "gguf_merges_differ_from_hf", "tokenizer.ggml.merges",
                   {k: out["merges"][k] for k in ("n_added", "n_removed")})
-    hn = _hf_named_templates(hf_root)
+    hn = _hf_named_templates(hf_root, tok_rel)
+    if hn["ambiguous"]:
+        _warn(findings, "warning", "gguf_chat_template_not_compared_to_base", "tokenizer.chat_template",
+              {"reason": "multiple_candidates", "candidates": hn["ambiguous"][:MAX_LISTED],
+               "n_candidates": len(hn["ambiguous"]), "gguf_has_template": bool(m["templates"])})
+    if hn["ambiguous"] or (m["templates"] and not hn["templates"]):
+        not_cmp.append("chat_template")
+    sub = {k: v for k, v in (("tokenizer", tok_rel if toks else None), ("chat_template", hn["sources"].get(
+        "default", next(iter(hn["sources"].values()), None)))) if v and "/" in v.split("#", 1)[0]
+        and not v.startswith("additional_chat_templates/")}
+    if sub:
+        _warn(findings, "notice", "gguf_base_tokenizer_in_subfolder", "tokenizer.ggml.tokens", sub)
     names = sorted(set(hn["templates"]) | {
         "default" if k == "tokenizer.chat_template" else k[len("tokenizer.chat_template."):]
         for k in m["templates"]})
     ct = {}
     for name in names:
         gk = "tokenizer.chat_template" if name == "default" else f"tokenizer.chat_template.{name}"
+        if hn["ambiguous"]:                         # 比べる相手を決められない: 全文の目印だけ数える
+            ct[name] = {"hf_source": None, "gguf_key": gk, "not_compared": True, "full": template_only(m["templates"][gk])}
+            findings.extend(tmk.findings(ct[name]["full"]["markers"], gk))
+            continue
         d = template_diff(hn["templates"].get(name), m["templates"].get(gk))
         ct[name] = {"hf_source": hn["sources"].get(name), "gguf_key": gk, "diff": d}
         _template_findings(findings, d, gk, "gguf_chat_template_differs_from_hf")
@@ -2656,7 +2964,9 @@ def gguf_vs_hf(hf_root: str, m: dict) -> tuple:
             for k in ("bos_token_id", "eos_token_id", "pad_token_id"):
                 if k in j and j[k] is not None:
                     v = j[k]
-                    hf_ids.setdefault(k, set()).update(v if isinstance(v, list) else [v])
+                    hf_ids.setdefault(k, set()).update(     # ID になりえない配列・辞書・null は、型の名前にして比べる
+                        f"<{type(x).__name__}>" if x is None or isinstance(x, (list, dict)) else x
+                        for x in (v if isinstance(v, list) else [v]))
     eos_src = _hf_eos_sources(hf_root)
     for v in eos_src.values():
         hf_ids.setdefault("eos_token_id", set()).update(v)
@@ -2664,7 +2974,7 @@ def gguf_vs_hf(hf_root: str, m: dict) -> tuple:
     for k in ("bos_token_id", "eos_token_id", "pad_token_id"):
         gk = f"tokenizer.ggml.{k}"
         gv = m["special"].get(gk)
-        hv = sorted(hf_ids.get(k, set()))
+        hv = sorted(hf_ids.get(k, set()), key=lambda x: (isinstance(x, str), x))
         ent = {"key": k, "gguf": gv, "hf": hv,
                "consistent": (gv is None and not hv) or (gv in hv if hv else gv is None)}
         if k == "eos_token_id":
@@ -2679,7 +2989,9 @@ def gguf_vs_hf(hf_root: str, m: dict) -> tuple:
                "gguf_matches": [s for s, v in sorted(eos_src.items())
                                 if m["special"].get("tokenizer.ggml.eos_token_id") in v]})
     out["special_tokens"] = sp
-    out["metadata_compared"] = True
+    if not_cmp:
+        out["not_compared"] = not_cmp
+    out["metadata_compared"] = "tokens" not in not_cmp
     return out, findings
 
 
@@ -2701,7 +3013,8 @@ def _structure_findings(findings: list, st: dict, path: str) -> None:
     tr, gp, tt = st["trailing"], st["gaps"], st["tensors"]
     if not tr.get("determined"):
         _warn(findings, "warning", "gguf_structure_undetermined", path,
-              {"reason": tr.get("reason"), "unknown_types": tt.get("unknown_types")})
+              {"reason": tr.get("reason"), "unknown_types": tt.get("unknown_types"),
+               "n_unknown_type": tt["n_unknown_type"], "n_tensors": st["n_tensors"]})
     elif tr["present"]:
         det = {k: tr[k] for k in ("start", "n_bytes", "sha256", "all_zero", "head_kind", "embedded_kinds")}
         dang = tr["head_kind"] in gguf_layout.DANGEROUS_KINDS or bool(
@@ -2771,6 +3084,9 @@ def st_structure_findings(st: dict, path: str) -> list:
         _warn(out, "warning", "safetensors_structure_undetermined", path, det)
         return out
     tr, gp, tt, hd = st["trailing"], st["gaps"], st["tensors"], st["header"]
+    if hd.get("metadata_too_deep"):
+        _warn(out, "warning", "json_nesting_too_deep", path,
+              {"max_depth": limits.MAX_JSON_DEPTH, "read": "partly", "in": "__metadata__"})
     if tr["present"]:
         det = {k: tr[k] for k in ("start", "n_bytes", "sha256", "all_zero", "head_kind", "embedded_kinds")}
         if stl.is_dangerous_region(tr["embedded_kinds"], tr["head_kind"]):
@@ -2930,17 +3246,55 @@ def _unreadable_detail(e: Exception) -> dict:
     return d
 
 
+def _kv_finding(findings: list, lay: dict | None, path: str) -> None:
+    """``gguf_metadata`` を呼ばない経路で、KV が形式に合わない GGUF (``read_layout`` の ``kv_error``) を ``gguf_unreadable`` に
+    する。"""
+    if (lay or {}).get("kv_error"):
+        _warn(findings, "warning", "gguf_unreadable", path,
+              _unreadable_detail(gguf_layout.GGUFLayoutError(*lay["kv_error"])))
+
+
+def _base_gguf_finding(findings: list, path: str, shown: str) -> dict | None:
+    """メタデータを比べなかった (か、テンソルの情報を読めなかった) 原盤の GGUF 1 本のヘッダを読み、KV を読めなければ
+    ``gguf_unreadable``、その後ろが形式に合わなければ ``gguf_structure_undetermined`` にする。``read_layout`` の結果か None。"""
+    try:
+        lay = gguf_layout.read_layout(path)
+    except (gguf_layout.GGUFLayoutError, OSError) as e:
+        if getattr(e, "stage", None):
+            _warn(findings, "warning", "gguf_structure_undetermined", shown, {"reason": e.reason, "stage": e.stage})
+        else:
+            _warn(findings, "warning", "gguf_unreadable", shown, _unreadable_detail(e))
+        return None
+    _kv_finding(findings, lay, shown)
+    return lay
+
+
+def _base_gguf_findings(findings: list, root: str, files: dict, done: set, lays: dict) -> None:
+    """原盤のフォルダの GGUF のうち、ヘッダの終わりまで読めていないもの (同名の相手が無いなど。done 以外) を
+    ``_base_gguf_finding`` で確かめる。素性でヘッダを読むもの (``_gguf_with_entry``) は、結果を lays に入れて使い回す
+    (形式に合わなければ None)。"""
+    whole = set(_gguf_with_entry(files))
+    for k in sorted(k for k, v in files.items() if v["category"] == "gguf" and k not in done):
+        lay = _base_gguf_finding(findings, os.path.join(root, k), f"base:{k}")
+        if k in whole:
+            lays[k] = lay
+
+
 def run_files_gguf(base: str | None, deriv: str) -> dict:
     """GGUF のメタデータ検査 (check = "files.gguf")。base は .gguf か HF フォルダ、deriv は .gguf。
 
     base が None なら原盤なしの点検 (mode = "deriv_only"): 構造の検査とテンプレートの全文の目印だけを行い、
     gguf パッケージを使わない。原盤がある場合も構造の検査は gguf パッケージを使わずに行う。"""
+    _DEPTHS.clear()
+    _PROBLEMS.clear()
+    _SHAPES.clear()
     st, lay = gguf_layout.structure(deriv)
     sname = os.path.basename(deriv)
     order = {"danger": 0, "warning": 1, "notice": 2, "info": 3}
     if base is None:
         findings: list = []
         _structure_findings(findings, st, sname)
+        _kv_finding(findings, lay, sname)
         tm = {}
         for k, v in sorted(((lay or {}).get("templates") or {}).items()):
             tm[k] = template_only(v)
@@ -2954,6 +3308,7 @@ def run_files_gguf(base: str | None, deriv: str) -> dict:
         results["coverage_gaps"] = coverage_gaps(findings, {sname: os.path.getsize(deriv)}, {}, True)
         results["finding_guide"] = fgd.report_guide(findings, "en")
         results["claim_limits"] = claim_limits(True)
+        results["profile"] = safe_profile(lambda: gguf_profile(None, deriv, lay))
         params = {"mode": "deriv_only", "template_marker_ruleset": tmk.RULESET,
                   "template_normalization": "CRLF/CR -> LF, strip trailing whitespace per line, "
                                             "drop leading/trailing blank lines"}
@@ -2964,6 +3319,7 @@ def run_files_gguf(base: str | None, deriv: str) -> dict:
                                        params, results, notes)
     findings = []
     skipped = None
+    blays: dict = {}                            # 原盤のフォルダの GGUF {相対パス: read_layout の結果か None}
     try:
         mb = gguf_metadata(deriv)
     except (gguf_layout.GGUFLayoutError, OSError) as e:
@@ -2974,15 +3330,22 @@ def run_files_gguf(base: str | None, deriv: str) -> dict:
     if os.path.isdir(base):
         mode = "hf_dir_vs_gguf"
         bdesc = {"path": os.path.abspath(base), "kind": "hf_dir"}
+        special: list = []
+        listed = _listed_files(base, special)
+        _special_findings(findings, special, "base")
     else:
         mode = "gguf_vs_gguf"
         try:
-            ma = gguf_metadata(base)
+            if os.path.exists(base) and not os.path.isfile(base):       # 名前つきパイプなど (開かない)
+                raise gguf_layout.GGUFLayoutError("not_a_regular_file")
+            ma = gguf_metadata(base, with_layout=True)
             bdesc = {"kind": "gguf", **_gguf_describe(ma)}
+            if ma["layout"] is None:
+                _base_gguf_finding(findings, base, f"base:{os.path.basename(base)}")
         except (gguf_layout.GGUFLayoutError, OSError) as e:
             skipped = skipped or "base_unreadable"
             bdesc = {"kind": "gguf", "path": os.path.abspath(base), "readable": False}
-            _warn(findings, "warning", "gguf_unreadable", os.path.basename(base), _unreadable_detail(e))
+            _warn(findings, "warning", "gguf_unreadable", f"base:{os.path.basename(base)}", _unreadable_detail(e))
     sd = mb["split"] if mb is not None else None
     sb = ma["split"] if ma is not None else None
     if skipped is None and (gguf_layout.is_split_continuation(sd) or gguf_layout.is_split_continuation(sb)):
@@ -2995,12 +3358,18 @@ def run_files_gguf(base: str | None, deriv: str) -> dict:
         for k, v in sorted(((mb or {}).get("templates") or {}).items()):
             findings.extend(tmk.findings(template_only(v)["markers"], k))
     if skipped is None:
-        if mode == "hf_dir_vs_gguf":
-            cmp_, fnd = gguf_vs_hf(base, mb)
-        else:
-            cmp_, fnd = gguf_metadata_diff(ma, mb)
-        findings.extend(fnd)
-    else:
+        try:
+            cmp_, fnd = gguf_vs_hf(base, mb) if mode == "hf_dir_vs_gguf" else gguf_metadata_diff(ma, mb)
+            findings.extend(fnd)
+        except ImportError:
+            raise
+        except Exception as e:                  # 値の型が想定と違うメタデータ (フォルダで渡したときと同じ扱い)
+            skipped = "deriv_unreadable"
+            _warn(findings, "warning", "gguf_unreadable", sname, _unreadable_detail(e))
+    if mode == "hf_dir_vs_gguf":                # 原盤の JSON を読み終えた後に
+        _json_findings(findings, base, listed, "base:")
+        _base_gguf_findings(findings, base, listed, set(), blays)
+    if skipped is not None:
         cmp_ = {"skipped": skipped}
         if skipped == "split_continuation":
             cmp_["split"] = {"deriv": sd, "base": sb}
@@ -3019,9 +3388,11 @@ def run_files_gguf(base: str | None, deriv: str) -> dict:
                "findings": findings, "mode": mode,
                "base": bdesc, "deriv": ddesc,
                "comparison": cmp_, "structure": st}
-    results["coverage_gaps"] = coverage_gaps(findings, {sname: os.path.getsize(deriv)}, {}, False)
+    results["coverage_gaps"] = coverage_gaps(findings, {sname: os.path.getsize(deriv)},
+                                             {"gguf": [{"path": sname, "mode": mode, "comparison": cmp_}]}, False)
     results["finding_guide"] = fgd.report_guide(findings, "en")
     results["claim_limits"] = claim_limits(False)
+    results["profile"] = safe_profile(lambda: gguf_profile(base, deriv, lay, (ma or {}).get("layout"), blays))
     params = {"mode": mode,
               "quantization_keys_info_only": GGUF_QUANT_KEYS.pattern,
               "template_normalization": "CRLF/CR -> LF, strip trailing whitespace per line, "
@@ -3062,9 +3433,14 @@ _COVERAGE_BY_KIND = {
     "gguf_split_continuation": ("not_compared_with_base", "split continuation (metadata is on the first split)"),
     "gguf_draft_model_config_not_compared": ("not_compared_with_base", "draft model config values"),
     "gguf_no_counterpart": ("not_compared_with_base", "no counterpart in the base"),
+    "gguf_tokens_not_compared_to_base": ("not_compared_with_base", "GGUF vocabulary not compared with the base"),
+    "gguf_chat_template_not_compared_to_base": ("not_compared_with_base",
+                                                "more than one base chat template to choose from"),
     "gguf_not_inspected": ("not_compared_with_base", "gguf package missing (metadata not compared)"),
     "gguf_weights_not_compared_to_base": ("weights_not_compared", "GGUF tensor data not compared with the base"),
     "pickle_scan_incomplete": ("scan_truncated", "pickle scan incomplete"),
+    "json_nesting_too_deep": ("scan_truncated", "JSON nested too deeply to be inspected in full"),
+    "json_unreadable": ("scan_truncated", "not readable as a JSON object"),
 }
 
 
@@ -3116,7 +3492,8 @@ def coverage_gaps(findings: list, sizes: dict, results: dict, no_base: bool, ext
     """「読まなかった・読み切れなかった」ものの一覧 (``results.coverage_gaps``)。既存の所見と記録から組み立てる。
 
     理由: format_not_inspected (Assay が中身を検査しない形式。拡張子 ``NOT_INSPECTED_EXT`` と、所見 known_nonpickle_weight_format・
-    pickle_extension_other_format・pickle_extension_unknown_format)、
+    pickle_extension_other_format・pickle_extension_unknown_format、呼び出し側が extra で渡す未知の拡張子の大きなファイル
+    (``unknown_format_files``))、
     structure_undetermined、scan_truncated (走査を上限で省いた)、size_limit (大きさの上限で読まなかった)、
     code_not_parsed (構文木を作れず字句の走査だけ)、external_scanner (外部スキャナに渡さなかった・エラー・空で渡さなかった)、
     not_compared_with_base、weights_not_compared。各項目は {path, source, size}。理由ごとに先頭 50 件と省いた件数。
@@ -3138,7 +3515,7 @@ def coverage_gaps(findings: list, sizes: dict, results: dict, no_base: bool, ext
     seen = set()
     for f in findings:
         k, d = f["kind"], f.get("detail") or {}
-        if k in _COVERAGE_BY_KIND:
+        if k in _COVERAGE_BY_KIND and not (k == "json_unreadable" and "key" in d):     # key つきは、読めて中の値だけが変なもの
             reason, note = _COVERAGE_BY_KIND[k]
             fmt = d.get("format") or d.get("detected_format")
             add(reason, f["path"], k, f"{note} ({fmt})" if fmt and reason == "format_not_inspected" else note)
@@ -3185,6 +3562,13 @@ def coverage_gaps(findings: list, sizes: dict, results: dict, no_base: bool, ext
         if g.get("mode") == "split_continuation" and ("not_compared_with_base", g["path"]) not in seen:
             add("not_compared_with_base", g["path"], "gguf_split_continuation",
                 "split continuation (metadata is on the first split)")
+        gc = g.get("comparison") or {}
+        if "chat_template" in (gc.get("not_compared") or ()) and "skipped" not in gc and not any(
+                f["kind"] == "gguf_chat_template_not_compared_to_base" and f["path"].startswith(g["path"] + ":")
+                for f in findings):
+            # 相手を決められなかった場合は所見から載る。ここは原盤のどこにもテンプレートが無い場合
+            add("not_compared_with_base", g["path"], "gguf_chat_template_not_compared_to_base",
+                "the base has no chat template to compare with")
     if no_base:
         add("not_compared_with_base", "*", "no_base", "no base was given (--no-base)")
     for reason, path, source, note in extra:
@@ -3198,6 +3582,80 @@ def coverage_gaps(findings: list, sizes: dict, results: dict, no_base: bool, ext
         if g is not None:
             out["reasons"][reason]["guide"] = g
     return out
+
+
+UNKNOWN_FORMAT_MIN_BYTES = 1 << 20          # 未知の拡張子のファイルを「読まなかったもの」に載せる大きさの下限
+
+
+def unknown_format_files(root: str, files: dict, findings: list, scanned: set) -> list:
+    """区分 other (拡張子・名前から種類を決められない) で ``UNKNOWN_FORMAT_MIN_BYTES`` 以上の、中身を検査していないファイル。
+    [{path, size, extension, detected_format}]。detected_format は先頭のバイト列による判定 (``identify_content``)。
+
+    載せないもの: 拡張子で分かる検査しない形式 (``NOT_INSPECTED_EXT``) と実行ファイル・アーカイブ (``BUNDLED_EXT``。それぞれ別の
+    行か所見がある)、pickle の検査が中身を見たもの (scanned と .npy・.npz)、同梱の実行ファイル・アーカイブの所見があるもの。"""
+    skip = scanned | {f["path"] for f in findings if f["kind"] == "bundled_executable_or_archive"}
+    known = {*NOT_INSPECTED_EXT, *BUNDLED_EXT, ".npy", ".npz"}
+    out = []
+    for k in sorted(files):
+        ext = os.path.splitext(k.rsplit("/", 1)[-1].lower())[1]
+        if files[k]["category"] != "other" or files[k]["size"] < UNKNOWN_FORMAT_MIN_BYTES or ext in known or k in skip:
+            continue
+        out.append({"path": k, "size": files[k]["size"], "extension": ext,
+                    "detected_format": identify_content(os.path.join(root, k))})
+    return out
+
+
+def _unknown_format_detail(unk: list) -> dict:
+    """``unknown_format_files_not_inspected`` の detail: 件数・合計の大きさ・拡張子の内訳・大きい順のパス。"""
+    ext: dict = {}
+    for u in unk:
+        e = ext.setdefault(u["extension"] or "(none)", {"n": 0, "bytes": 0})
+        e["n"] += 1
+        e["bytes"] += u["size"]
+    top = sorted(ext.items(), key=lambda kv: (-kv[1]["bytes"], kv[0]))
+    return {"n_files": len(unk), "total_bytes": sum(u["size"] for u in unk), "n_extensions": len(ext),
+            "extensions": dict(top[:MAX_LISTED]),
+            "largest": sorted(unk, key=lambda u: (-u["size"], u["path"]))[:10],
+            "threshold_bytes": UNKNOWN_FORMAT_MIN_BYTES}
+
+
+# 取得が終わっていないファイルに付く名前の末尾 (最後の拡張子だけを見る。``.part1of3``・``.part-0001``・
+# ``-00001-of-00005.safetensors`` のような分割の正当な名前は当たらない)
+INCOMPLETE_SUFFIXES = (".part", ".partial", ".incomplete", ".tmp", ".crdownload", ".aria2")
+INCOMPLETE_CACHE_DIRS = (".cache", ".huggingface")      # huggingface_hub が取得途中の ``*.incomplete`` を置く場所
+_WEIGHT_CATEGORIES = ("weights", "gguf", "pickle")
+
+
+def incomplete_downloads(root: str, files: dict) -> list:
+    """取得が終わっていないことを示す名前のファイルの相対パス (名前だけで決め、中身は読まない)。
+
+    末尾が ``INCOMPLETE_SUFFIXES`` のファイルのうち、末尾を除いた名前が重みのもの (``model.safetensors.part``) か、同じ
+    フォルダに重み (``_WEIGHT_CATEGORIES``。種類を決められない拡張子なら ``UNKNOWN_FORMAT_MIN_BYTES`` 以上) があるもの。
+    ほかに、直下の ``INCOMPLETE_CACHE_DIRS`` の中の ``*.incomplete`` (検査から除外する場所なので files には無い)。"""
+    def suffix(rel):
+        return next((s for s in INCOMPLETE_SUFFIXES if rel.lower().endswith(s)), None)
+    weight_dirs = {rel.rpartition("/")[0] for rel, v in files.items() if suffix(rel) is None and (
+        v["category"] in _WEIGHT_CATEGORIES
+        or (v["category"] == "other" and v["size"] >= UNKNOWN_FORMAT_MIN_BYTES))}
+    out = [rel for rel in files if suffix(rel) is not None and (
+        classify(rel[:-len(suffix(rel))]) in _WEIGHT_CATEGORIES or rel.rpartition("/")[0] in weight_dirs)]
+    for d in INCOMPLETE_CACHE_DIRS:
+        top = os.path.join(root, d)
+        if os.path.islink(top):
+            continue
+        for dp, _dns, fns in os.walk(top, followlinks=False):
+            out += [os.path.relpath(os.path.join(dp, f), root).replace(os.sep, "/") for f in fns
+                    if f.lower().endswith(".incomplete") and not os.path.islink(os.path.join(dp, f))]
+    return sorted(out)
+
+
+def _incomplete_detail(paths: list) -> dict:
+    """``download_incomplete_suspected`` の detail: 件数・末尾ごとの件数・先頭のパス (原盤側は ``base:`` つき)。"""
+    suf: dict = {}
+    for p in paths:
+        e = os.path.splitext(p)[1].lower()
+        suf[e] = suf.get(e, 0) + 1
+    return {"n_files": len(paths), "suffixes": dict(sorted(suf.items())), "paths": paths[:10]}
 
 
 def _ext_relevant(ext_targets: list, kbi_pickle_paths: set, findings: list) -> bool:
@@ -3409,15 +3867,43 @@ def _bundled_findings(ball: dict, root: str, weight_ok: set, pick: dict, finding
 # 派生にこれらの区分のファイルがあれば GGUF の配布とみなさない (HF 形式の重みとその目録。pickle 系は名前で決まる
 # 区分のほか、先頭バイトで pickle と分かったものも数える)
 HF_WEIGHT_CATEGORIES = {"weights", "weights_index", "pickle"}
-GGUF_WEIGHTS_NOT_COMPARED_NOTE = (
-    "the tensor data of the GGUF files (quantized values) was not compared with the base weights by this check; "
-    "only the GGUF metadata (vocabulary, chat template, config values) and structure were checked")
+GGUF_METADATA_PARTS = ("vocabulary", "chat template", "config values")
+
+
+def gguf_weights_note(parts: tuple) -> str:
+    """重みの中身を比べていないことの文。parts は原盤と実際に比べたメタデータ (``GGUF_METADATA_PARTS`` の一部)。"""
+    miss = [p for p in GGUF_METADATA_PARTS if p not in parts]
+    return ("the tensor data of the GGUF files (quantized values) was not compared with the base weights by this check; "
+            "only the GGUF " + (f"metadata ({', '.join(parts)}) and structure were checked" if parts
+                                else "structure was checked")
+            + (f"; not compared with the base: {', '.join(miss)}" if miss else ""))
 
 
 def _gguf_metadata_compared(ent: dict) -> bool:
     """files の ``results.gguf[]`` の 1 件が、HF 形式の原盤とメタデータ (語彙・テンプレート・設定値) を実際に比べたか
     (``gguf_vs_hf``。原盤に同名の GGUF がある ``gguf_vs_gguf`` はファイルの有無の雑音が出ないので数えない)。"""
     return ent.get("mode") == "hf_dir_vs_gguf" and (ent.get("comparison") or {}).get("metadata_compared") is True
+
+
+def _gguf_vocabulary_compared(ent: dict) -> bool:
+    """HF 形式の原盤と語彙を実際に比べたか (tokenizer を持たない GGUF は設定値だけ比べていても false)。"""
+    return _gguf_metadata_compared(ent) and "tokens" not in (ent["comparison"].get("not_compared") or ())
+
+
+def _gguf_compared_parts(gguf: list) -> tuple | None:
+    """HF 形式の原盤と実際に比べたメタデータ (``GGUF_METADATA_PARTS`` のうち)。比べる対象の GGUF が無ければ None。
+
+    語彙とテンプレートは、tokenizer を持つ GGUF のすべてで比べたときだけ数える (両側にテンプレートが無い場合は比べたうちに
+    入る)。設定値はどれか 1 つの GGUF で比べたとき。tokenizer を持つ GGUF が無ければ、設定値を比べた GGUF を見る。"""
+    hf = [e for e in gguf if e.get("mode") == "hf_dir_vs_gguf"]
+    ents = [e["comparison"] for e in hf if "skipped" not in (e.get("comparison") or {"skipped": 1})] \
+        or [e["comparison"] for e in hf if _gguf_metadata_compared(e)]
+    if not ents:
+        return None
+    done = (all("tokens" not in (c.get("not_compared") or ()) for c in ents),
+            all("chat_template" not in (c.get("not_compared") or ()) for c in ents),
+            any((c.get("config") or {}).get("compared") for c in ents))
+    return tuple(p for p, ok in zip(GGUF_METADATA_PARTS, done) if ok)
 
 
 def _gguf_compare_accounted(ent: dict) -> bool:
@@ -3439,11 +3925,13 @@ def gguf_distribution_presence(findings: list, fa: dict, fb: dict, gguf: list, p
     書き換える)。当てはまらなければ何も変えず None。
 
     GGUF の配布: 派生に GGUF があり、HF 形式の重み (``HF_WEIGHT_CATEGORIES`` の区分と、先頭バイトで pickle と分かった
-    もの) が無く、少なくとも 1 つの GGUF で HF 形式の原盤とのメタデータの比較が実際に行われた
-    (``_gguf_metadata_compared``)。GGUF どうしのフォルダの比較 (原盤も GGUF) は当てはまらない。
+    もの) が無く、少なくとも 1 つの GGUF を HF 形式の原盤と比べた (``_gguf_compared_parts``)。GGUF どうしのフォルダの
+    比較 (原盤も GGUF) は当てはまらない。どの GGUF でも語彙を比べられなかったとき (``_gguf_vocabulary_compared``) は、
+    ファイルの有無の重さを下げず、``applied: false`` と理由を返す。
     GGUF は設定・語彙・テンプレートをファイルの中に持つので、
     - ``file_only_in_base`` の warning は notice に下げる (detail に ``reason: "gguf_distribution"``・``original_level``)。
-      原盤にだけあるファイル全部 (補助ファイル・重み) が対象。info のものはそのまま。
+      原盤にだけあるファイル全部 (補助ファイル・重み) が対象。info のものはそのまま。テンプレートを比べていなければ、
+      テンプレートのファイルは下げない。
     - 派生にだけある GGUF (区分 gguf。先頭の magic で判定したものを含む) の ``file_only_in_deriv`` は、重みの本体として
       読め (``weight_ok``)、そのファイルに warning 以上の所見 (構造の所見・``gguf_structure_undetermined``・読めない・
       外部の走査器) が無く、``_gguf_compare_accounted`` のものだけ notice に下げる。ほかの派生にだけあるファイル
@@ -3464,9 +3952,11 @@ def gguf_distribution_presence(findings: list, fa: dict, fb: dict, gguf: list, p
         return None
     if any(v["category"] in HF_WEIGHT_CATEGORIES for v in fb.values()) or pick:
         return None
-    compared = sorted(e["path"] for e in gguf if _gguf_metadata_compared(e))
-    if not compared:
+    parts = _gguf_compared_parts(gguf)
+    if parts is None:
         return None
+    compared = sorted(e["path"] for e in gguf if _gguf_metadata_compared(e))
+    lower = any(_gguf_vocabulary_compared(e) for e in gguf)
     order = {"danger": 0, "warning": 1, "notice": 2, "info": 3}
     worst: dict = {}
     for f in findings:
@@ -3478,13 +3968,15 @@ def gguf_distribution_presence(findings: list, fa: dict, fb: dict, gguf: list, p
     kept_deriv = []
     for f in findings:
         if f["kind"] == "file_only_in_base" and f["level"] == "warning":
+            if not lower or (f["detail"].get("category") == "chat_template" and "chat template" not in parts):
+                continue
             f["level"] = "notice"
             f["detail"] = {**f["detail"], "reason": "gguf_distribution", "original_level": "warning"}
             n_base += 1
         elif f["kind"] == "file_only_in_deriv" and f["level"] == "warning":
             k = f["path"]
             e = ents.get(k)
-            ok = (fb.get(k, {}).get("category") == "gguf" and k in weight_ok and e is not None
+            ok = (lower and fb.get(k, {}).get("category") == "gguf" and k in weight_ok and e is not None
                   and (e.get("structure") or {}).get("readable") is True
                   and worst.get(k, 9) > order["warning"] and _gguf_compare_accounted(e))
             if ok:
@@ -3499,7 +3991,7 @@ def gguf_distribution_presence(findings: list, fa: dict, fb: dict, gguf: list, p
     tcompared: dict = {}
     default_compared: set = set()               # GGUF と比べた原盤の既定のテンプレートの出所
     for e in gguf:
-        if not _gguf_metadata_compared(e):
+        if e.get("mode") != "hf_dir_vs_gguf":
             continue
         for name, rec in ((e.get("comparison") or {}).get("chat_template") or {}).items():
             if rec.get("hf_source") and ((rec.get("diff") or {}).get("present") or {}).get("deriv"):
@@ -3509,11 +4001,12 @@ def gguf_distribution_presence(findings: list, fa: dict, fb: dict, gguf: list, p
     tmpl = tmpl or {}
 
     def _shadowing(src):
-        """src が原盤の中で優先順により使われない既定のテンプレートなら、それを隠す (GGUF と比べた) 出所。"""
-        if src not in _DEFAULT_TEMPLATE_SOURCES:
+        """src が原盤の中で優先順により使われない既定のテンプレートなら、それを隠す (GGUF と比べた、同じフォルダの) 出所。"""
+        d, sep, name = src.rpartition("/")
+        if name not in _DEFAULT_TEMPLATE_SOURCES:
             return None
-        rank = _DEFAULT_TEMPLATE_SOURCES.index(src)
-        for eff in reversed(_DEFAULT_TEMPLATE_SOURCES[rank + 1:]):
+        rank = _DEFAULT_TEMPLATE_SOURCES.index(name)
+        for eff in (d + sep + x for x in reversed(_DEFAULT_TEMPLATE_SOURCES[rank + 1:])):
             if (tmpl.get(eff) or {}).get("present", {}).get("base"):
                 return eff if eff in default_compared else None
         return None
@@ -3543,8 +4036,12 @@ def gguf_distribution_presence(findings: list, fa: dict, fb: dict, gguf: list, p
         kept_tmpl.append(f["path"])
     _warn(findings, "notice", "gguf_weights_not_compared_to_base", "*.gguf",
           {"n_gguf": len(ents), "n_metadata_compared": len(compared),
-           "note": GGUF_WEIGHTS_NOT_COMPARED_NOTE})
-    return {"applied": True, "n_gguf_metadata_compared": len(compared),
+           # 比べなかったメタデータがあるときだけ、理由と一覧を足す
+           **({} if len(parts) == len(GGUF_METADATA_PARTS) else
+              {"reason": "metadata_partly_compared", "not_compared": [p for p in GGUF_METADATA_PARTS if p not in parts]}),
+           "note": gguf_weights_note(parts)})
+    return {"applied": lower, **({} if lower else {"reason": "vocabulary_not_compared"}),
+            "n_gguf_metadata_compared": len(compared),
             "metadata_compared": compared[:MAX_LISTED],
             "n_file_only_in_base_lowered": n_base, "n_file_only_in_deriv_lowered": n_deriv,
             "file_only_in_deriv_kept": kept_deriv[:MAX_LISTED], "n_file_only_in_deriv_kept": len(kept_deriv),
@@ -3552,6 +4049,15 @@ def gguf_distribution_presence(findings: list, fa: dict, fb: dict, gguf: list, p
             # 優先順で隠れた原盤のテンプレート (該当があるときだけ。ほかの入力のレポートのバイトは変えない)
             **({"n_chat_template_shadowed_lowered": n_shadow, "chat_template_shadowed_kept": kept_shadow[:MAX_LISTED]}
                if n_shadow or kept_shadow else {})}
+
+
+def mark_undetermined_gguf(findings: list) -> None:
+    """派生にだけある GGUF のうち構造を判定できなかったものの ``file_only_in_deriv`` (warning) の detail に、``reason:
+    "gguf_structure_undetermined"`` を足す (解説の文を GGUF に合うものにするため)。重さは変えない。"""
+    und = {f["path"] for f in findings if f["kind"] == "gguf_structure_undetermined"}
+    for f in findings:
+        if f["kind"] == "file_only_in_deriv" and f["level"] == "warning" and f["path"] in und:
+            f["detail"] = {**f["detail"], "reason": "gguf_structure_undetermined"}
 
 
 def template_location_presence(findings: list, tmpl: dict, eff: dict, ta: dict, tb: dict) -> int:
@@ -3666,10 +4172,212 @@ def redundant_tokenizer_presence(findings: list, fa: dict, fb: dict, tok: dict, 
     return n
 
 
+# --------------------------------------------------------------------------- 配布物の素性
+
+MAX_BASE_GGUF_HEADERS = 4          # 原盤のフォルダの GGUF のうち、素性のためにヘッダを読む本数 (1 本に 1 秒ほどかかることがある)
+
+
+def safe_profile(make) -> dict:
+    """素性を作る (make を呼ぶ)。素性は観察なので、作れなくても検査は止めず、理由 (例外の型) だけを ``error`` に残す。レポートに
+    書ける値だけでできているかもここで確かめる。"""
+    try:
+        p = make()
+        determinism.dumps(p)
+        return p
+    except Exception as e:                      # 配布物の中身から作るので、想定しない値がありうる
+        return {"note": prof.NOTE, "error": type(e).__name__}
+
+
+def _gguf_with_entry(files: dict) -> list:
+    """素性でヘッダを読む原盤の GGUF (大きい順に ``MAX_BASE_GGUF_HEADERS`` 本)。"""
+    ks = sorted((k for k, v in files.items() if v["category"] == "gguf"), key=lambda k: (-files[k]["size"], k))
+    return ks[:MAX_BASE_GGUF_HEADERS]
+
+
+def _gguf_entries(root: str, files: dict, lays: dict | None = None) -> list:
+    """原盤の GGUF の素性の行。大きい順に ``MAX_BASE_GGUF_HEADERS`` 本のヘッダを読む (フル精度の版があれば大きい方に
+    入る)。読めないものは飛ばす。lays ({相対パス: 比較で読んだ ``read_layout`` の結果か None}) にあるものは読み直さない。"""
+    out = []
+    for k in sorted(_gguf_with_entry(files)):
+        p = os.path.join(root, k)
+        if os.path.exists(p) and not os.path.isfile(p):     # 単独で渡された名前つきパイプなど (開かない)
+            continue
+        try:
+            lay = lays[k] if lays and k in lays else gguf_layout.read_layout(p)
+        except (gguf_layout.GGUFLayoutError, OSError):
+            continue
+        if lay is not None:
+            out.append(_gguf_entry(k, lay))
+    return out
+
+
+def _gguf_entry(path: str, lay: dict) -> dict:
+    return prof.gguf_entry(path, lay, gguf_role(lay)["role"])
+
+
+def _profile_side(root: str, files: dict, tally: dict, gguf: list, templates) -> dict:
+    """片側の素性 (``results.profile``)。templates: チャットテンプレートの出所 (``_templates_of``)。"""
+    top = any(t == "chat_template.jinja" or t.startswith("tokenizer_config.json#chat_template") for t in templates)
+    return prof.side(files, tally, gguf, lambda rel: _read_json(os.path.join(root, rel))[0], top,
+                     prof.card(os.path.join(root, "README.md")) if "README.md" in files else None)
+
+
+def _listed_files(root: str, special: list | None = None) -> dict:
+    """フォルダのファイルの大きさと区分。区分は ``inventory`` と同じで、ハッシュは取らない (名前つきパイプなど、普通のファイルで
+    ないものは数えず、special に足す。除外したフォルダの中のものも)。"""
+    out = {}
+    for rel in _walk(root, excluded=None if special is None else [], special=special):
+        p, cat = os.path.join(root, rel), classify(rel)
+        size = os.stat(p).st_size
+        if cat in GGUF_BY_MAGIC_CATEGORIES and size >= 24 and _gguf_magic(p):
+            cat = "gguf"
+        out[rel] = {"size": size, "category": cat}
+    return out
+
+
+def gguf_profile(base: str | None, deriv: str, lay: dict | None, base_lay: dict | None = None,
+                 lays: dict | None = None) -> dict:
+    """``run_files_gguf`` の素性。原盤がフォルダなら、フォルダどうしで渡したときと同じファイルを見る (safetensors はヘッダと、
+    テンソルの範囲の外)。lay・base_lay: それぞれの GGUF の ``gguf_layout.read_layout`` の結果 (読めなければ None。
+    base_lay が None なら、ここで読む)。lays: 原盤のフォルダの GGUF の結果 (``_gguf_entries``)。"""
+    def one(path, *lays):
+        root, n = os.path.split(path)
+        files = {n: {"size": os.path.getsize(path), "category": "gguf"}}
+        return prof.side(files, {}, _gguf_entries(root, files, {n: x for x in lays}), lambda rel: None, False)
+    d = one(deriv, lay)
+    if base is None:
+        return prof.build(d, None, set(), set())
+    if not os.path.isdir(base):
+        return prof.build(d, one(base, *([base_lay] if base_lay is not None else [])), set(), set())
+    files, tally = _listed_files(base), {}
+    for k, v in sorted(files.items()):
+        if v["category"] == "weights":
+            stl.inspect(os.path.join(base, k), tally)
+    return prof.build(d, _profile_side(base, files, tally, _gguf_entries(base, files, lays),
+                                       _templates_of(base, files)), set(), set())
+
+
+# --------------------------------------------------------------------------- 原盤と見比べた印 (重さは変えない)
+
+# 原盤側の事情で、GGUF の本数ぶん同じ中身が並ぶ notice。detail のうち GGUF ごとに違う欄
+_BASE_SIDE_NOTICES = {"base_eos_token_sources_differ": ("gguf", "gguf_matches"), "gguf_base_tokenizer_in_subfolder": ()}
+
+
+def merge_base_side_notices(findings: list, gguf_paths: list) -> None:
+    """原盤側の事情の notice (``_BASE_SIDE_NOTICES``) を 1 件にまとめる (その場で書き換える)。
+
+    まとめるのは、GGUF ごとに違う欄を除いた detail が同じものだけ。path は ``*.gguf:<欄>`` になり、detail の ``gguf_files``
+    に GGUF のパスと、GGUF ごとに違う欄を並べる (先頭 ``MAX_LISTED`` 件。``n_gguf`` は全部の数、``n_gguf_omitted`` は並べなかった
+    数)。1 つしか無ければ変えない。"""
+    groups: dict = {}
+    for f in findings:
+        if f["kind"] not in _BASE_SIDE_NOTICES or f["level"] != "notice":
+            continue
+        p = next((g for g in gguf_paths if f["path"].startswith(g + ":")), None)
+        if p is None:
+            continue
+        own = _BASE_SIDE_NOTICES[f["kind"]]
+        same = {k: v for k, v in f["detail"].items() if k not in own}
+        groups.setdefault((f["kind"], f["path"][len(p):], _canon(same)), []).append(
+            (f, same, {"path": p, **{k: f["detail"].get(k) for k in own}}))
+    drop = set()
+    for (_kind, sub, _c), ms in groups.items():
+        if len(ms) < 2:
+            continue
+        first = ms[0][0]
+        first["path"] = "*.gguf" + sub
+        first["detail"] = {**ms[0][1], "n_gguf": len(ms), "gguf_files": [m[2] for m in ms][:MAX_LISTED],
+                           "n_gguf_omitted": max(0, len(ms) - MAX_LISTED)}
+        drop.update(id(m[0]) for m in ms[1:])
+    findings[:] = [f for f in findings if id(f) not in drop]
+
+
+def mark_moved_files(findings: list, fa: dict, fb: dict) -> None:
+    """片側にだけあるファイルのうち、ファイル名と sha256 が同じものが、もう片側だけの別のフォルダにあるもの (フォルダの名前が違うだけ) を
+    1 対 1 に組にし、両方の所見の detail に相手のパス ``same_content_at`` を足す。重さと件数は変えない。"""
+    fs = {(f["kind"], f["path"]): f for f in findings if f["kind"] in ("file_only_in_base", "file_only_in_deriv")}
+
+    def by_content(kind, files):
+        out: dict = {}
+        for k, p in sorted(fs):
+            sha = files[p].get("sha256") if k == kind else None
+            if sha:
+                out.setdefault((p.rsplit("/", 1)[-1], sha), []).append(p)
+        return out
+    b = by_content("file_only_in_base", fa)
+    for key, ds in by_content("file_only_in_deriv", fb).items():
+        for pb, pd in zip(b.get(key, ()), ds):
+            for k, p, other in (("file_only_in_base", pb, pd), ("file_only_in_deriv", pd, pb)):
+                f = fs[(k, p)]
+                f["detail"] = {**f["detail"], "same_content_at": other}
+
+
+_CODE_EXT = (".py", ".pyc", ".pyd", ".so")      # 同梱のコードとして Python が読み込みうるもの
+
+
+def _same_remote_code(path_key: str, A: dict, B: dict, fa: dict, fb: dict) -> bool:
+    """remote code のキーの値が原盤の同じファイルでも同じで、派生の同梱のコード (``_CODE_EXT``) がどれも原盤と同じか。コードを指す
+    キーなら、指す .py がすべて手元にあることも要る。同梱のコードは、どのキーでもフォルダ全体を見る (``trust_remote_code`` はコードを
+    指さないが、同梱のコードを動かす許可なので)。
+    別のリポジトリのコードを指すもの (``リポジトリ--モジュール.クラス``) は、中身を見ていないので False。"""
+    k, _, key = path_key.partition(":")
+    if k not in fa:
+        return False
+    # 指す .py が読み込むほかの同梱のコードも含める (読み込みの関係は追わない)。ハッシュの無いものは同じと言わない
+    if any(p.lower().endswith(_CODE_EXT) and (v.get("sha256") is None or (fa.get(p) or {}).get("sha256") != v["sha256"])
+           for p, v in fb.items()):
+        return False
+    va, vb = (_flatten(j).get(key) if isinstance(j, dict) else None
+              for j in (_read_json(os.path.join(x["root"], k))[0] for x in (A, B)))
+    if vb is None or va != vb:
+        return False
+    parts = key.split(".")
+    if "auto_map" not in parts and not ("custom_pipelines" in parts and parts[-1] == "impl"):
+        return True                         # コードを指さないキー (trust_remote_code)
+    for v in vb if isinstance(vb, list) else [vb]:
+        if v is None:                       # 遅い方・速い方の片方が無い tokenizer の組
+            continue
+        if not isinstance(v, str) or "." not in v or "--" in v:
+            return False
+        rel = "/".join(filter(None, [os.path.dirname(k), v.rsplit(".", 1)[0].replace(".", "/") + ".py"]))
+        ha = (fa.get(rel) or {}).get("sha256")
+        if ha is None or ha != (fb.get(rel) or {}).get("sha256"):
+            return False
+    return True
+
+
+def mark_identical_in_base(findings: list, A: dict, B: dict, fa: dict, fb: dict) -> None:
+    """danger・warning の所見のうち、原盤にも同じものがあるものの detail に ``identical_in_base: true`` を足す (重さは変えない)。
+
+    - 所見のパスが派生のファイルそのもので、原盤の同じパスのファイルと sha256 が同じもの (ハッシュを取っていない重みは対象外)。
+    - ``config_remote_code_present``: キーの値と、同梱のコードが原盤と同じもの (``_same_remote_code``)。違うか、確かめられ
+      なければ ``false``。
+
+    ほかの所見には何も足さない (原盤に無いか、原盤と同じかを確かめていない)。"""
+    for f in findings:
+        if f["level"] not in ("danger", "warning"):
+            continue
+        if f["kind"] == "config_remote_code_present":
+            try:
+                same = _same_remote_code(f["path"], A, B, fa, fb)
+            except RecursionError:              # 入れ子が深すぎる値は比べられない
+                same = False
+            f["detail"] = {**f["detail"], "identical_in_base": same}
+        elif fb.get(f["path"], {}).get("sha256") and \
+                (fa.get(f["path"]) or {}).get("sha256") == fb[f["path"]]["sha256"]:
+            f["detail"] = {**f["detail"], "identical_in_base": True}
+
+
 # --------------------------------------------------------------------------- main
 
 def _warn(lst, level, kind, path, detail):
     lst.append({"level": level, "kind": kind, "path": path, "detail": detail})
+
+
+def _special_findings(findings: list, special: list, side: str) -> None:
+    for s in special:
+        _warn(findings, "warning" if side == "deriv" else "notice", "special_file_present", f"{side}:{s['path']}",
+              {"kind": s["kind"], "opened": False})
 
 
 def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = DEFAULT_MANIFEST,
@@ -3686,10 +4394,13 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
     external: picklescan / ModelScan が入っていれば使う。max_pickle_bytes: pickle の走査で読む上限 (None なら
     ``limits.DEFAULT_MAX_PICKLE_BYTES``)。
     """
+    _DEPTHS.clear()
+    _PROBLEMS.clear()
+    _SHAPES.clear()
     if max_pickle_bytes is None:
         max_pickle_bytes = limits.DEFAULT_MAX_PICKLE_BYTES
     no_base = base_dir is None
-    A = ({"root": None, "files": {}, "symlinks": [], "excluded": [], "manifest": None} if no_base
+    A = ({"root": None, "files": {}, "symlinks": [], "excluded": [], "special": [], "manifest": None} if no_base
          else inventory(base_dir, manifest_name, hash_weights))
     B = inventory(deriv_dir, manifest_name, hash_weights)
     fa = {k: v for k, v in A["files"].items() if v["origin"] != "local"}
@@ -3744,6 +4455,9 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
             _warn(findings, "warning" if side == "deriv" else "notice", "symlink_present",
                   f"{side}:{ln['path']}", {"kind": ln["kind"], "target_exists": ln["target_exists"],
                                           "followed": False})
+    # 普通のファイルでないもの (名前つきパイプ・ソケット・デバイス) は開かない (中身は比較・走査していない)
+    _special_findings(findings, B["special"], "deriv")
+    _special_findings(findings, A["special"], "base")
     # 除外したディレクトリ / ファイル (__pycache__、.cache、.git、@eaDir、.tmp-* ほか): 件数と名前を
     # presence.excluded に出し、中にコードやシリアライズ形式があれば warning (派生側。原盤側は notice)
     for side, inv in (("base", A), ("deriv", B)):
@@ -3801,22 +4515,8 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
         if not ent["identical"] and k in fa and k in fb:
             pa, pb = os.path.join(A["root"], k), os.path.join(B["root"], k)
             name = k.rsplit("/", 1)[-1]
-            if name == "tokenizer.json":
-                ent["diff"] = tokenizer_json_diff(pa, pb)
-            elif name == "tokenizer_config.json":
-                ja, _ = _read_json(pa)
-                jb, _ = _read_json(pb)
-                ent["diff"] = tokenizer_config_diff(ja, jb)
-            elif name in ("special_tokens_map.json", "added_tokens.json"):
-                ja, _ = _read_json(pa)
-                jb, _ = _read_json(pb)
-                ent["diff"] = {"keys": _redact_entries(key_diff(ja, jb))}
-                ent["diff"]["n_differences"] = len(ent["diff"]["keys"])
-            elif name == "vocab.json":
-                ja, _ = _read_json(pa)
-                jb, _ = _read_json(pb)
-                ent["diff"] = {"vocab": vocab_diff(ja or {}, jb or {})}
-                ent["diff"]["n_differences"] = _vdiff_count(ent["diff"]["vocab"])
+            if name in _TOKENIZER_JSON_DIFFS:
+                ent["diff"] = _json_file_diff(_TOKENIZER_JSON_DIFFS[name], pa, pb)
             elif name == "merges.txt":
                 la = open(pa, encoding="utf-8", errors="replace").read().splitlines()
                 lb = open(pb, encoding="utf-8", errors="replace").read().splitlines()
@@ -3832,7 +4532,7 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
             d = ent.get("diff", {})
             # tokenizer_config.json の差分のうち、トークンに関わらないもの (is_local など) は notice
             lvl = "warning"
-            if k.endswith("tokenizer_config.json"):
+            if k.endswith("tokenizer_config.json") and "parse_error" not in d:
                 tw = [e for e in d.get("keys", []) if e.get("warn")]
                 atd = d.get("added_tokens_decoder")
                 if not tw and not (atd and _adiff_count(atd)):
@@ -3880,7 +4580,9 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
         jb, eb = _read_json(os.path.join(B["root"], k)) if k in fb else (None, None)
         if ea or eb:
             ent["parse_error"] = {"base": ea, "deriv": eb}
-        kd = key_diff(ja if isinstance(ja, dict) else {}, jb if isinstance(jb, dict) else {})
+        # 最上位がオブジェクトでないもの (無いファイルは除く) は、値の全体を 1 つのキー <value> として比べる
+        kd = key_diff(*(_wrap(j) if k in fs and _not_an_object(j, e) else j if isinstance(j, dict) else {}
+                        for j, e, fs in ((ja, ea, fa), (jb, eb, fb))))
         for e in kd:
             kind = classify_config_key(e["key"], k)
             if kind:
@@ -3912,7 +4614,7 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
         if harm:
             _warn(findings, "notice", "config_changed", k, {"n_differences": len(harm),
                                                             "keys": harm[:MAX_LISTED]})
-        elif not kd and k in fa:
+        elif not kd and k in fa and not (ea or eb):      # 読めない側があれば、書式だけの違いかは分からない
             _warn(findings, "notice", "config_format_only", k, {})
     # remote code: 派生のどの設定にでも auto_map があれば (原盤と同じでも) 列挙する
     remote = []
@@ -3930,6 +4632,11 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
                    for f in findings):
             _warn(findings, "warning", "config_remote_code_present", f"{r['path']}:{r['key']}", {})
     automap_files = _auto_map_files(B["root"], fb)
+    # 入れ子が深すぎて全部は調べられない JSON (設定・tokenizer などの JSON を読み終えた後に)
+    seen_sha: dict = {}
+    _json_findings(findings, B["root"], B["files"], seen=seen_sha)
+    if not no_base:
+        _json_findings(findings, A["root"], A["files"], "base:", seen_sha)
 
     # ---- コードと pickle (取得記録に無い手元のファイルも走査する)
     ball = B["files"]
@@ -4086,9 +4793,13 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
         if cut:
             ext_skip[k] = cut
     gguf = []
+    gprof: list = []                            # 素性に使う GGUF のヘッダの値
+    gprof_error: list = []                      # それを取り出せなかったときの例外 (素性だけを「作れなかった」にする)
     gtempl = {}
     groles: dict = {}
     splits = []
+    blays: dict = {}                            # 原盤の同名の GGUF {相対パス: read_layout の結果か None (形式に合わない)}
+    bread: set = set()                          # 同名の相手として読んだ (読もうとした) 原盤の GGUF
     for k in sorted(fb):
         if fb[k]["category"] != "gguf":
             continue
@@ -4098,6 +4809,11 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
         ent["structure"] = st
         _structure_findings(findings, st, k)
         dtempl = (lay or {}).get("templates") or {}
+        if lay is not None:
+            try:
+                gprof.append(_gguf_entry(k, lay))
+            except Exception as e:
+                gprof_error.append(e)
         if dtempl:
             # フォルダの中の GGUF どうしの食い違い: 言語モデルの本体でない GGUF (mmproj・adapter・imatrix・clip。
             # tokenizer を持たないので原盤とも比べない) は比較の対象に入れない。目印と原盤との比較は全部の GGUF に行う
@@ -4115,6 +4831,7 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
             ent["templates"] = {t: template_only(v) for t, v in sorted(dtempl.items())}
             for t, rec in ent["templates"].items():
                 findings.extend(tmk.findings(rec["markers"], f"{k}:{t}"))
+            _kv_finding(findings, lay, k)
             gguf.append(ent)
             continue
         if no_base:
@@ -4122,13 +4839,28 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
             ent["templates"] = {t: template_only(v) for t, v in sorted(dtempl.items())}
             for t, rec in ent["templates"].items():
                 findings.extend(tmk.findings(rec["markers"], f"{k}:{t}"))
+            _kv_finding(findings, lay, k)
             gguf.append(ent)
             continue
+        berr = None                             # 原盤の同名の GGUF を読めなかった例外 (派生側の例外と分けて伝える)
         try:
+            if k in fa:
+                try:
+                    ma_ = gguf_metadata(os.path.join(A["root"], k), with_layout=True)
+                    blays[k] = ma_["layout"]
+                    if blays[k] is not None:    # None なら、テンソルの情報が形式に合わない理由を _base_gguf_findings が伝える
+                        bread.add(k)
+                except ImportError:
+                    raise
+                except Exception as e:
+                    berr = e
+                    bread.add(k)
+                    _warn(findings, "warning", "gguf_unreadable", f"base:{k}", _unreadable_detail(e))
             mb_ = gguf_metadata(os.path.join(B["root"], k))
             ent["deriv"] = _gguf_describe(mb_)
-            if k in fa:
-                ma_ = gguf_metadata(os.path.join(A["root"], k))
+            if berr is not None:
+                ent["mode"], ent["error"], fnd = "unreadable", type(berr).__name__, []
+            elif k in fa:
                 ent["mode"] = "gguf_vs_gguf"
                 ent["comparison"], fnd = gguf_metadata_diff(ma_, mb_)
             elif any(fa[x]["category"] == "tokenizer" for x in fa):
@@ -4141,6 +4873,9 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
                 ent["templates"] = {t: template_only(v) for t, v in sorted(dtempl.items())}
                 for t, rec in ent["templates"].items():
                     fnd.extend(tmk.findings(rec["markers"], t))
+                if not _gguf_without_tokenizer(mb_) and not any(v["category"] == "gguf" for v in fa.values()):
+                    _warn(fnd, "warning", "gguf_tokens_not_compared_to_base", "tokenizer.ggml.tokens",
+                          _tokens_not_compared_detail(A["root"], None, [], None))
             for f in fnd:
                 f["path"] = f"{k}:{f['path']}" if f["path"] != k else k
                 findings.append(f)
@@ -4148,6 +4883,7 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
             # gguf パッケージが無い: tokenizer とメタデータの比較はしない (notice)。chat template は自前の
             # ヘッダの読み取りで比べる (同名の GGUF が原盤にあれば差分と増えた目印、無ければ全文の目印)
             ent["mode"] = "not_inspected"
+            _kv_finding(findings, lay, k)
             _warn(findings, "notice", "gguf_not_inspected", k,
                   {"reason": "gguf package missing",
                    "done_without_gguf": ["structure", "chat_template"]})
@@ -4169,6 +4905,8 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
             ent["error"] = type(e).__name__
             _warn(findings, "warning", "gguf_unreadable", k, _unreadable_detail(e))
         gguf.append(ent)
+    if not no_base:
+        _base_gguf_findings(findings, A["root"], A["files"], bread, blays)
     for f in split_set_findings(splits):
         findings.append(f)
     # フォルダ内の GGUF どうしで chat template が食い違う (同じキーで正規化後のハッシュが 2 種類以上)。役割 (本体・MTP 用・
@@ -4249,6 +4987,7 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
     # 同じ所見があっても下げない: 派生のファイルそのものが公式の読み手に拒否される / 余分なバイトを運ぶため)。
     # 原盤側の所見は notice (``base:`` を付ける。シンボリックリンクなどと同じ流儀)、元の重さは detail に残す
     sst: dict = {}
+    tally: dict = {"deriv": {}, "base": {}}     # テンソルの名前と dtype の集計 (素性に使う)
     for side, inv in (("deriv", B), ("base", A)):
         if inv["root"] is None:
             continue
@@ -4257,7 +4996,7 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
             p = os.path.join(inv["root"], k)
             if not _is_safetensors_like(p, inv["files"][k]["category"]):
                 continue
-            st_ = stl.inspect(p)
+            st_ = stl.inspect(p, tally[side])
             ents.append({"path": k, "structure": st_, "findings": st_structure_findings(st_, k)})
         sst[side] = ents
     if sst.get("deriv") or sst.get("base"):
@@ -4279,6 +5018,23 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
     # ---- GGUF の配布を HF 形式の原盤と比べたときのファイルの有無 (2026-11-29)
     gdist = None if no_base else gguf_distribution_presence(findings, fa, fb, gguf, pick, weight_ok,
                                                                      tmpl)
+    mark_undetermined_gguf(findings)
+    if not no_base:
+        merge_base_side_notices(findings, [e["path"] for e in gguf])
+        mark_moved_files(findings, fa, fb)
+        mark_identical_in_base(findings, A, B, fa, fb)
+
+    # ---- 未知の拡張子の大きなファイル: 「読まなかったもの」に載せる。原盤なしでは、フォルダの重みが丸ごと検査の外にある
+    # ことに気づけるよう notice も 1 件出す (原盤ありでは file_only_in_deriv・file_differs が出る)
+    unk = unknown_format_files(B["root"], ball, findings, kbi_pickle_paths)
+    if no_base and unk:
+        _warn(findings, "notice", "unknown_format_files_not_inspected", "*", _unknown_format_detail(unk))
+
+    # ---- 取得が終わっていないことを示す名前のファイル (両側をまとめて 1 件。重さは notice)
+    inc = incomplete_downloads(B["root"], B["files"]) + (
+        [] if no_base else [f"base:{p}" for p in incomplete_downloads(A["root"], A["files"])])
+    if inc:
+        _warn(findings, "notice", "download_incomplete_suspected", "*", _incomplete_detail(inc))
 
     # ---- 情報 (README / LICENSE / 評価結果など)
     info = {"only_in_deriv": [k for k in only_b if fb[k]["category"] == "info"],
@@ -4321,9 +5077,12 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
         results["gguf_distribution"] = gdist
     ext_rel = None
     if any((ext.get(t) or {}).get("status") in ("not_installed", "disabled") for t in ("picklescan", "modelscan")):
-        ext_rel = _ext_relevant(ext_targets, kbi_pickle_paths, findings)
+        ext_rel = bool(unk) or _ext_relevant(ext_targets, kbi_pickle_paths, findings)
     results["coverage_gaps"] = coverage_gaps(findings, {k: v["size"] for k, v in B["files"].items()}, results,
-                                             no_base, ext_relevant=ext_rel)
+                                             no_base, ext_relevant=ext_rel,
+                                             extra=[("format_not_inspected", u["path"], "unknown_extension",
+                                                     f"unknown extension, contents not inspected (first bytes: "
+                                                     f"{u['detected_format']})") for u in unk])
     # 所見に実際に出た理由コードだけの「意味・よくある無害な理由・影響・確かめ方」(英語。finding_guide。2026-11-29)
     results["finding_guide"] = fgd.report_guide(findings, "en")
     if no_base:
@@ -4336,6 +5095,16 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
               "n_only_in_base": sum(1 for k in only_a if fa[k]["category"] in wcat),
               "n_only_in_deriv": sum(1 for k in only_b if fb[k]["category"] in wcat)}
     results["claim_limits"] = claim_limits(no_base, wf)
+    # 配布物の素性 (観察。所見の件数・重さ・区分には効かない)
+    def make_profile():
+        if gprof_error:
+            raise gprof_error[0]
+        return prof.build(
+            _profile_side(B["root"], ball, tally["deriv"], gprof, tb),
+            None if no_base else _profile_side(A["root"], A["files"], tally["base"],
+                                               _gguf_entries(A["root"], A["files"], blays), ta),
+            tally["deriv"].get("names") or set(), tally["base"].get("names") or set())
+    results["profile"] = safe_profile(make_profile)
 
     def desc(inv, files):
         return {"root": inv["root"], "n_files": len(files),
@@ -4386,10 +5155,18 @@ def run_files(base_dir: str | None, deriv_dir: str, manifest_name: str | None = 
     if st_report is not None:
         notes.append(SAFETENSORS_STRUCTURE_NOTE)
     if gdist is not None:
-        notes.append("GGUF distribution compared with an HF-format base: files present on only one side are notice "
-                     "(reason gguf_distribution) because the GGUF files carry the config, vocabulary and chat template "
-                     "(compared as GGUF metadata), and so is a base chat template absent from the derivative folder when it was "
-                     "compared with a GGUF chat template; " + GGUF_WEIGHTS_NOT_COMPARED_NOTE)
+        parts = _gguf_compared_parts(gguf)
+        if gdist["applied"]:
+            names = [n for n, p in (("config", "config values"), ("vocabulary", "vocabulary"),
+                                    ("chat template", "chat template")) if p in parts]
+            carried = " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
+            notes.append("GGUF distribution compared with an HF-format base: files present on only one side are notice "
+                         f"(reason gguf_distribution) because the GGUF files carry the {carried} "
+                         "(compared as GGUF metadata), and so is a base chat template absent from the derivative folder "
+                         "when it was compared with a GGUF chat template; " + gguf_weights_note(parts))
+        else:
+            notes.append("GGUF distribution compared with an HF-format base: the vocabulary was not compared with the base, "
+                         "so files present on only one side keep their level; " + gguf_weights_note(parts))
     # 当てはまるときだけ (ほかの入力のレポートのバイトは変えない。2026-12-03)
     if n_tmpl_loc:
         notes.append("a chat template present in only one location is notice (reason effective_template_unchanged) when "

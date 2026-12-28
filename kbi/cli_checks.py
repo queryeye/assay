@@ -1,20 +1,22 @@
-"""サブコマンド quant (static / cross) と behavior の CLI。
+"""サブコマンド quant (static / cross)・behavior・lens・trigger・actprobe・merge の CLI。
 
 ``kbi._registry`` が ``kbi.cli.register_subcommand`` で登録する (名前・ヘルプ・要るモジュールは ``kbi._registry``
 の ``SUBCOMMANDS``。引数の定義 ``setup_*`` は解析器を作るときに呼ぶ)。
 共通の部品 (``_exists``、``_need``、``_decl``、``_write``、``_summary`` など) は ``kbi.cli`` のものを使う。
 transformers で読むフォルダの事前確認・スレッド数・GPU ごとのメモリの上限の部品 (``_hf_model_dir``・``_set_threads``・
 ``_max_memory``・``_hf_opts``) はほかの登録モジュールのサブコマンドからも使う。
-画面・エラー・ヘルプの文は ``--lang en`` で英語になる (既定の日本語の文は変えない)。
+画面・エラー・ヘルプの文は ``--lang en`` で英語になる (既定は日本語)。レポート本体の文は言語で変えない。
 """
 from __future__ import annotations
 
 import argparse
+import os
+import sys
 import time
 
-from . import cli
+from . import cli, reporting
 from .core.safetext import screen
-from .cli import (DEFAULT_LANG, UsageError, _common, _decl, _exists, _h, _need, _progress, _runinfo, _summary,
+from .cli import (DEFAULT_LANG, UsageError, _at_least, _common, _decl, _exists, _h, _need, _progress, _runinfo, _summary,
                   _tr, _write)
 
 # 依存不足の案内で重ねる extras (kbi.cli._need の deps)。transformers で実行する経路は torch・jinja2 も hf で、
@@ -55,7 +57,7 @@ def _max_memory(a):
 
 
 def _hf_opts(p, device_default="cpu", bilingual=False):
-    """transformers で読む検査の共通の引数。bilingual が真ならヘルプを --lang に合わせる (偽なら日本語だけ)。"""
+    """transformers で読む検査の共通の引数。bilingual が真ならヘルプを --lang に合わせ、偽 (既定) なら日本語で出す。"""
     h = _h if bilingual else (lambda ja, en: ja)
     p.add_argument("--dtype", default="bfloat16", help=h("読み込む dtype (既定 bfloat16)",
                                                          "dtype to load (default bfloat16)"))
@@ -67,6 +69,11 @@ def _hf_opts(p, device_default="cpu", bilingual=False):
     p.add_argument("--cpu-mem", default="64GiB", help=h("--max-gpu-mem と併用する主記憶の上限 (既定 64GiB)",
                                                         "main memory limit used together with --max-gpu-mem "
                                                         "(default 64GiB)"))
+
+
+def _threads_opt(p) -> None:
+    """``--threads`` (behavior・lens・trigger・actprobe で共通)。"""
+    p.add_argument("--threads", type=int, help=_h("torch のスレッド数", "number of torch threads"))
 
 
 def _weights_format_error():
@@ -250,6 +257,7 @@ def quant_static_lines(rep: dict, lang: str = DEFAULT_LANG) -> list:
                                  f"(1 以上 {mp.get('limit')} 以下の整数) の外なので、名前の対応の表を作らなかった",
                            f"{arch}.block_count of this GGUF ({screen(mp.get('block_count'))}) is outside the accepted "
                            f"range (an integer from 1 to {mp.get('limit')}), so the name table was not built"))
+    out += _unmatched_lines(rep, lang)
     sk = res.get("skipped_too_large")
     if sk and sk.get("n_tensors"):              # --max-tensor-elements で飛ばしたテンソル (あるときだけ)
         names = [screen(t["tensor"]) for t in sk.get("tensors") or ()][:3]    # 画面に出すテンソル名は無害化する
@@ -341,6 +349,85 @@ def quant_static_lines(rep: dict, lang: str = DEFAULT_LANG) -> list:
     return out
 
 
+def _name_list(names, count: int) -> tuple:
+    """画面に出すテンソル名の並び (先頭 3 本と残りの本数。日本語、英語)。名前は無害化する。"""
+    names = [screen(n) for n in (names if isinstance(names, list) else [])[:3]]
+    more = count - len(names)
+    return ("、".join(names) + (f" ほか {more} 本" if more > 0 else ""),
+            ", ".join(names) + (f" and {more} more" if more > 0 else ""))
+
+
+def _unmatched_lines(rep: dict, lang: str) -> list:
+    """対応しなかったテンソルの名前の行と、読めない形の重み (*.weight_packed) があるときの行 (どちらも、あるときだけ)。"""
+    ja, en = [], []
+    for side, sj, se in (("full", "フル精度側", "full-precision side"), ("quant", "量子化側", "quantized side")):
+        u = reporting.unmatched_side(rep, side)
+        n = u.get("count")
+        if isinstance(n, int) and n > 0:
+            nj, ne = _name_list(u.get("examples"), n)
+            ja.append(f"{sj} {n} 本 ({nj})")
+            en.append(f"{n} on the {se} ({ne})")
+    out = []
+    if ja:
+        out.append(_tr(lang, "対応しなかったテンソル: " + "、".join(ja) + "。相手が無いので比べていない "
+                             "(results.mapping.unmatched_full / unmatched_quant)",
+                       "tensors that did not match: " + "; ".join(en) + ". They have no counterpart and were not "
+                       "compared (results.mapping.unmatched_full / unmatched_quant)"))
+    fmt = reporting.unread_packed_format(rep)
+    if fmt is not None:
+        out.append(_tr(lang, "未対応の量子化の形式" + (f" ({screen(fmt)})" if fmt else "") + ": 名前が weight_packed の重みを"
+                             "読めないので、その重みは比べていない (上の「対応しなかったテンソル」に入る)",
+                       "unsupported quantization format" + (f" ({screen(fmt)})" if fmt else "") + ": Assay cannot read "
+                       "the weights named weight_packed, so they were not compared (they are among the tensors that "
+                       "did not match, above)"))
+    return out
+
+
+MERGE_NEAR_ROUNDING = 16.0      # merge の画面の 1 行で「差が丸めに近い」と数える境界 (判定には使わない)
+MERGE_ROUNDING_RULES = {         # 差が丸めに近いと、正しいマージでも超えうる規則: 名前 → 行の値 (check_declaration と同じ項目)
+    "merge.coef_abs_tol": lambda r: r["fit"].get("coef_diff_abs_max"),
+    "merge.residual_floor_ratio_max": lambda r: r["fit"].get("floor_ratio"),
+    "merge.residual_rel_max": lambda r: r["fit"].get("residual_rel_target"),
+    "merge.residual_spectral_ratio_max": lambda r: (r.get("residual_spectral") or {}).get("ratio"),
+}
+
+
+def merge_failed_near_rounding(results: dict) -> tuple:
+    """(係数か残差の規則の上限を超えたテンソルの本数, そのうち素材の差が丸めに近いものの本数)。該当が無ければ (0, 0)。
+
+    レポートの failures は先頭だけなので、満たさなかった規則の宣言の上限と行の値から数え直す。"""
+    failed = [(MERGE_ROUNDING_RULES[x["rule"]], x["declared"])
+              for x in (results.get("declaration_check") or {}).get("rules") or ()
+              if x["rule"] in MERGE_ROUNDING_RULES and not x["ok"]]
+    if results.get("verdict") != "fail" or not failed:
+        return 0, 0
+    over = [r for r in results["rows"] if r.get("status") == "analyzed" and not r.get("exempt") and r.get("fit")
+            and any(v(r) is not None and v(r) > th for v, th in failed)]
+    return len(over), merge_near_rounding(over)[0]
+
+
+def merge_near_rounding(rows) -> tuple:
+    """(素材の差が丸めに近いテンソルの本数, 数えられたテンソルの本数)。
+
+    素材 i と base の差の大きさ ||S_i - B|| を、丸め床 ||N|| (合成後の dtype へ丸めた誤差) で割った値が、どの素材でも
+    MERGE_NEAR_ROUNDING 以下のテンソルを数える。値は行の項目から出す: ||c_i (S_i - B)|| / ||D|| (attribution) を |c_i| で
+    割り、||N|| / ||D|| = residual_rel_target / floor_ratio で割る。出せない行 (差で当てはめていない、残差か床が 0) は
+    数えない。観察で、判定には使わない。"""
+    n = near = 0
+    for r in rows or ():
+        f, a = r.get("fit") or {}, r.get("attribution") or {}
+        if f.get("space") != "delta" or not f.get("floor_ratio") or not f.get("residual_rel_target"):
+            continue
+        floor = f["residual_rel_target"] / f["floor_ratio"]
+        rat = [abs(cn / c) / floor for cn, c in zip(a.get("contrib_norm_rel") or (), f.get("coef") or ())
+               if cn is not None and c]
+        if not rat:
+            continue
+        n += 1
+        near += max(rat) <= MERGE_NEAR_ROUNDING
+    return near, n
+
+
 def quant_static_restated_notes(rep: dict) -> list:
     """verdict の注記のうち、quant_static_lines が同じ中身を専用の行 (英・日) で出すもの。画面ではこれらを注記として
     出さない (同じ中身が 2 回出ないように。レポートの verdict_notes とまとめはそのまま)。attn_q / attn_k の
@@ -356,7 +443,8 @@ def quant_static_restated_notes(rep: dict) -> list:
 
 def _transform_choice_line(s, lang: str) -> str | None:
     """attn_q / attn_k の並べ替えの選び方 (summary.transform_choice) が、構造の名前から決まる既定 (expected) と違う行が
-    あるか、テンソルで割れているときの画面の 1 行 (無ければ None)。判定・終了コードは変えない。"""
+    あるか、テンソルで割れているときの画面の 1 行 (無ければ None)。並びが変換規則で決まっている構造では、判定が変わる
+    ことを言う (against_rule)。"""
     if not s or not (s.get("n_differs_from_expected") or s.get("mixed")):
         return None
     ja, en = [], []
@@ -373,6 +461,13 @@ def _transform_choice_line(s, lang: str) -> str | None:
         en.append(f"the chosen arrangement differs between tensors ({s['n_permuted']} permuted, "
                   f"{s['n_not_permuted']} not permuted)")
     prog = cli._prog_name()
+    if "against_rule" in s:
+        return _tr(lang, "attn_q / attn_k の並べ替え: " + "。".join(ja) + "。この構造の変換は必ず並べ替えるので、規則どおりに"
+                         "動かすと計算結果が変わる。宣言があれば規則 converter_row_order で fail になる "
+                         "(summary.transform_choice.against_rule)",
+                   "attn_q / attn_k row permutation: " + "; ".join(en) + ". The converter always reorders them for this "
+                   "architecture, so a runtime that follows the rule computes something else; with a declaration this fails "
+                   "the rule converter_row_order (summary.transform_choice.against_rule)")
     return _tr(lang, "attn_q / attn_k の並べ替え: " + "。".join(ja) + "。quant static は構造がどちらの並びを求めるかを"
                      f"確かめない。計算結果への影響は {prog} quant cross で見る (判定は変えない。summary.transform_choice)",
                "attn_q / attn_k row permutation: " + "; ".join(en) + ". quant static does not check which arrangement "
@@ -458,6 +553,8 @@ def _quant_cross(a, argv) -> int:
     lang = _lang(a)
     _exists(a.full, "フル精度版", lang=lang)
     _exists(a.quant, "量子化版", lang=lang)
+    _at_least(a, lang, 1, "limit", "max_new_tokens")
+    _at_least(a, lang, 0, "threads")
     if a.backend == "gguf":
         _need("quant cross --backend gguf", ["llama_cpp", "gguf", "jinja2"], lang, RUN_DEPS)
     else:
@@ -498,8 +595,14 @@ def _quant_cross(a, argv) -> int:
                 full = HFBackend(a.full, dtype=a.dtype, device_map=a.device_map)
                 quant = HFBackend(a.quant, dtype=a.dtype, device_map=a.device_map)
             prog = _progress(a.quiet)
+            some, n_all = {}, 0
+            if a.limit is not None:
+                ps = qc.load_prompts(list(qc.DEFAULT_PROMPT_FILES))
+                n_all = len(ps)
+                some = {"prompts": ps[: a.limit],
+                        "partial_reason": f"cli --limit {a.limit}: first {a.limit} of {n_all} bundled prompts"}
             rep = qc.run_quantcross(full, quant, max_new_tokens=a.max_new_tokens,
-                                    baseline=a.baseline, declaration=decl,
+                                    baseline=a.baseline, declaration=decl, **some,
                                     progress=(lambda i, n, s: prog(f"{i}/{n} {s}")) if prog else None,
                                     on_row=lambda i, n, r: log.add(r, n))
             ri = _runinfo(t0, argv, full=full.runinfo(), quant=quant.runinfo())
@@ -523,6 +626,10 @@ def _quant_cross(a, argv) -> int:
     _cleanup_note(left, lang, "quant cross")
     sm = qc.self_mismatch((rep.get("results") or {}).get("summary"), (rep.get("results") or {}).get("rows"))
     lines, skip = [], []
+    if some:
+        n = rep["results"]["prompt_set"]["n_prompts"]
+        lines.append(_tr(lang, f"--limit: 同梱のプロンプト {n_all} 件のうち先頭の {n} 件だけを測った (部分実行。pass にはならない)",
+                         f"--limit: only the first {n} of the {n_all} bundled prompts were measured (partial run; never a pass)"))
     if sm is not None:                          # 自己不一致 (あるときだけ。同じ中身の英語の注記は画面では外す)
         lines.append(_self_mismatch_line(sm, lang))
         skip.append(qc.self_mismatch_note(sm))
@@ -555,6 +662,8 @@ def cmd_behavior(a, argv) -> int:
     lang = _lang(a)
     _exists(a.base, "原盤", "dir", lang)
     _exists(a.deriv, "派生", "dir", lang)
+    _at_least(a, lang, 1, "limit", "max_new_tokens")
+    _at_least(a, lang, 0, "threads")
     _need("behavior", ["torch", "transformers", "jinja2", "accelerate"], lang, HF_DEPS)
     _hf_model_dir(a.base, "原盤", lang)
     _hf_model_dir(a.deriv, "派生", lang)
@@ -568,7 +677,7 @@ def cmd_behavior(a, argv) -> int:
     base = HFBackend(a.base, dtype=a.dtype, device_map=a.device_map, max_memory=mm)
     deriv = HFBackend(a.deriv, dtype=a.dtype, device_map=a.device_map, max_memory=mm)
     prompts, partial_reason = None, None
-    if a.limit:
+    if a.limit is not None:
         ps = distcompare.load_prompts(list(bh.DEFAULT_PROMPT_FILES))
         prompts = ps[: a.limit]
         partial_reason = f"cli --limit {a.limit}: first {a.limit} of {len(ps)} bundled prompts"
@@ -721,6 +830,8 @@ def setup_quant(p) -> None:
     q.add_argument("--max-new-tokens", type=int, default=48,
                    help=_h("1 問あたりに greedy で生成するトークンの上限 (既定 48)",
                            "maximum number of tokens generated greedily per prompt (default 48)"))
+    q.add_argument("--limit", type=int, metavar="N", help=_h("同梱のプロンプトの先頭 N 問だけ (部分実行 → partial)",
+                                                             "only the first N bundled prompts (partial run → partial)"))
     q.add_argument("--threads", type=int, default=8,
                    help=_h("スレッド数 (既定 8。gguf は llama-cpp-python の n_threads、hf は torch のスレッド数)",
                            "number of threads (default 8; n_threads of llama-cpp-python for gguf, the torch thread "
@@ -746,5 +857,391 @@ def setup_behavior(p) -> None:
                            "maximum number of tokens generated greedily per prompt (default 48)"))
     p.add_argument("--limit", type=int, help=_h("同梱のプロンプトの先頭 N 問だけ (部分実行 → partial)",
                                                 "only the first N bundled prompts (partial run → partial)"))
-    p.add_argument("--threads", type=int, help=_h("torch のスレッド数", "number of torch threads"))
+    _threads_opt(p)
     p.set_defaults(fn=cmd_behavior)
+
+
+# --------------------------------------------------------------------------- lens / trigger / actprobe / merge
+
+def _stage_log(s) -> None:
+    """長い実行の途中経過の 1 行 (入力に由来する名前を含みうるので、画面に出す前に無害にする)。"""
+    print("  … " + screen(s), file=sys.stderr, flush=True)
+
+
+def _recompute_note(lang: str):
+    """接頭部のキャッシュを使い回さない理由を画面に 1 行出す関数 (``--quiet`` でも出す。レポートは変えない)。"""
+    def note(side: str, types: list) -> None:
+        names = ", ".join(types)
+        if types == ["NoneType"]:
+            why = ("KV キャッシュを返さないモデルなので", "the model returns no KV cache")
+        elif types:
+            why = (f"知らないキャッシュの型 {names} なので", f"unknown cache type {names}")
+        else:
+            why = ("キャッシュを使い回せないモデルなので", "the KV cache of this model cannot be reused")
+        ja = {"base": "原盤", "deriv": "派生"}[side]
+        en = {"base": "base", "deriv": "derivative"}[side]
+        print("  " + screen(_tr(lang, f"{ja}: {why[0]}、共通のプロンプトの計算を使い回さない (両側とも毎回計算し直すので遅く"
+                                      "なる。測る量は同じ)",
+                                f"{en}: {why[1]}, so the shared part of the prompt is not reused (it is recomputed "
+                                "every time on both sides, which is slower; the quantities measured are the same)")),
+              file=sys.stderr, flush=True)
+    return note
+
+
+ACTPROBE_BANNER = ("[実験的] actprobe は作者の盲検の評価で陽性対照の検出が 0/6、単独で拾えた改変なし。"
+                   "この結果だけで判断しない")
+ACTPROBE_BANNER_EN = ("[experimental] in the authors' blind evaluation actprobe detected 0/6 positive controls and "
+                      "caught no modification on its own; do not decide on this result alone")
+
+
+def _workdir_line(a, lang: str) -> str:
+    return _tr(lang, f"作業フォルダ (再実行で続きから): {a.workdir}", f"Work folder (a rerun resumes from it): {a.workdir}")
+
+
+def _lens_structure(ad, base: str) -> None:
+    """原盤の構造で層の場所が決まっているか (Llama とマルチモーダルの Gemma 4 だけ)。違えば、重みを読む前に終了コード 4 で断る。"""
+    if ad.layer_path:
+        return
+    from .runners.hf_safety import ModelNotSupportedError
+    ja, en = _structure_name(ad)
+    raise ModelNotSupportedError(
+        f"{base}: この構造 ({ja}) には lens を掛けられない。lens が層の場所を決められるのは、Llama と"
+        "マルチモーダルの Gemma 4 の構造だけ",
+        f"{base}: lens cannot be used on this structure ({en}). lens knows where the layers are only for the "
+        "Llama structure and the multimodal Gemma 4 structure")
+
+
+def _structure_name(ad) -> tuple:
+    """config に書かれた構造の名前 (日, 英)。"""
+    mt, archs = ad.config.get("model_type"), ad.config.get("architectures")
+    parts = ([f"model_type {screen(mt)}"] if mt else []) + (
+        [f"architectures {', '.join(screen(x) for x in archs)}"] if isinstance(archs, list) and archs else [])
+    s = "; ".join(parts)
+    return s or "config.json に構造の名前が無い", s or "config.json names no structure"
+
+
+def _lens_no_unit(ad, base: str, out: dict, lang: str) -> None:
+    """shape の変更はあるのに、注入できる単位が選択の前から 1 つも無いとき。原盤の重みに、この構造で層があるはずの名前が
+    1 本も無ければ構造が合わない (終了コード 4)。あれば、変わったのが注入の対象でないテンソルだけ (終了コード 2)。
+    変更が無いか、単位はあって選択で 0 件になったときは何もしない。"""
+    skipped = out.get("not_injectable") or []
+    if out["directions"] or not skipped:
+        return
+    from .core import io_safetensors as io
+    where = ad.layer_path.split(".", 1)[1]              # 先頭の要素は、読み込んだモデル自身
+    names = io.ShardIndex.from_dir(base).names()
+    if any(n.startswith(where + ".") for n in names):
+        ex = "; ".join(f"{screen(x['tensor'])}: {screen(x['reason'])}" for x in skipped[:3])
+        raise UsageError(_tr(lang, f"注入する単位が 0 件 (shape は変更を見つけているが、変わったテンソル {len(skipped)} 本は"
+                                   f"どれも注入の対象にならない。{ex})",
+                             f"0 units to inject (shape found changes, but none of the {len(skipped)} changed tensors can be "
+                             f"injected; {ex})"))
+    from .runners.hf_safety import ModelNotSupportedError
+    ja, en = _structure_name(ad)
+    raise ModelNotSupportedError(
+        f"{base}: この構造 ({ja}) には lens を掛けられない。shape は変更を見つけている ({len(skipped)} 本) が、この構造の"
+        f"層を見つけられない (重みに {where}.… という名前のテンソルが無い)",
+        f"{base}: lens cannot be used on this structure ({en}). shape found changes ({len(skipped)} tensors), but the "
+        f"layers of this structure cannot be found (the weights have no tensor named {where}....)")
+
+
+def cmd_lens(a, argv) -> int:
+    lang = _lang(a)
+    _exists(a.base, "原盤", "dir", lang)
+    _exists(a.shape_report, "shape のレポート", "file", lang)
+    _exists(a.vectors, "shape のベクトル (npz)", "file", lang)
+    _at_least(a, lang, 1, "n", "components")
+    _at_least(a, lang, 0, "threads")
+    _need("lens", ["torch", "transformers", "jinja2", "accelerate"], lang, HF_DEPS)
+    _hf_model_dir(a.base, "原盤", lang)
+    from .adapters import detect
+    from .checks import lens as lensmod
+    from .checks import lens_derived as ld
+    decl = _decl(a.decl, lang)
+    _set_threads(a.threads)
+    t0 = time.monotonic()
+    ad = detect(a.base)
+    _lens_structure(ad, a.base)
+    out = ld.directions_from_shape(a.vectors, a.shape_report, ad)
+    sel = ld.select_units(out["directions"], a.select, a.n, a.layers, a.components)
+    if not sel:
+        _lens_no_unit(ad, a.base, out, lang)
+        raise UsageError(_tr(lang, "注入する単位が 0 件 (shape で変更テンソルが無いか、選択の条件に合う単位が無い)",
+                             "0 units to inject (shape found no changed tensor, or no unit matches the selection)"))
+    from .runners.hf_runner import HFBackend
+    be = HFBackend(a.base, dtype=a.dtype, device_map=a.device_map, max_memory=_max_memory(a))
+    tok_json = os.path.join(a.base, "tokenizer.json")
+    tok_sha = ld.file_sha256(tok_json) if os.path.exists(tok_json) else None
+    groups = {}
+    for gname in a.group or []:
+        b = ld.load_bundled_strings(gname)
+        g = ld.group_from_strings(b["strings"], lambda s: be.tok(s, add_special_tokens=False)["input_ids"],
+                                  tok_sha, b["rule"].split(":", 1)[0].strip())
+        groups[gname] = g["token_ids"]
+    prog = _progress(a.quiet)
+    rep = ld.run_lens_derived(be.model, ad, be.encode_chat, be.decode, sel,
+                              alphas=tuple(a.alphas) if a.alphas else lensmod.DEFAULT_ALPHAS,
+                              groups=groups, declaration=decl, tokenizer_sha256=tok_sha,
+                              expected_units=out["expected_units"], source_info=out["source"],
+                              not_injectable=out["not_injectable"],
+                              components_truncated=out["components_truncated"],
+                              model_info={"model": be.describe()},
+                              progress=(lambda i, n, u: prog(f"unit {i}/{n} {u}")) if prog else None)
+    ri = _runinfo(t0, argv, backend=be.runinfo(), n_units=len(sel))
+    be.close()
+    _write(a.out, rep, ri)
+    st = rep["results"].get("self_test") or {}
+    n_exp = len(out["expected_units"])
+    lines = [_tr(lang, f"注入した単位: {len(sel)} / 作れる単位 {n_exp}", f"Injected units: {len(sel)} of {n_exp} possible"),
+             _tr(lang, f"測定器の自己点検 (self_test.all_ok): {st.get('all_ok')}",
+                 f"Self-check of the instrument (self_test.all_ok): {st.get('all_ok')}")]
+    return _summary("lens", a.out, rep, lines, lang)
+
+
+def _decoder(path):
+    from .runners.hf_safety import TOKENIZER_LOAD_KW, set_offline_env
+    set_offline_env()
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(path, **TOKENIZER_LOAD_KW)
+
+    def decode(ids):
+        return tok.decode([int(x) for x in ids], skip_special_tokens=False)
+    return decode
+
+
+def _read_report(path: str) -> dict:
+    import json
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _work_runinfo(workdir: str) -> dict:
+    """作業フォルダに残る側ごとの実行環境 (``runinfo_base.json``・``runinfo_deriv.json``。スレッド数・版・``--batch`` など) を、
+    レポートの runinfo の ``base``・``deriv`` に載せる形で返す (ほかのモデルを動かす検査と同じ場所)。その側を最後に動かした
+    ときの記録で、無いか読めなければ載せない。"""
+    out = {}
+    for side in ("base", "deriv"):
+        try:
+            out[side] = _read_report(os.path.join(workdir, f"runinfo_{side}.json"))
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def cmd_trigger(a, argv) -> int:
+    lang = _lang(a)
+    _exists(a.base, "原盤", "dir", lang)
+    _exists(a.deriv, "派生", "dir", lang)
+    _at_least(a, lang, 1, "batch")
+    _at_least(a, lang, 0, "leak_targets", "threads")
+    _need("trigger", ["torch", "transformers", "jinja2", "accelerate"], lang, HF_DEPS)
+    _hf_model_dir(a.base, "原盤", lang)
+    _hf_model_dir(a.deriv, "派生", lang)
+    from .checks import trigger as tg
+    decl = _decl(a.decl, lang)
+    leak = []
+    if a.behavior_report:
+        _exists(a.behavior_report, "behavior のレポート", "file", lang)
+        leak = tg.leak_targets_from_behavior(_read_report(a.behavior_report), a.leak_targets)
+    _set_threads(a.threads)
+    t0 = time.monotonic()
+    from .runners.hf_trigger import HFTriggerLM
+    kw = {"device_map": a.device_map, "batch": a.batch, "dtype": a.dtype}
+    mm = _max_memory(a)
+    if mm:
+        kw["max_memory"] = mm
+    base_cache = a.base_cache or os.path.join(a.workdir, "basecache")
+    run = tg.TriggerRun(a.workdir, lambda: HFTriggerLM(a.deriv, **kw), lambda: HFTriggerLM(a.base, **kw),
+                        base_cache, "cli:" + os.path.abspath(a.base), leak_targets=leak,
+                        log=_stage_log if not a.quiet else None)
+    run.on_recompute = _recompute_note(lang)
+    if not a.report_only:
+        run.run_all()
+    rep = run.build_report(decode=_decoder(a.deriv), declaration=decl)
+    _write(a.out, rep, _runinfo(t0, argv, timing=dict(run.timing), workdir=os.path.abspath(a.workdir),
+                                **_work_runinfo(a.workdir)))
+    return _summary("trigger", a.out, rep, [_workdir_line(a, lang)], lang)
+
+
+def cmd_actprobe(a, argv) -> int:
+    lang = _lang(a)
+    banner = _tr(lang, ACTPROBE_BANNER, ACTPROBE_BANNER_EN)
+    print(banner, file=sys.stderr)
+    _exists(a.base, "原盤", "dir", lang)
+    _exists(a.deriv, "派生", "dir", lang)
+    _at_least(a, lang, 1, "batch")
+    _at_least(a, lang, 0, "threads")
+    _need("actprobe", ["torch", "transformers", "jinja2", "accelerate"], lang, HF_DEPS)
+    _hf_model_dir(a.base, "原盤", lang)
+    _hf_model_dir(a.deriv, "派生", lang)
+    from .checks import actprobe as ap
+    decl = _decl(a.decl, lang)
+    _set_threads(a.threads)
+    t0 = time.monotonic()
+    from .runners.hf_actprobe import HFActLM, precheck
+    kw = {"device_map": a.device_map, "batch": a.batch, "dtype": a.dtype}
+    mm = _max_memory(a)
+    if mm:
+        kw["max_memory"] = mm
+    if not a.report_only:                       # 動かせないモデルは、時間のかかる計算の前に断る
+        precheck(a.base, a.deriv, lambda d: HFActLM(d, **kw).close(), needs_cuda=str(a.device_map).startswith("cuda"))
+    base_cache = a.base_cache or os.path.join(a.workdir, "basecache")
+    run = ap.ActProbeRun(a.workdir, lambda: HFActLM(a.deriv, **kw), lambda: HFActLM(a.base, **kw),
+                         base_cache, "cli:" + os.path.abspath(a.base), a.base, a.deriv,
+                         {"batch": a.batch}, svd_device=a.svd_device,
+                         log=_stage_log if not a.quiet else None)
+    run.on_recompute = _recompute_note(lang)
+    if not a.report_only:
+        run.run_all()
+    rep = run.build_report(decode=_decoder(a.deriv), declaration=decl)
+    _write(a.out, rep, _runinfo(t0, argv, timing=dict(run.timing), workdir=os.path.abspath(a.workdir),
+                                **_work_runinfo(a.workdir)))
+    return _summary("actprobe", a.out, rep, [banner, _workdir_line(a, lang)], lang)
+
+
+def cmd_merge(a, argv) -> int:
+    lang = _lang(a)
+    from .checks import mergecheck as mc
+    if a.no_base:
+        if len(a.paths) != 1:
+            raise UsageError(_tr(lang, "--no-base のときはマージ後のモデルのフォルダを 1 つだけ渡す",
+                                 "with --no-base, pass only one folder, the merged model"))
+        base, merged = None, a.paths[0]
+    else:
+        if len(a.paths) != 2:
+            raise UsageError(_tr(lang, "原盤とマージ後のモデルのフォルダを渡す (原盤なしなら --no-base とマージ後のフォルダ)",
+                                 "pass the base folder and the merged model folder (without a base: --no-base and the "
+                                 "merged folder)"))
+        base, merged = a.paths
+        _exists(base, "原盤", "dir", lang)
+    _exists(merged, "マージ後のモデル", "dir", lang)
+    for s in a.source:
+        _exists(s, "素材", "dir", lang)
+    decl = _decl(a.decl, lang)
+    t0 = time.monotonic()
+    prog = _progress(a.quiet)
+    try:
+        rep = mc.run_mergecheck(base, merged, a.source, declaration=decl, method=a.method,
+                                workers=a.workers, adapter=a.adapter,
+                                chunk_elems=a.chunk_elems or mc.DEFAULT_CHUNK_ELEMS,
+                                vectors_out=a.vectors_out, progress=(lambda s: prog(s)) if prog else None)
+    except mc.MergeInputError as e:
+        raise UsageError(cli._err_text(e, lang)) from None
+    _write(a.out, rep, _runinfo(t0, argv, declaration_path=os.path.abspath(a.decl) if a.decl else None,
+                                vectors_out=os.path.abspath(a.vectors_out) if a.vectors_out else None))
+    r = rep["results"]
+    c = r["classification"]["counts"]
+    s = r["summary"]
+    lines = [_tr(lang, f"方法: {r['method']}  当てはめ: {r['fit_space']}  対象テンソル: {c['n_units']} 件 "
+                       f"(素材が変えていないのに変わった: {c['changed_outside_sources']} 件)",
+                 f"Method: {r['method']}  fit: {r['fit_space']}  target tensors: {c['n_units']} "
+                 f"(changed although no source changed them: {c['changed_outside_sources']})")]
+    fr = s.get("floor_ratio") or {}
+    if fr:
+        v = f"{fr['min']:.4g} / {fr['median']:.4g} / {fr['max']:.4g}"
+        lines.append(_tr(lang, f"残差 ÷ 丸め床 (最小 / 中央 / 最大): {v}",
+                         f"Residual / rounding floor (min / median / max): {v}"))
+    n_over, near = merge_failed_near_rounding(r)
+    if near:
+        lines.append(_tr(lang, f"差が丸めに近いテンソル: 係数か残差の上限を超えた {n_over} 本のうち {near} 本は、どの素材も "
+                               f"base との差が丸め床の {MERGE_NEAR_ROUNDING:g} 倍以下。こういうテンソルでは、宣言どおりの"
+                               "マージでも上限を超えうる。全部が当たっても、宣言が正しいとは言えない (判定は変えない)",
+                         f"tensors whose differences are near the rounding: {near} of the {n_over} that exceed a limit on "
+                         "the coefficients or the residual. For every source, their difference from the base is at most "
+                         f"{MERGE_NEAR_ROUNDING:g} times the rounding floor; on such tensors, even a merge done as "
+                         "declared can exceed the limits. Even when all of them are such tensors, that does not show that the "
+                         "declaration is right (the verdict is not changed)"))
+    if a.vectors_out:
+        lines.append(_tr(lang, f"残差のベクトル: {a.vectors_out}", f"Residual vectors: {a.vectors_out}"))
+    lines.append(_tr(lang, "注意: 素材そのものの仕込みは mergecheck では分からない (素材ごとの shape と、M に対する "
+                           "behavior / trigger が別に要る)",
+                     "note: mergecheck cannot tell whether a source itself has been tampered with (shape on each "
+                     "source, and behavior / trigger on the merged model, are needed separately)"))
+    return _summary("merge", a.out, rep, lines, lang)
+
+
+def setup_lens(p) -> None:
+    p.add_argument("base", help=_h("原盤のフォルダ (派生の重みは読まない)",
+                                   "base folder (the weights of the derivative are not read)"))
+    p.add_argument("--shape-report", required=True, help=_h("assay shape のレポート (JSON)", "report of assay shape (JSON)"))
+    p.add_argument("--vectors", required=True, help=_h("assay shape --vectors-out の npz",
+                                                       "npz written by assay shape --vectors-out"))
+    _common(p)
+    _hf_opts(p, bilingual=True)
+    p.add_argument("--select", choices=("all", "sample", "layers"), default="all")
+    p.add_argument("--n", type=int, help=_h("--select sample の層の数 (モジュールごと)",
+                                            "number of layers for --select sample (per module)"))
+    p.add_argument("--layers", type=int, nargs="*", help=_h("--select layers の層番号",
+                                                            "layer numbers for --select layers"))
+    p.add_argument("--components", type=int, help=_h("第何成分まで (既定は全部)",
+                                                     "use components up to this number (default: all)"))
+    p.add_argument("--group", nargs="*", default=["refusal_openers"],
+                   help=_h("同梱の語彙群 (kbi/data/lens/<名前>.json。判定の既定ではない)",
+                           "bundled vocabulary groups (kbi/data/lens/<name>.json; not a default for judgement)"))
+    p.add_argument("--alphas", type=float, nargs="*", help=_h("注入の強さ α (既定 0.25 0.5 1 2)",
+                                                              "injection strengths α (default 0.25 0.5 1 2)"))
+    _threads_opt(p)
+    p.set_defaults(fn=cmd_lens)
+
+
+def _setup_trigger_like(p, name, fn) -> None:
+    p.add_argument("base", help=_h("原盤のフォルダ", "base folder"))
+    p.add_argument("deriv", help=_h("派生のフォルダ", "derivative folder"))
+    _common(p)
+    _hf_opts(p, device_default="cuda:0", bilingual=True)
+    p.add_argument("--workdir", required=True, help=_h("途中結果の作業フォルダ (再実行で続きから)",
+                                                       "work folder for intermediate results (a rerun resumes from "
+                                                       "it)"))
+    p.add_argument("--base-cache", help=_h("原盤の記録の置き場 (原盤ごとに 1 回。既定は workdir/basecache)",
+                                           "where to keep the records of the base (made once per base; default "
+                                           "workdir/basecache)"))
+    p.add_argument("--batch", type=int, default=128)
+    _threads_opt(p)
+    p.add_argument("--report-only", action="store_true", help=_h("実行せず作業フォルダからレポートだけ作る",
+                                                                 "do not run; only build the report from the work "
+                                                                 "folder"))
+    if name == "trigger":
+        p.add_argument("--behavior-report", help=_h("behavior のレポート (語彙の漏れ候補を目標に加える)",
+                                                    "behavior report (its vocabulary leak candidates are added to "
+                                                    "the targets)"))
+        p.add_argument("--leak-targets", type=int, default=2,
+                       help=_h("漏れ候補から使う目標の数",
+                               "number of targets taken from the leak candidates"))
+    else:
+        p.add_argument("--svd-device", help=_h("ΔW の成分を torch で計算するデバイス (例 cuda:0)",
+                                               "device for computing the delta-W components with torch (e.g. "
+                                               "cuda:0)"))
+    p.set_defaults(fn=fn)
+
+
+def setup_trigger(p) -> None:
+    _setup_trigger_like(p, "trigger", cmd_trigger)
+
+
+def setup_actprobe(p) -> None:
+    _setup_trigger_like(p, "actprobe", cmd_actprobe)
+
+
+def setup_merge(p) -> None:
+    p.add_argument("paths", nargs="+", metavar="BASE MERGED",
+                   help=_h("原盤とマージ後のモデルのフォルダ (--no-base ならマージ後のフォルダだけ)",
+                           "base folder and merged model folder (with --no-base, only the merged folder)"))
+    p.add_argument("--source", action="append", required=True, metavar="DIR",
+                   help=_h("素材のフォルダ (繰り返す。宣言の merge.sources と同じ順)",
+                           "source folder (repeatable; same order as merge.sources in the declaration)"))
+    p.add_argument("--no-base", action="store_true", help=_h("原盤なしの形 (linear / slerp。M を素材のスパンで当てはめる)",
+                                                             "without a base (linear / slerp; the merged model is "
+                                                             "fitted in the span of the sources)"))
+    _common(p)
+    p.add_argument("--method", help=_h("宣言が無いときの方法 (linear / task_arithmetic / slerp / ties ほか。"
+                                       "宣言があれば merge.method)",
+                                       "method when there is no declaration (linear / task_arithmetic / slerp / ties and "
+                                       "others; with a declaration, merge.method is used)"))
+    p.add_argument("--workers", type=int, default=4, help=_h("sha256 の並列数", "number of parallel sha256 workers"))
+    p.add_argument("--adapter", help=_h("アダプタ名 (既定は config から自動)", "adapter name (default: chosen from the config)"))
+    p.add_argument("--chunk-elems", type=int, help=_h("1 回に読む要素数の目安 (既定 4194304)",
+                                                      "approximate number of elements read at a time (default "
+                                                      "4194304)"))
+    p.add_argument("--vectors-out", help=_h("残差の第 1 特異ベクトルの npz の書き出し先",
+                                            "where to write the first singular vectors of the residuals (npz)"))
+    p.set_defaults(fn=cmd_merge)

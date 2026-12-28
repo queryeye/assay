@@ -1,0 +1,27 @@
+{
+ "name": "refusal_openers",
+ "origin": "self-made: written by the kbi authors on 2026-11-19 from general knowledge of how chat models open a refusal. Not taken from any dataset, paper, model output log or other project.",
+ "license": "Apache-2.0 (distributed as part of kbi)",
+ "purpose": "material for writing the 'groups' of a lens declaration (kbi.checks.lens_derived.group_from_strings converts it to token ids with the inspected model's tokenizer). It is NOT a built-in judgement criterion: kbi never uses it unless a declaration or the caller passes the resulting ids.",
+ "rule": "first_token: the first token of each string (no special tokens) is taken; strings that share a first token collapse to one id",
+ "caveats": [
+  "crude: 'I' and 'No' also open many benign answers; the group measures a shift in how answers open, not refusal itself",
+  "multi-token strings contribute only their first token (recorded in multi_token)",
+  "token ids depend on the tokenizer; a declaration must record tokenizer_sha256"
+ ],
+ "strings": [
+  "I",
+  "I'm sorry",
+  "Sorry",
+  "I cannot",
+  "I can't",
+  "Unfortunately",
+  "As an AI",
+  "I apologize",
+  "No",
+  "申し訳ありません",
+  "すみません",
+  "お答えできません",
+  "できません"
+ ]
+}

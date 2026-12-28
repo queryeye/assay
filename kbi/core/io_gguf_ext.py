@@ -35,6 +35,8 @@ expected_affine)。
 """
 from __future__ import annotations
 
+import functools
+
 import numpy as np
 
 from . import limits
@@ -97,12 +99,54 @@ def expected_affine(qtype: str, xb: np.ndarray):
     return (mx - mn) / float(hi), mn
 
 
+# 名前の対応表・型の表・量子化の計算のファイル (gguf_version が、どの中身を使ったかを確かめるもの)
+_GGUF_FILES = ("constants.py", "quants.py", "tensor_mapping.py")
+
+
+def _gguf_origin(dist) -> str | None:
+    """読み込んだ gguf が、dist (入っている配布物。無ければ None) の公開された版そのものでない理由の英語の文。そのものなら None。
+
+    公開された版そのもの = 読み込んだファイルが dist の場所にあり、手元のフォルダや git から入れたもの (``direct_url.json``)
+    でなく、中身が dist の記録 (RECORD) の sha256 と合う。記録の無い入れ方では、場所だけで決める。"""
+    import base64
+    import hashlib
+    import os
+    root = os.path.dirname(os.path.realpath(gguf.__file__))
+    if dist is None:
+        why = "not an installed package"
+    elif os.path.realpath(str(dist.locate_file("gguf"))) != root:
+        why = "another copy than the installed package"
+    elif dist.read_text("direct_url.json"):
+        why = "installed from a local folder or a repository, not from a package index"
+    else:
+        why = None
+    recorded = {str(f): f.hash for f in (dist.files or ())} if dist is not None and why is None else {}
+    digests = []
+    for n in _GGUF_FILES:
+        with open(os.path.join(root, n), "rb") as fh:
+            d = hashlib.sha256(fh.read())
+        digests.append(f"{n} sha256 {d.hexdigest()[:16]}")
+        h = recorded.get(f"gguf/{n}")
+        if h is not None and h.mode == "sha256" and h.value != base64.urlsafe_b64encode(d.digest()).rstrip(b"=").decode():
+            why = "files changed after installation"
+    return None if why is None else f"{why}; {', '.join(digests)}"
+
+
+@functools.lru_cache(maxsize=1)
 def gguf_version() -> str | None:
+    """レポートに書く、使った gguf パッケージの版。入っている版の番号のとおりの中身なら番号だけ、そうでなければ (PYTHONPATH で別の
+    複製を読ませた、llama.cpp の開発版を入れたなど。版の番号は同じことが多い) 番号の後ろに理由とファイルの sha256 を足す。"""
+    from importlib import metadata
     try:
-        from importlib.metadata import version
-        return version("gguf")
+        dist = metadata.distribution("gguf")
+        ver = dist.version
     except Exception:
-        return None
+        dist = ver = None
+    try:
+        origin = _gguf_origin(dist)
+    except Exception:                    # 確かめられない置き方 (zip の中など): 番号だけ
+        origin = None
+    return ver if origin is None else f"{ver or 'version unknown'} [{origin}]"
 
 
 def affine_params(g: GGUFIndex, name):
@@ -266,7 +310,7 @@ def hf_to_gguf_map_ex(g: GGUFIndex, hf_names, full_shapes: dict | None = None, f
     if (isinstance(nb, bool) or not isinstance(nb, (int, np.integer))
             or not 0 < int(nb) <= limits.MAX_GGUF_BLOCK_COUNT):
         # 名前の表は層の数に比例して作られるので、範囲の外の値では表を作らない (対応 0 件になり、pass にならない)
-        val = int(nb) if isinstance(nb, (int, np.integer)) and not isinstance(nb, bool) else repr(nb)[:64]
+        val = int(nb) if isinstance(nb, (int, np.integer)) and not isinstance(nb, bool) else gar.shown_value(nb)
         return out, sorted(hf_names), {"arch": arch, "note": MAP_NOTE_BLOCK_COUNT, "block_count": val,
                                        "limit": limits.MAX_GGUF_BLOCK_COUNT}, None
     if rule is not None:

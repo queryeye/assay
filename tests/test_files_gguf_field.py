@@ -95,7 +95,8 @@ def test_unknown_tensor_type_gguf_vs_gguf(tmp_path, utype):
     assert r["mode"] == "gguf_vs_gguf" and r["status"] == "differs"
     und = [f for f in r["findings"] if f["kind"] == "gguf_structure_undetermined"]
     assert len(und) == 1 and und[0]["detail"] == {"reason": "unknown_tensor_type",
-                                                  "unknown_types": [f"type_{utype}"]}
+                                                  "unknown_types": [f"type_{utype}"],
+                                                  "n_unknown_type": 1, "n_tensors": 2}
     # メタデータは比べた (同じ tokenizer・テンプレートなので差分の所見は無い)
     assert {k for _, k in _kinds(rep)} == {"gguf_structure_undetermined"}
     assert r["comparison"]["tokens"]["n_deriv"] == len(TOKENS)

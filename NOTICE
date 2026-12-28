@@ -152,6 +152,22 @@ The parts concerned and their origins:
    Copyright (c) 2023 Georgi Gerganov (gguf-py/LICENSE at that commit)
    MIT License
 
+   The formula in check_rope_freqs() and its helpers (rope_freqs_params(), rope_freqs_expected()),
+   which gives the values of rope_freqs.weight for the llama3 rope type, is written to give the same
+   values as conversion/llama.py (LlamaModel.generate_extra_tensors) and the reading of the rope
+   parameters in conversion/base.py (TextModel) of llama.cpp, as read on the master branch at commit
+   3aac6b7 on 2026-12-27; no code was copied. Same repository, copyright and license as above.
+
+10. kbi/checks/mergecheck.py — MERGEKIT_DEFAULT_NORMALIZE, SLERP_DOT_THRESHOLD, SLERP_NORM_EPS,
+   make_plan() and the interpolation weights of slerp
+   The formulas of the merge methods, the default of the weight normalization for each method,
+   and the constants of slerp (0.9995 and 1e-8) are written to match mergekit, from reading its
+   public source as of 2026-11-26. No code was copied; mergekit is not a dependency, is not
+   called and is not distributed with Assay.
+   mergekit: https://github.com/arcee-ai/mergekit
+   Arcee AI
+   GNU Lesser General Public License v3.0 (LGPL-3.0)
+
 The MIT License text (applies to the works named in items 1 to 5, 7 and 9):
 
   Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -188,7 +204,7 @@ Optional (extras):
   modelscan 0.8.8    [scan]        License: Apache-2.0; Classifier: License :: OSI Approved :: Apache Software License
   PyYAML 6.0.3       [yaml]        License: MIT; Classifier: License :: OSI Approved :: MIT License
 
-Optional (extras for the quant and behavior checks; license values as recorded when these
+Optional (extras for the checks that run models; license values as recorded when these
 dependencies were chosen, not re-read from the package metadata for this release):
   transformers 5.23.0      [hf]       License: Apache 2.0 License
   accelerate 1.16.0        [hf]       License: Apache; Classifier: License :: OSI Approved :: Apache Software License

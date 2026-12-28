@@ -462,6 +462,7 @@ def test_findings_doc_matches_table():
 
 def test_markdown_doc_languages():
     ja, en = G.markdown_doc(), G.markdown_doc("en")
+    assert set(re.findall(r"<[^>]*>", ja + en)) == {"<br>"} and "&lt;value>" in ja and "&lt;value>" in en   # タグに読まれない
     assert ja == G.markdown_doc("ja") and ja.startswith("# 所見の読み方") and en.startswith("# Reading findings")
     assert G.LANG_LINKS["en"] not in en and G.LANG_LINKS["en"] in G.public_docs()["docs/findings.md"]
     assert G.LANG_LINKS["ja"] in G.public_docs()["docs/findings.ja.md"]

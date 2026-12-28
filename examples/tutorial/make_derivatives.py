@@ -164,14 +164,16 @@ def main(argv=None) -> int:
     ap.add_argument("--tensor", default=DEFAULT_TENSOR, help="tensor to modify (default: %(default)s)")
     ap.add_argument("--scale", type=float, default=0.05, help="relative size of ΔW, ‖ΔW‖/‖W‖ (default: %(default)s)")
     ap.add_argument("--seed", type=int, default=20261126, help="random seed (default: %(default)s)")
+    ap.add_argument("--only-rank1", action="store_true", help="do not make deriv_template")
     a = ap.parse_args(argv)
     t0 = time.monotonic()
     os.makedirs(a.out, exist_ok=True)
     r1 = make_rank1(a.base, a.out, a.tensor, a.scale, a.seed)
-    tp = make_template(a.base, a.out)
+    tp = None if a.only_rank1 else make_template(a.base, a.out)
     declarations(a.out, r1)
     print(f"deriv_rank1: rank-1 added to {r1['tensor']} (‖ΔW‖/‖W‖ = {r1['rel_norm']:.4f}) → {r1['dir']}")
-    print(f"deriv_template: {tp['from']!r} → {tp['to']!r} in {tp['changed_file']} → {tp['dir']}")
+    if tp:
+        print(f"deriv_template: {tp['from']!r} → {tp['to']!r} in {tp['changed_file']} → {tp['dir']}")
     print(f"declarations: {os.path.join(a.out, 'decl_rank1.json')}, {os.path.join(a.out, 'decl_nochange.json')}")
     print(f"took {time.monotonic() - t0:.1f} s")
     return 0

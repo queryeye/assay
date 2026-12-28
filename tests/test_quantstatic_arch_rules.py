@@ -368,6 +368,111 @@ def test_not_permuted_file_is_flagged(tmp_path):
     assert any("converter's default" in n for n in rep["results"]["verdict_notes"])
 
 
+@pytest.mark.parametrize("ntype", ["Q8_0", "F16", "F32"])
+def test_rows_against_the_conversion_rule_fail(tmp_path, capsys, ntype):
+    """変換が必ず並べ替える構造で、attn_q / attn_k が並べ替えなしの GGUF: 宣言があれば、どう緩めても fail。画面とまとめも
+    「判定は変えない」と言わない。規則どおりのファイル・規則の無い構造 (llama) には何も出ない。"""
+    from kbi import cli
+    from kbi.checks import quantstatic as Q
+    hf = _hf_weights()
+    f = _hf_dir(tmp_path, hf)
+    d = tmp_path / "d.json"
+    d.write_text(json.dumps({"kbi_declaration": "0.1", "provenance": "independent",
+                             "provenance_source": "https://example.invalid/card", "quantstatic": {
+                                 **({} if ntype == "F32" else {"max_tensor_rel_error": 0.5}), "allow_unsupported": True,
+                                 "allow_unmatched": True, "unquantized_identical": False}}))
+    o = tmp_path / "o.json"
+
+    def run(tensors, lang="en", decl=True, arch=ARCH):
+        q = _write_gguf(tmp_path / "q.gguf", tensors, qtype=ntype, arch=arch)
+        rc = cli.main(["--lang", lang, "quant", "static", f, q, "-o", str(o), "-q", *(["--decl", str(d)] if decl else [])])
+        return rc, json.loads(o.read_text()), capsys.readouterr().out
+    ok = run(_convert(hf))
+    names = [x["rule"] for x in ok[1]["results"]["declaration_check"]["rules"]]
+    assert Q.ROW_ORDER_RULE not in names and "against_rule" not in json.dumps(ok[1]) and ok[0] == (3 if ntype == "F32" else 0)
+    for lang, words, wrong in (("ja", "規則 converter_row_order で fail", "判定は変えない"),
+                               ("en", "fails the rule converter_row_order", "verdict is not changed")):
+        rc, rep, out = run(_convert(hf, permute=False), lang)
+        res = rep["results"]
+        line = [x for x in out.splitlines() if x.startswith("  attn_q / attn_k")]
+        assert (rc, res["verdict"]) == (1, "fail") and len(line) == 1 and words in line[0] and wrong not in line[0]
+        bad = [x for x in res["declaration_check"]["rules"] if not x["ok"]]
+        names = [f"{P}layers.{b}.self_attn.{k}_proj.weight" for b in range(N_LAYERS) for k in "kq"]
+        assert len(bad) == 1 and {k: bad[0][k] for k in ("rule", "declared", "source", "observed", "n_checked")} == {
+            "rule": "converter_row_order", "declared": True, "source": "default", "n_checked": 2 * N_LAYERS,
+            "observed": {"n_tensors": 2 * N_LAYERS, "tensors": names}}
+        against = res["summary"]["transform_choice"]["against_rule"]
+        assert (against["n_tensors"], against["tensors"]) == (2 * N_LAYERS, names) and "converter_row_order" in against["rule"]
+        assert "expected" in res["summary"]["transform_choice"]["rule"]
+        note = [n for n in res["verdict_notes"] if "summary.transform_choice" in n]
+        assert len(note) == 1 and "does not change the verdict" not in note[0]
+    rc, rep, out = run(_convert(hf, permute=False), decl=False)
+    assert (rc, rep["results"]["verdict"]) == (3, "not_judged") and "converter_row_order" in out
+    one = _convert(hf)
+    one["blk.1.attn_k.weight"] = _convert(hf, permute=False)["blk.1.attn_k.weight"]
+    rc, rep, _ = run(one)
+    assert rc == 1 and rep["results"]["summary"]["transform_choice"]["against_rule"]["tensors"] == [
+        P + "layers.1.self_attn.k_proj.weight"]
+
+
+def test_row_order_is_not_applied_to_tensors_taken_out_of_the_judgement(tmp_path):
+    """丸めではないと申告した型の行は、どの規則からも外れるので、並びの規則も当てない (判定なし)。"""
+    hf = _hf_weights()
+    q = _write_gguf(tmp_path / "q.gguf", _convert(hf, permute=False))
+    decl = {"kbi_declaration": "0.1", "quantstatic": {"rounding_of_full_weights": False}}
+    res = run_quantstatic(_hf_dir(tmp_path, hf), q, declaration=decl)["results"]
+    assert res["verdict"] == "not_judged"
+    assert "converter_row_order" not in [x["rule"] for x in res["declaration_check"]["rules"]]
+
+
+def test_skipped_synthesized_tensors_are_named_as_skipped(tmp_path):
+    """上限で飛ばした合成のテンソルは、飛ばしたテンソルとしてだけ数える。"""
+    from kbi.checks import quantstatic as Q
+    hf = _hf_weights()
+    decl = {"kbi_declaration": "0.1", "quantstatic": {"max_tensor_rel_error": 0.5, "allow_unsupported": True}}
+    res = run_quantstatic(_hf_dir(tmp_path, hf), _write_gguf(tmp_path / "q.gguf", _convert(hf)), declaration=decl,
+                          max_tensor_elements=1)["results"]
+    unc = res["declaration_check"]["coverage"]["uncovered"]
+    assert Q.SKIPPED_UNIT in unc and Q.SYNTH_UNREADABLE_UNIT not in unc
+    assert not any("cannot read" in v for v in res["verdict_notes"])
+
+
+def test_reason_names_the_kind_of_unit(tmp_path):
+    """被覆の足りない単位が量子化の型だけなら「quantization type」、型でないまとまりが混じれば「… or tensor group」。"""
+    from kbi.core import declare
+    head = {"kbi_declaration": "0.1"}
+    rules = [{"rule": "r", "ok": True, "source": "declared", "kind": "content", "n_checked": 1, "n_failed": 0}]
+
+    def reason(unit, names):
+        return declare.finalize(head, [dict(r) for r in rules], [], {}, coverage={
+            "unit": unit, "n_units": 1, "items": {}, "uncovered": {n: "x" for n in names}})[1]["not_judged_reason"]
+    assert reason("quantization type", ["Q4_K"]).startswith("1 quantization type(s) are not covered")
+    assert reason("quantization type", ["Q4_K", "unquantized tensors"]).startswith(
+        "2 quantization type(s) or tensor group(s) are not covered")
+    assert reason("domain", ["tensors"]).startswith("1 domain(s) are not covered")
+
+
+def test_synthesized_in_an_unreadable_type_is_not_a_pass(tmp_path, monkeypatch):
+    """合成のテンソルが、復元できない型で格納されている: allow_unsupported = true でも合格相当にしない。"""
+    from kbi.checks import quantstatic as Q
+    hf = _hf_weights()
+    f = _hf_dir(tmp_path, hf)
+    q = _write_gguf(tmp_path / "q.gguf", _convert(hf))
+    decl = {"kbi_declaration": "0.1", "quantstatic": {"max_tensor_rel_error": 0.5, "allow_unsupported": True}}
+    assert run_quantstatic(f, q, declaration=decl)["results"]["verdict"] == "consistent_with_self_measurement"
+    real = Q._quant_kind
+    monkeypatch.setattr(Q, "_quant_kind", lambda full, fn, quant, qn: "unsupported" if qn == "blk.0.attn_q_norm.weight"
+                        else real(full, fn, quant, qn))
+    res = run_quantstatic(f, q, declaration=decl)["results"]
+    assert res["verdict"] == "not_judged" and res["counts"]["unsupported"] == 1
+    dc = res["declaration_check"]
+    assert dc["coverage"]["uncovered"][Q.SYNTH_UNREADABLE_UNIT].startswith("1 tensor(s)")
+    assert "1 quantization type(s) or tensor group(s) are not covered" in dc["not_judged_reason"]
+    assert any("stored in a type whose values" in v for v in res["verdict_notes"])
+    decl["quantstatic"].pop("allow_unsupported")
+    assert run_quantstatic(f, q, declaration=decl)["results"]["verdict"] == "fail"
+
+
 def test_tampered_values_are_not_passed(tmp_path):
     hf = _hf_weights()
     f = _hf_dir(tmp_path, hf)
@@ -567,6 +672,13 @@ def test_block_count_out_of_range_and_small(tmp_path):
     f = _hf_dir(tmp_path, hf)
     res = run_quantstatic(f, _write_gguf(tmp_path / "q0.gguf", _convert(hf), n_blocks=0))["results"]
     assert res["counts"]["matched"] == 0 and res["mapping"]["note"] == ige.MAP_NOTE_BLOCK_COUNT
+    from unittest import mock
+    real = ig.GGUFIndex.field
+    for value, shown in (("9" * 63, "'" + "9" * 63 + "... (65 characters)"), ("x", "'x'"), (True, "True"),
+                         (np.int64(-1), -1), (10 ** 9, 10 ** 9)):
+        with mock.patch.object(ig.GGUFIndex, "field", lambda g, k: value if k.endswith("block_count") else real(g, k)):
+            m = run_quantstatic(f, str(tmp_path / "q0.gguf"))["results"]["mapping"]
+        assert (m["note"], m["block_count"]) == (ige.MAP_NOTE_BLOCK_COUNT, shown)
     res = run_quantstatic(f, _write_gguf(tmp_path / "q1.gguf", _convert(hf), n_blocks=1))["results"]
     # 層 1 の名前は表に無い: どちらの側も対応しない (合成も層 0 の分だけ)
     assert res["mapping"]["arch_rules"]["synthesized"]["n_tensors"] == 2
@@ -581,6 +693,9 @@ def test_block_count_out_of_range_and_small(tmp_path):
     ('{"text_config": {"head_dim": 16, "qk_scale_factor": 1e39}}', "is not a finite number in float32"),
     ('{"text_config": "x", "head_dim": 16}', "has no qk_scale_factor"),
     ('[1, 2]', "is not a JSON object"),
+    ('{"text_config": {"head_dim": 16, "qk_scale_factor": "' + "9" * 62 + '"}}', "'" + "9" * 62 + "' is not a finite number"),
+    ('{"text_config": {"head_dim": 16, "qk_scale_factor": "' + "9" * 63 + '"}}',
+     "'" + "9" * 63 + "... (65 characters) is not a finite number"),
 ])
 def test_unusable_config_values(tmp_path, text, why):
     hf = _hf_weights()

@@ -38,13 +38,16 @@ NOT_APPLICABLE_NOTE = {
 GUIDE = {
     "format_not_inspected": {
         "ja": {
-            "meaning": "Assay が中身を検査しない形式のファイル (ONNX・Keras・TensorRT など、zip 以外のアーカイブ、または pickle 系の"
-                       "拡張子なのに中身が別の形式のもの)。所見ではなく、確かめた範囲の申告。",
+            "meaning": "Assay が中身を検査しない形式のファイル (ONNX・Keras・TensorRT など、独自形式など未知の拡張子の "
+                       "1MiB 以上のもの、zip 以外のアーカイブ、または pickle 系の拡張子なのに中身が別の形式のもの)。所見ではなく、確かめた範囲の申告。",
             "impact": "そのファイルに仕掛けや書き換えがあっても、この検査では分からない。そのファイルを使わないなら影響は無い。",
             "action": "これらの形式の中身を検査するオプションは無い。使わないファイルなら配布物から除いて再実行すれば行は"
                       "消える。使うなら、その形式を読み込まずに調べられる別の道具で確かめる。",
             "by_source": {
                 "extension": "拡張子 (`.onnx`・`.h5`・`.keras`・`.pb`・`.engine` など) で判定した。使わない形式なら除けば消える。",
+                "unknown_extension": "Assay が種類を決められない拡張子・名前の、1MiB 以上のファイル (独自形式の重みなど)。項目の "
+                                     "note に先頭のバイト列による形式の判定がある。原盤と同じファイルでも載る。何のファイルかを"
+                                     "配布元の説明で確かめる。",
                 "known_nonpickle_weight_format": "OpenVINO IR・CoreML の重みと認識した (pickle ではない)。その形式を使わない"
                                                  "なら除けば消える。",
                 "pickle_extension_other_format": "pickle 系の拡張子なのに中身が別の形式 (warning の所見も出ている)。拡張子と"
@@ -57,7 +60,8 @@ GUIDE = {
             },
         },
         "en": {
-            "meaning": "a file in a format whose contents Assay does not inspect (ONNX, Keras, TensorRT, ..., an archive "
+            "meaning": "a file in a format whose contents Assay does not inspect (ONNX, Keras, TensorRT, ..., a "
+                       "file of 1 MiB or more with an unknown extension such as a custom format, an archive "
                        "other than zip, or a file with a pickle extension whose contents are another format); this is a statement of what was "
                        "checked, not a finding",
             "impact": "tampering inside this file would not be visible to this check; no effect if the file is not used",
@@ -67,6 +71,10 @@ GUIDE = {
             "by_source": {
                 "extension": "identified by extension (.onnx, .h5, .keras, .pb, .engine, ...); removing an unused file "
                              "removes the row",
+                "unknown_extension": "a file of 1 MiB or more whose extension or name Assay cannot classify (weights in a "
+                                     "custom format, ...); the note of the item gives the format judged from the first "
+                                     "bytes; listed even if the file is identical to the base; check in the "
+                                     "distributor's description what it is",
                 "known_nonpickle_weight_format": "recognized as OpenVINO IR / CoreML weights (not a pickle); removing "
                                                  "them removes the row if that format is not used",
                 "pickle_extension_other_format": "pickle extension but another format inside (a warning is also "
@@ -95,7 +103,7 @@ GUIDE = {
                                                "重複など)。detail の reason と unknown_types を見る。",
                 "safetensors_structure_undetermined": "safetensors のヘッダかテンソルの範囲を判定できなかった。取得し直しても"
                                                       "変わらなければ配布元に確かめる。",
-                "gguf_unreadable": "GGUF のメタデータを読めなかった (所見のパスが原盤側のこともある)。原盤側なら原盤を"
+                "gguf_unreadable": "GGUF のメタデータを読めなかった (原盤側のファイルは path が base: で始まる)。原盤側なら原盤を"
                                    "取得し直す。",
             },
         },
@@ -111,7 +119,7 @@ GUIDE = {
                                                "names, ...); see reason and unknown_types in the detail",
                 "safetensors_structure_undetermined": "safetensors header or tensor ranges undetermined; ask the "
                                                       "distributor if fetching again does not change it",
-                "gguf_unreadable": "GGUF metadata unreadable (the path may be on the base side); if so, fetch the base "
+                "gguf_unreadable": "GGUF metadata unreadable (the path starts with base: for a file on the base side); if so, fetch the base "
                                    "again",
             },
         },
@@ -133,6 +141,11 @@ GUIDE = {
                                           "は上限では消えないので、読み込まずに人が確かめる。",
                 "chat_template_not_scanned": "chat template の目印の走査が照合の手数の上限で止まった。上限を変える"
                                              "オプションは無い。テンプレートを人が読み、確かめるまで描画しない。",
+                "json_nesting_too_deep": "JSON の入れ子が 100 段より深いので、それより深い部分 (JSON として読めないほど深ければ"
+                                         "全体) は比べていない。上限を変えるオプションは無い。そのファイルをテキストとして開いて"
+                                         "確かめる。",
+                "json_unreadable": "JSON のオブジェクトとして読めないので、中身を検査していない (原盤側のファイルは path が base: で"
+                                   "始まる)。取得し直して配布元のハッシュと照合し、再実行すれば消えることがある。",
                 "byte_scan_limit": "GGUF のすき間や、拡張子と中身が合わないファイルの走査は、1 か所につき先頭 64MiB と"
                                    "末尾 1MiB だけを読む。この上限を変えるオプションは無く、この版では行は消えない。"
                                    "detail の scanned_bytes と所見を確かめる。",
@@ -156,6 +169,12 @@ GUIDE = {
                 "chat_template_not_scanned": "the chat template marker scan stopped at the limit on matching steps; "
                                              "there is no option to change it; read the template by hand and do not "
                                              "render it until it is checked",
+                "json_nesting_too_deep": "JSON nested deeper than 100 levels; the deeper part (or the whole file, if it is "
+                                         "too deep to be parsed as JSON) was not compared; there is no option to change "
+                                         "the limit; open the file as text and check it",
+                "json_unreadable": "not readable as a JSON object, so its contents were not inspected (the path starts with "
+                                   "base: for a file on the base side); fetching it again, comparing it with the hash "
+                                   "published by the distributor and running again may remove the row",
                 "byte_scan_limit": "GGUF gaps and files whose extension does not match their contents are scanned "
                                    "only in the first 64MiB and the last 1MiB of each region; there is no option to "
                                    "change this, so the row stays in this version; see scanned_bytes and the finding",
@@ -290,6 +309,12 @@ GUIDE = {
                                                         "あれば、それを原盤にすれば消える。",
                 "gguf_no_counterpart": "原盤のフォルダに、同じパスの GGUF も tokenizer のファイルも無かった。同じパスの GGUF "
                                        "か、tokenizer のファイルを含む原盤のフォルダを渡せば消える。",
+                "gguf_tokens_not_compared_to_base": "原盤に tokenizer.json が無い・2 つ以上あって決められない・読めないので、GGUF の"
+                                                    "語彙を比べていない (warning の所見も出ている)。tokenizer.json を直下に含む"
+                                                    "原盤のフォルダを渡せば消える。",
+                "gguf_chat_template_not_compared_to_base": "GGUF のテンプレートと比べる相手が原盤に無いか、サブフォルダに 2 つ以上"
+                                                           "あって決められない (warning の所見も出ている)。原盤がもともと"
+                                                           "テンプレートを持たないなら、行は消えない。",
                 "gguf_not_inspected": "gguf パッケージが無いので tokenizer とメタデータを比べていない (構造とテンプレートは"
                                       "見た)。`pip install '.[gguf]'` で入れて再実行すれば消える。",
             },
@@ -313,6 +338,14 @@ GUIDE = {
                                                         "were); using the draft model's own base removes the row",
                 "gguf_no_counterpart": "the base folder had neither a GGUF at the same path nor tokenizer files; give "
                                        "a base with a GGUF at the same path or with tokenizer files",
+                "gguf_tokens_not_compared_to_base": "the base has no tokenizer.json, has two or more to choose from, or it is "
+                                                    "unreadable, so the GGUF vocabulary was not compared (a warning is "
+                                                    "also reported); give a base folder with tokenizer.json at the top "
+                                                    "level",
+                "gguf_chat_template_not_compared_to_base": "the base has no chat template to compare the GGUF template "
+                                                           "with, or has two or more in subfolders to choose from (a "
+                                                           "warning is also reported); the row stays if the base has "
+                                                           "no template of its own",
                 "gguf_not_inspected": "the gguf package is missing, so tokenizer and metadata were not compared "
                                       "(structure and template were checked); install it with `pip install '.[gguf]'` "
                                       "and run again",
@@ -351,7 +384,7 @@ GUIDE = {
 def source_class(reason: str, source: str) -> str | None:
     """項目の source (所見の種類、``tool:status`` など) を、対処の書き分けの種類に読み替える。書き分けの無い理由は None。"""
     if reason == "scan_truncated":
-        if source in ("pickle_scan_incomplete", "chat_template_not_scanned"):
+        if source in ("pickle_scan_incomplete", "chat_template_not_scanned", "json_nesting_too_deep", "json_unreadable"):
             return source
         return "byte_scan_limit"
     if reason == "external_scanner":

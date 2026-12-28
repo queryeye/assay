@@ -107,7 +107,8 @@ class GenericAdapter:
         パスの先頭要素 ("model") はモデルのオブジェクト自身を指す。途中で属性が無ければ
         ``AttributeError`` (別の系統のモデルを誤ったアダプタで読んだ可能性があるので推測で続けない)。"""
         if not self.layer_path:
-            raise ValueError(f"adapter {self.name!r} has no layer_path (resolving the layer modules needs a family adapter)")
+            raise ValueError(f"no known location of the decoder layers for this structure (adapter {self.name!r}); only "
+                             "the Llama structure and the multimodal Gemma 4 structure are known")
         parts = self.layer_path.split(".")
         obj = model
         for i, a in enumerate(parts[1:], 1):

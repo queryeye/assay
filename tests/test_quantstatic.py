@@ -3161,9 +3161,9 @@ def test_unknown_ggml_type_number_is_rephrased(tmp_path, capsys):
     from importlib.metadata import version
     ver = version("gguf")
     for lang, orig, hint in (
-            ("ja", "kbi quant: 検査の途中で失敗しました: ValueError: ",
+            ("ja", "kbi quant static: 検査の途中で失敗しました: ValueError: ",
              f"この GGUF のテンソルの型の番号 {num} を、入っている gguf パッケージ (版 {ver}) が知らない"),
-            ("en", "kbi quant: failed during the check: ValueError: ",
+            ("en", "kbi quant static: failed during the check: ValueError: ",
              f"the installed gguf package (version {ver}) does not know the tensor type number {num} in this GGUF")):
         rc, _, err = _cli(["--lang", lang, "quant", "static", str(tmp_path / "f.gguf"), str(tmp_path / "q.gguf"),
                            "-o", str(tmp_path / "r.json"), "-q"], capsys)

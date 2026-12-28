@@ -66,7 +66,8 @@ def test_options_named_in_guide_exist():
 def test_every_source_maps_to_a_written_case():
     """coverage_gaps が出しうる source は、書き分けのある理由ではどれかの場合に当たる。"""
     srcs = [(r, k) for k, (r, _n) in F._COVERAGE_BY_KIND.items()]
-    srcs += [("format_not_inspected", "extension"), ("not_compared_with_base", "no_base"),
+    srcs += [("format_not_inspected", "extension"), ("format_not_inspected", "unknown_extension"),
+             ("not_compared_with_base", "no_base"),
              ("not_compared_with_base", "gguf_split_continuation"),
              ("scan_truncated", "gguf_padding_nonzero"), ("scan_truncated", "gguf_gap_oversized"),
              ("scan_truncated", "weight_extension_format_mismatch"),
@@ -236,3 +237,9 @@ def test_weights_not_compared_points_to_quant_static_for_quantizations_only():
     assert en.startswith("the files check has no means to compare GGUF tensor data with the base, so the row stays")
     assert "`assay quant static`" in en and "not of a derivative's changes from its base" in en
     assert "this version has no means" not in en
+
+
+def test_scan_truncated_sources_have_their_own_advice():
+    own = ["pickle_scan_incomplete", "chat_template_not_scanned", "json_nesting_too_deep", "json_unreadable"]
+    assert [G.source_class("scan_truncated", s) for s in own] == own
+    assert G.source_class("scan_truncated", "anything_else") == "byte_scan_limit"

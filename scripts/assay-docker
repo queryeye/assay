@@ -28,6 +28,11 @@
 #   ASSAY_DOCKER_PIDS     the limit on processes and threads (default 512)
 #   ASSAY_DOCKER_TMP_SIZE the size of the /tmp tmpfs (default 256m; counted inside the memory limit)
 #   ASSAY_DOCKER_USER     the UID:GID inside the container (default: yours; UID 0 is refused)
+#   ASSAY_DOCKER_GPUS     give the container NVIDIA GPUs: all, a number, or device=0 / device=0,1 (default: none).
+#                         Needs the NVIDIA Container Toolkit and an image with a CUDA build of torch. The other
+#                         restrictions stay, but the process can then reach the GPU driver of the host
+#   OMP_NUM_THREADS, OPENBLAS_NUM_THREADS, GOTO_NUM_THREADS, MKL_NUM_THREADS, BLIS_NUM_THREADS
+#                         passed on to the container when set (a positive integer, or several separated by commas)
 #   ASSAY_DOCKER_DRY_RUN  if 1, print the command, one argument per line, instead of running it
 #
 # The exit code is assay's. A mistake in the arguments to this script itself exits with 2.
@@ -41,11 +46,20 @@ image=${ASSAY_DOCKER_IMAGE:-assay-local}
 memory=${ASSAY_DOCKER_MEMORY:-8g}
 pids=${ASSAY_DOCKER_PIDS:-512}
 tmpsize=${ASSAY_DOCKER_TMP_SIZE:-256m}
+gpus=${ASSAY_DOCKER_GPUS:-}
 user=${ASSAY_DOCKER_USER:-$(id -u):$(id -g)}
 
 [[ $memory =~ ^[1-9][0-9]*[bkmgBKMG]?$ ]] || die "ASSAY_DOCKER_MEMORY must be digits with an optional b/k/m/g: $memory"
 [[ $tmpsize =~ ^[1-9][0-9]*[bkmgBKMG]?$ ]] || die "ASSAY_DOCKER_TMP_SIZE must be digits with an optional b/k/m/g: $tmpsize"
 [[ $pids =~ ^[1-9][0-9]*$ ]] || die "ASSAY_DOCKER_PIDS must be a positive integer: $pids"
+[[ -z $gpus || $gpus =~ ^(all|[1-9][0-9]*|device=[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*)$ ]] \
+  || die "ASSAY_DOCKER_GPUS must be all, a number, or device=ID[,ID...]: $gpus"
+threads=()
+for v in OMP_NUM_THREADS OPENBLAS_NUM_THREADS GOTO_NUM_THREADS MKL_NUM_THREADS BLIS_NUM_THREADS; do
+  [[ -n ${!v:-} ]] || continue
+  [[ ${!v} =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || die "$v must be a positive integer, or several separated by commas: ${!v}"
+  threads+=(-e "$v=${!v}")
+done
 [[ $user =~ ^[0-9]+:[0-9]+$ ]] || die "ASSAY_DOCKER_USER must be UID:GID (numbers): $user"
 uid=${user%%:*}
 [[ $((10#$uid)) -ne 0 ]] || die "refusing to run as UID 0 (root). Run as an ordinary user, or set ASSAY_DOCKER_USER to a non-zero UID:GID"
@@ -103,7 +117,7 @@ while [[ $# -gt 0 ]]; do
       out_arg=$2
       shift 2 ;;
     -h|--help)
-      sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
     --) shift; break ;;
     *) break ;;          # everything from here on is for assay (e.g. --lang en files ...)
@@ -142,7 +156,12 @@ fi
 cmd=("$engine" run --rm --network none --cap-drop ALL --security-opt no-new-privileges --read-only
      --user "$user" --memory "$memory" --memory-swap "$memory" --pids-limit "$pids"
      --tmpfs "/tmp:rw,noexec,nosuid,nodev,size=$tmpsize"
-     -e PYTHONDONTWRITEBYTECODE=1 -e HOME=/tmp)
+     -e PYTHONDONTWRITEBYTECODE=1 -e HOME=/tmp ${threads[@]+"${threads[@]}"})
+if [[ -n $gpus ]]; then
+  # The value of --gpus is itself comma-separated, so a list of devices has to reach docker inside double quotes.
+  [[ $gpus != *,* ]] || gpus="\"$gpus\""
+  cmd+=(--gpus "$gpus")
+fi
 i=0
 for p in ${in_paths[@]+"${in_paths[@]}"}; do
   cmd+=(--mount "type=bind,source=$p,target=/in/${in_names[$i]},readonly")

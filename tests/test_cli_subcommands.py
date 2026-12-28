@@ -16,11 +16,12 @@ PKG = os.path.dirname(os.path.abspath(cli.__file__))
 # files / shape / report だけを含む配布物に入るファイル (パッケージからの相対パス)
 CORE_FILES = ("__init__.py", "__main__.py", "cli.py", "reporting.py",
                  "adapters/__init__.py", "adapters/gemma4.py", "adapters/generic.py", "adapters/llama.py",
-                 "checks/__init__.py", "checks/code_scan.py", "checks/files.py", "checks/shape.py",
+                 "checks/__init__.py", "checks/code_scan.py", "checks/files.py", "checks/shape.py", "checks/shape_adapter.py",
                  "checks/template_markers.py",
-                 "core/__init__.py", "core/coverage_guide.py", "core/declare.py", "core/determinism.py", "core/direction.py",
+                 "core/__init__.py", "core/applicability.py", "core/profile.py", "core/coverage_guide.py", "core/declare.py",
+                 "core/determinism.py", "core/direction.py",
                  "core/finding_guide.py",
-                 "core/gguf_layout.py", "core/io_gguf.py", "core/io_safetensors.py", "core/json_schema.py",
+                 "core/gguf_layout.py", "core/infile.py", "core/io_gguf.py", "core/io_safetensors.py", "core/json_schema.py",
                  "core/limits.py", "core/safetensors_layout.py", "core/safetext.py", "core/svd.py")
 _KEEP = {"checks.files", "checks.shape", "reporting"}
 _LINE = re.compile(r"^    (\S+)(?: {2,}|$)")

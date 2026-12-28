@@ -8,6 +8,7 @@ import os
 
 import numpy as np
 
+from ...core import infile
 from ...core import io_safetensors as io
 from ...core import io_gguf as ig
 from ...core import io_gguf_ext as ige
@@ -43,7 +44,9 @@ def _depth_over(obj, limit: int) -> bool:
 def read_config(path: str) -> tuple:
     """config.json を読む。返り値 (中身か None, 読めなかった理由の文か None)。壊れた JSON・深すぎる入れ子・UTF-8 で
     ない・読めないファイルは、無いのと同じ (None) にして理由を返す (実行は止めない。配布物の不備で検査全体を拒否しない。
-    EXL3 の quantization_config.json の作法と同じ)。"""
+    EXL3 の quantization_config.json の作法と同じ)。名前つきパイプやデバイスは開かない。"""
+    if infile.not_regular(path):
+        return None, CONFIG_UNREADABLE_RULE.format(error=infile.NOT_REGULAR)
     try:
         with open(path, "r", encoding="utf-8-sig") as fh:     # 先頭の BOM は読み飛ばす (無ければ UTF-8 と同じ)
             c = json.load(fh)

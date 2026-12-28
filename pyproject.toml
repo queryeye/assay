@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "queryeye-assay"
-version = "0.2.5"
-description = "Assay: acceptance inspection of derived LLM weights against their declared modifications (files / shape / quant / behavior / report)"
+version = "0.3.0"
+description = "Assay: acceptance inspection of derived LLM weights against their declared modifications (files / shape / quant / behavior / lens / trigger / actprobe / merge / report)"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
@@ -19,9 +19,10 @@ dependencies = [
 gguf = ["gguf>=0.10"]              # assay files で GGUF を比べる、assay quant static で GGUF を読む
 torch = ["torch>=2.1"]             # assay shape --method torch (GPU の経路。既定の numpy 経路では不要)
 # torch と hf で torch の下限が違う: shape の torch の経路は基本的な演算だけを使い、hf の下限は transformers と組み合わせて動作を確かめた版
-# transformers でモデルを実行する検査 (assay behavior、assay quant cross --backend hf)。chat template は Assay が
+# transformers でモデルを実行する検査 (assay behavior・lens・trigger・actprobe、assay quant cross --backend hf)。chat template は Assay が
 # jinja2 で描画する。device_map の指定に accelerate を使う。下限は動作を確かめた版に合わせた (それより古い版は試していない)
-# transformers は、Assay が渡す past_key_values の引数を 5.40 で取り除く予告があるので 5.40 未満。jinja2 は 3.1.6 から
+# transformers は、past_key_values の引数を 5.40 で取り除く予告があり、その版での動作を確かめていないので 5.40 未満 (cache の引数が
+# ある版では、Assay はそちらを使う)。jinja2 は 3.1.6 から
 # (それより前の版はサンドボックスの修正を含まない)
 hf = ["torch>=2.14", "transformers>=5.23,<5.40", "jinja2>=3.1.6", "accelerate>=1.16"]
 # assay quant cross --backend gguf (llama-cpp-python、CPU で動く)。chat template の描画 (jinja2) と GGUF の読み込み (gguf) も入る
@@ -29,7 +30,7 @@ hf = ["torch>=2.14", "transformers>=5.23,<5.40", "jinja2>=3.1.6", "accelerate>=1
 run = ["llama-cpp-python>=0.3.37", "jinja2>=3.1.6", "gguf>=0.10"]
 scan = ["modelscan>=0.8"]          # files 検査の追加の外部スキャナ
 yaml = ["PyYAML>=6"]               # YAML の宣言ファイル (既定は JSON)
-test = ["pytest>=7", "safetensors>=0.4", "gguf>=0.10"]
+test = ["pytest>=7", "safetensors>=0.4", "gguf>=0.10", "jinja2>=3.1.6"]
 
 [project.urls]
 Repository = "https://github.com/queryeye/assay"
@@ -44,7 +45,8 @@ kbi = "kbi.cli:main"     # パッケージ名でも同じ入口
 include = ["kbi*"]
 
 [tool.setuptools.package-data]
-kbi = ["data/prompts/*.jsonl"]     # quant cross と behavior の同梱のプロンプト集合
+# quant cross と behavior の同梱のプロンプト集合と、lens の同梱の語彙群
+kbi = ["data/prompts/*.jsonl", "data/lens/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

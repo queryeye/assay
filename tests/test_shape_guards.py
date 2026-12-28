@@ -302,7 +302,7 @@ def slow(*a, **k):
         time.sleep(30)
     return real(*a, **k)
 S._analyze_2d = slow
-sys.exit(cli.main(sys.argv[1:]))
+sys.exit(cli.main())
 """
 
 
@@ -434,3 +434,64 @@ def test_progress_log_records_come_before_rows_and_enter_the_partial_report(tmp_
         doc = json.load(fh)
     assert doc["diff"] == {"counts": {"changed": 2}} and doc["stage"] == "analysis"
     assert doc["status"] == "incomplete" and doc["verdict"] is None    # 固定のキーは上書きされない
+
+
+# --------------------------------------------------------------------------- アダプタだけのフォルダを渡されたとき
+
+def _adapter_pair(tmp_path, config_in=("deriv",), common=False):
+    b, d = tmp_path / "base", tmp_path / "deriv"
+    b.mkdir()
+    d.mkdir()
+    w = {"model.layers.0.mlp.down_proj.weight": np.ones((4, 4), np.float32)}
+    a = {"base_model.model.layers.0.mlp.down_proj.lora_A.weight": np.ones((2, 4), np.float32)}
+    write_safetensors(str(b / "model.safetensors"), w)
+    write_safetensors(str(d / "adapter_model.safetensors"), {**a, **(w if common else {})})
+    for side in config_in:
+        (tmp_path / side / "adapter_config.json").write_text("{}")
+    return str(b), str(d)
+
+
+@pytest.mark.parametrize("config_in,ja,en", [
+    (("deriv",), "派生がアダプタ", "the derivative is an adapter"), (("base",), "原盤がアダプタ", "the base is an adapter"),
+    (("base", "deriv"), "原盤と派生がアダプタ", "the base and the derivative are adapters")])
+def test_adapter_folder_is_said_on_screen_report_and_merge(tmp_path, capsys, config_in, ja, en):
+    b, d = _adapter_pair(tmp_path, config_in)
+    out = str(tmp_path / "s.json")
+    assert cli.main(["shape", b, d, "-o", out, "-q"]) == 3
+    scr = capsys.readouterr().out
+    assert scr.count("重みは比べていない") == 1 and ja in scr and "no weights were compared" not in scr
+    assert cli.main(["shape", b, d, "-o", out, "-q", "--lang", "en"]) == 3
+    scr = capsys.readouterr().out
+    assert scr.count("no weights were compared") == 1 and en in scr
+    rep = json.load(open(out))
+    r = rep["results"]
+    assert r["verdict"] == "not_judged" and r["adapter_only"] == {"adapter_config_in": list(config_in)}
+    assert r["claim_limits"]["weights_compared"] is False
+    note = [n for n in r["verdict_notes"] if "adapter_config.json" in n]
+    assert len(note) == 1 and "merge the adapter" in note[0]
+    for lang, head, text in (("ja", "重みの比較: **していない**", ja), ("en", "Weight comparison: **not done**", en)):
+        assert cli.main(["report", out, "-o", str(tmp_path / "m.json"), "--lang", lang]) == 3
+        m, md = json.load(open(tmp_path / "m.json")), (tmp_path / "m.md").read_text()
+        wc = m["results"]["weights_comparison"]
+        assert wc["status"] == "not_compared" and wc["compared"] is False and wc["by"] == []
+        first = next(x for x in md.splitlines() if x.startswith(f"- {head}"))
+        assert text in first and (note[0] in md) == (lang == "en")
+        assert m["results"]["checks"][0]["verdict_notes"] == r["verdict_notes"]      # JSON の注記は英語のまま
+        assert md.count("重みは比べていない: " + ja) == (2 if lang == "ja" else 0)      # 重みの比較の行と注記の行
+
+
+def test_adapter_note_only_when_nothing_is_common_and_config_exists(tmp_path):
+    for i, kw in enumerate(({"config_in": ()}, {"common": True})):
+        t = tmp_path / str(i)
+        t.mkdir()
+        r = S.run_shape(*_adapter_pair(t, **kw))["results"]
+        assert "adapter_only" not in r and not any("adapter" in n for n in r["verdict_notes"])
+        assert r["claim_limits"]["weights_compared"] is True
+
+
+def test_adapter_note_survives_rejudging(tmp_path):
+    b, d = _adapter_pair(tmp_path)
+    decl = {"kbi_declaration": "0.1", "changed": {"count": 0}}
+    direct = S.run_shape(b, d, declaration=decl)
+    assert direct["results"]["verdict"] == "fail"                 # 片方だけのテンソルは fail 側の既定 (今までどおり)
+    assert determinism.dumps(S.apply_declaration(S.run_shape(b, d), decl)) == determinism.dumps(direct)

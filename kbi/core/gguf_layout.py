@@ -41,7 +41,7 @@ import os
 import re
 import struct
 
-from . import limits
+from . import infile, limits
 
 GGUF_MAGIC = b"GGUF"
 DEFAULT_ALIGNMENT = 32
@@ -71,7 +71,12 @@ _KV_STRING, _KV_ARRAY = 8, 9
 
 # 文字列の値を取っておくキー (それ以外の文字列・配列は読み飛ばす)
 _KEEP_STRING = re.compile(r"^(tokenizer\.chat_template(\..+)?|general\.architecture)$")
-_KEEP_SCALAR = re.compile(r"^(general\.alignment|split\.(no|count|tensors\.count))$")
+_KEEP_SCALAR = re.compile(r"^(general\.(alignment|file_type)|split\.(no|count|tensors\.count))$")
+# 配列でなければならない KV (語彙) と、その要素の型の番号
+_NUMBER_TYPES = frozenset(_KV_FIXED)
+_VOCAB_ARRAYS = {"tokenizer.ggml.tokens": {_KV_STRING}, "tokenizer.ggml.merges": {_KV_STRING},
+                 "tokenizer.ggml.token_type": _NUMBER_TYPES, "tokenizer.ggml.scores": _NUMBER_TYPES}
+_TEMPLATE_KEY = re.compile(r"^tokenizer\.chat_template(\..+)?$")
 # 役割 (本体・MTP 用・下書き用・mmproj など) の根拠として取っておく KV (``role_kv``。テンプレートとは別に持つ)
 _ROLE_STRING = re.compile(r"^general\.type$")
 _ROLE_SCALAR = re.compile(r"^[^.]+\.(block_count|nextn_predict_layers)$")
@@ -89,6 +94,10 @@ class GGUFLayoutError(ValueError):
     def __init__(self, reason: str, msg: str = ""):
         super().__init__(f"{reason}: {msg}" if msg else reason)
         self.reason = reason
+        self.stage = None                       # "layout" なら、KV は読めて、テンソルの情報から後ろが形式に合わない
+
+
+STRINGS_CHUNK = 1 << 18             # 文字列の配列を読むときに 1 回で読むバイト数
 
 
 class _Reader:
@@ -96,6 +105,8 @@ class _Reader:
         self.fh, self.size, self.e = fh, size, endian
         self.n_array_elements = 0               # KV の配列の要素数の合計 (limits.MAX_GGUF_KV_TOTAL_ELEMENTS まで)
         self.limit_skipped_strings = False      # 読み飛ばす文字列にも長さの上限を当てる (check_kv_limits)
+
+        self.long_string = None                 # 上限より長いのに読み飛ばした最初の文字列の KV の名前
 
     def tell(self) -> int:
         return self.fh.tell()
@@ -114,14 +125,49 @@ class _Reader:
         if limit is not None and n > limit:
             raise GGUFLayoutError("bad_string_length", what)
         self.need(n, what)
-        if keep or self.limit_skipped_strings:
-            # 値として持つ文字列の上限 (読み飛ばすものには、gguf パッケージで開く前の確かめのときだけ使う)
-            if n > limits.MAX_GGUF_KV_STRING_BYTES:
-                raise GGUFLayoutError("kv_string_too_long", what)
+        if n > limits.MAX_GGUF_KV_STRING_BYTES:
+            # 値として持つ文字列の上限 (読み飛ばすものは、gguf パッケージで開く前の確かめのときだけ止める)
+            self._too_long(keep, what)
         if keep:
             return self.fh.read(n)
         self.fh.seek(n, 1)
         return None
+
+    def _too_long(self, keep: bool, what: str) -> None:
+        if keep or self.limit_skipped_strings:
+            raise GGUFLayoutError("kv_string_too_long", what)
+        self.long_string = self.long_string or what
+
+    def strings(self, count: int, what: str, keep: bool) -> list:
+        """文字列を count 個読む (keep が偽なら読み飛ばし、空の並びを返す)。``string(what, keep)`` を count 回呼ぶのと同じ (語彙の
+        配列は数十万個になるので、``STRINGS_CHUNK`` バイトずつ読んで、その中をたどる)。"""
+        fh, size, pos = self.fh, self.size, self.tell()
+        length = struct.Struct(self.e + "Q").unpack_from
+        limit = limits.MAX_GGUF_KV_STRING_BYTES
+        out: list = []
+        buf, at = b"", 0                        # buf[at] がファイルの位置 pos
+        for _ in range(count):
+            if at + 8 > len(buf):
+                if pos + 8 > size:
+                    raise GGUFLayoutError("truncated_header", what)
+                fh.seek(pos)
+                buf, at = fh.read(STRINGS_CHUNK), 0
+            n = length(buf, at)[0]
+            start = at + 8
+            at = start + n
+            pos += 8 + n
+            if pos > size:
+                raise GGUFLayoutError("truncated_header", what)
+            if n > limit:
+                self._too_long(keep, what)
+            if keep:
+                if at > len(buf):               # 読んだ範囲の外まで続く文字列
+                    fh.seek(pos - n)
+                    out.append(fh.read(n))
+                else:
+                    out.append(buf[start:at])
+        fh.seek(pos)
+        return out
 
     def skip(self, n: int, what: str) -> None:
         self.need(n, what)
@@ -157,12 +203,124 @@ def _skip_value(r: _Reader, vtype: int, what: str, depth: int = 0) -> None:
         elif et in (_KV_STRING, _KV_ARRAY):
             if n > (r.size - r.tell()) // 8:
                 raise GGUFLayoutError("bad_array_length", what)
-            for _ in range(n):
-                _skip_value(r, et, what, depth + 1)
+            if et == _KV_STRING:
+                r.strings(n, what, keep=False)
+            else:
+                for _ in range(n):
+                    _skip_value(r, et, what, depth + 1)
         else:
             raise GGUFLayoutError("unknown_kv_type", what)
     else:
         raise GGUFLayoutError("unknown_kv_type", what)
+
+
+def _require_regular(path: str) -> None:
+    """名前つきパイプやデバイスは開かない (開くと止まることがある)。"""
+    if infile.not_regular(path):
+        raise GGUFLayoutError("not_a_regular_file", path)
+
+
+def _open_header(fh, size: int) -> tuple:
+    """magic・版・バイト順・テンソル数・KV 数を読む。(KV の先頭に置いた ``_Reader``, 版, テンソル数, KV 数)。"""
+    if size < 24 or fh.read(4) != GGUF_MAGIC:
+        raise GGUFLayoutError("not_gguf", "magic")
+    raw = fh.read(4)
+    v_le, v_be = struct.unpack("<I", raw)[0], struct.unpack(">I", raw)[0]
+    if v_le in (2, 3):
+        endian, version = "<", v_le
+    elif v_be in (2, 3):
+        endian, version = ">", v_be
+    else:
+        raise GGUFLayoutError("unsupported_version", str(v_le if v_le < 1 << 16 else v_be))
+    r = _Reader(fh, size, endian)
+    n_tensors = r.unpack("Q", "n_tensors")
+    n_kv = r.unpack("Q", "n_kv")
+    if n_tensors > MAX_N_TENSORS:
+        raise GGUFLayoutError("too_many_tensors", str(n_tensors))
+    if n_kv > MAX_N_KV:
+        raise GGUFLayoutError("too_many_kv", str(n_kv))
+    return r, version, n_tensors, n_kv
+
+
+def _bad_value_type(r: _Reader, key: str, vtype: int) -> bool:
+    """種類 (``general.type``)・語彙・チャットテンプレートの KV の型が、決まった型と違うか (値の先頭で呼ぶ。位置は変えない)。
+    空の配列は、要素の型を問わない。"""
+    if key == "general.type" or _TEMPLATE_KEY.match(key):      # 種類が文字列でなければ、何の GGUF かが決まらない
+        return vtype != _KV_STRING
+    want = _VOCAB_ARRAYS.get(key)
+    if want is None:
+        return False
+    if vtype != _KV_ARRAY:
+        return True
+    pos = r.tell()
+    et, n = r.unpack("I", key), r.unpack("Q", key)
+    if et == _KV_ARRAY:                                 # 入れ子の配列は、葉の値の型を見る
+        r.fh.seek(pos)
+        counted = r.n_array_elements
+        v = _read_value(r, vtype, key)
+        r.n_array_elements = counted                    # この後もう一度読むので、2 重に数えない
+        bad = v is UNDECODABLE and _KV_STRING not in want or v is not UNDECODABLE and any(
+            isinstance(x, str) != (_KV_STRING in want) for x in v)
+    else:
+        bad = n > 0 and et not in want
+    r.fh.seek(pos)
+    return bad
+
+
+def _first_bad_type(bad: set) -> tuple | None:
+    """型の違う KV の名前の集合 → ("bad_kv_type", 名前) (種類、語彙、チャットテンプレートの順で最初のもの) か None。"""
+    order = ["general.type", *_VOCAB_ARRAYS]
+    k = min(bad, key=lambda k: (order.index(k) if k in order else len(order), k), default=None)
+    return None if k is None else ("bad_kv_type", k)
+
+
+def _read_tensor_infos(r: _Reader, n_tensors: int) -> tuple:
+    """KV の後ろのテンソルの情報を読む。([(名前, 型名, offset, バイト数)], ggml の上限を超える次元数のものの数, 最大の次元数)。"""
+    tensors = []
+    n_many, max_nd = 0, 0
+    for _ in range(n_tensors):
+        name = r.string("tensor name", keep=True, limit=MAX_KEY_LEN).decode("utf-8", errors="replace")
+        nd = r.unpack("I", "n_dims")
+        if nd > MAX_DIMS:
+            raise GGUFLayoutError("too_many_dims", str(nd))
+        max_nd = max(max_nd, nd)
+        if nd > GGML_MAX_DIMS:
+            n_many += 1
+        ne = 1
+        for _ in range(nd):
+            ne *= r.unpack("Q", "dim")
+        t = r.unpack("I", "tensor type")
+        off = r.unpack("Q", "tensor offset")
+        info = GGML_TYPES.get(t)
+        if info is None:
+            tensors.append((name, f"type_{t}", off, None))
+            continue
+        tname, bs, ts = info
+        if ne % bs:
+            raise GGUFLayoutError("bad_block_multiple", tname)
+        tensors.append((name, tname, off, ne // bs * ts))
+    return tensors, n_many, max_nd
+
+
+def _layout(path, size, version, endian, n_kv, header_end, tensors, n_many, max_nd, *, templates, scalars, arch, role_kv,
+            has_tokens, kv_error) -> dict:
+    """``read_layout`` の戻り値を組み立てる。整列の単位が 2 のべきでなければ ``GGUFLayoutError``。"""
+    al = scalars.get("general.alignment")
+    if al is None:
+        alignment, al_src = DEFAULT_ALIGNMENT, "default"
+    else:
+        if not isinstance(al, int) or isinstance(al, bool) or al <= 0 or al & (al - 1):
+            raise GGUFLayoutError("bad_alignment", str(al))
+        alignment, al_src = int(al), "general.alignment"
+    data_start = _align(header_end, alignment)
+    split = {k.split(".", 1)[1]: scalars[k] for k in sorted(scalars) if k.startswith("split.")}
+    return {"version": version, "endian": "little" if endian == "<" else "big",
+            "n_tensors": len(tensors), "n_kv": n_kv, "alignment": alignment, "alignment_source": al_src,
+            "header_end": header_end, "data_start": data_start, "file_size": size,
+            "templates": templates, "architecture": arch, "split": split or None,
+            "file_type": scalars.get("general.file_type"),
+            "tensors": tensors, "n_many_dims": n_many, "max_n_dims": max_nd, "path": os.path.abspath(path),
+            "role_kv": role_kv, "has_tokens": has_tokens, "kv_error": kv_error}
 
 
 def read_layout(path: str) -> dict:
@@ -171,34 +329,31 @@ def read_layout(path: str) -> dict:
     戻り値: version / endian / n_tensors / n_kv / alignment / alignment_source / header_end (テンソルの
     情報の終わり) / data_start / file_size / templates ({キー: 文字列}) / architecture / split /
     tensors ([(名前, 型名, offset, バイト数)]) / role_kv (役割の根拠: ``general.type``・``{arch}.block_count``・
-    ``{arch}.nextn_predict_layers``) / has_tokens (``tokenizer.ggml.tokens`` があるか)。型が分からないテンソルは
-    バイト数 None。"""
+    ``{arch}.nextn_predict_layers``) / file_type (``general.file_type``。無ければ None) / has_tokens
+    (``tokenizer.ggml.tokens`` があるか) / kv_error (KV が形式に合わなければ (理由コード, KV の名前)。``read_metadata`` が
+    ``GGUFLayoutError`` にするものか、その ``kv_error`` と同じ。無ければ None)。型が分からないテンソルはバイト数 None。
+
+    例外の ``stage`` が "layout" なら、KV は読めて、テンソルの情報か整列の単位が形式に合わない。"""
+    _require_regular(path)
     size = os.path.getsize(path)
     with open(path, "rb", buffering=1 << 20) as fh:
-        if size < 24 or fh.read(4) != GGUF_MAGIC:
-            raise GGUFLayoutError("not_gguf", "magic")
-        raw = fh.read(4)
-        v_le, v_be = struct.unpack("<I", raw)[0], struct.unpack(">I", raw)[0]
-        if v_le in (2, 3):
-            endian, version = "<", v_le
-        elif v_be in (2, 3):
-            endian, version = ">", v_be
-        else:
-            raise GGUFLayoutError("unsupported_version", str(v_le if v_le < 1 << 16 else v_be))
-        r = _Reader(fh, size, endian)
-        n_tensors = r.unpack("Q", "n_tensors")
-        n_kv = r.unpack("Q", "n_kv")
-        if n_tensors > MAX_N_TENSORS:
-            raise GGUFLayoutError("too_many_tensors", str(n_tensors))
-        if n_kv > MAX_N_KV:
-            raise GGUFLayoutError("too_many_kv", str(n_kv))
+        r, version, n_tensors, n_kv = _open_header(fh, size)
         templates, scalars, arch, role_kv, has_tokens = {}, {}, None, {}, False
+        error, bad, keys = None, set(), set()
         for _ in range(n_kv):
             kb = r.string("kv key", keep=True, limit=MAX_KEY_LEN)
             key = kb.decode("utf-8", errors="replace")
             vtype = r.unpack("I", "kv type")
+            if error is None:
+                if kb in keys:
+                    error = ("duplicate_kv_key", key)
+                elif "\ufffd" in key and not _is_utf8(kb):
+                    error = ("bad_key_encoding", "kv key")
+            keys.add(kb)
             if key == "tokenizer.ggml.tokens":
                 has_tokens = True
+            if _bad_value_type(r, key, vtype):
+                bad.add(key)
             if vtype == _KV_STRING and _ROLE_STRING.match(key):
                 role_kv[key] = r.string(key, keep=True).decode("utf-8", errors="replace")
             elif vtype in _KV_FIXED and _ROLE_SCALAR.match(key):
@@ -213,45 +368,24 @@ def read_layout(path: str) -> dict:
                 scalars[key] = r.unpack(_KV_FIXED[vtype], key)
             else:
                 _skip_value(r, vtype, key)
-        tensors = []
-        n_many, max_nd = 0, 0
-        for _ in range(n_tensors):
-            name = r.string("tensor name", keep=True, limit=MAX_KEY_LEN).decode("utf-8", errors="replace")
-            nd = r.unpack("I", "n_dims")
-            if nd > MAX_DIMS:
-                raise GGUFLayoutError("too_many_dims", str(nd))
-            max_nd = max(max_nd, nd)
-            if nd > GGML_MAX_DIMS:
-                n_many += 1
-            ne = 1
-            for _ in range(nd):
-                ne *= r.unpack("Q", "dim")
-            t = r.unpack("I", "tensor type")
-            off = r.unpack("Q", "tensor offset")
-            info = GGML_TYPES.get(t)
-            if info is None:
-                tensors.append((name, f"type_{t}", off, None))
-                continue
-            tname, bs, ts = info
-            if ne % bs:
-                raise GGUFLayoutError("bad_block_multiple", tname)
-            tensors.append((name, tname, off, ne // bs * ts))
-        header_end = r.tell()
-    al = scalars.get("general.alignment")
-    if al is None:
-        alignment, al_src = DEFAULT_ALIGNMENT, "default"
-    else:
-        if not isinstance(al, int) or isinstance(al, bool) or al <= 0 or al & (al - 1):
-            raise GGUFLayoutError("bad_alignment", str(al))
-        alignment, al_src = int(al), "general.alignment"
-    data_start = _align(header_end, alignment)
-    split = {k.split(".", 1)[1]: scalars[k] for k in sorted(scalars) if k.startswith("split.")}
-    return {"version": version, "endian": "little" if endian == "<" else "big",
-            "n_tensors": n_tensors, "n_kv": n_kv, "alignment": alignment, "alignment_source": al_src,
-            "header_end": header_end, "data_start": data_start, "file_size": size,
-            "templates": templates, "architecture": arch, "split": split or None,
-            "tensors": tensors, "n_many_dims": n_many, "max_n_dims": max_nd, "path": os.path.abspath(path),
-            "role_kv": role_kv, "has_tokens": has_tokens}
+                if error is None and r.long_string is not None:
+                    error = ("kv_string_too_long", r.long_string)
+        try:
+            tensors, n_many, max_nd = _read_tensor_infos(r, n_tensors)
+            return _layout(path, size, version, r.e, n_kv, r.tell(), tensors, n_many, max_nd, templates=templates,
+                           scalars=scalars, arch=arch, role_kv=role_kv, has_tokens=has_tokens,
+                           kv_error=error or _first_bad_type(bad))
+        except GGUFLayoutError as e:
+            e.stage = "layout"
+            raise
+
+
+def _is_utf8(b: bytes) -> bool:
+    try:
+        b.decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
 
 
 # 資源の上限に当たる理由コード (check_kv_limits が投げるもの)
@@ -262,7 +396,9 @@ LIMIT_REASONS = frozenset({"too_many_tensors", "too_many_kv", "kv_array_too_long
 def check_kv_limits(path: str) -> None:
     """gguf パッケージ (``GGUFReader``) で開く前の確かめ: KV を値を持たずに読み飛ばし、テンソル数・KV 数・KV の配列の
     要素数・KV の文字列の長さの上限 (``LIMIT_REASONS``) を超えていれば ``GGUFLayoutError``。それ以外の形式の誤り (途中で切れているなど) は
-    ここでは投げず、gguf パッケージの扱いに任せる (読めるかどうかの判定は変えない)。"""
+    ここでは投げず、gguf パッケージの扱いに任せる (読めるかどうかの判定は変えない)。
+    普通のファイルでなければ (名前つきパイプなど) 開かずに ``GGUFLayoutError``。"""
+    _require_regular(path)
     try:
         size = os.path.getsize(path)
         with open(path, "rb", buffering=1 << 20) as fh:
@@ -340,48 +476,62 @@ def _read_value(r: _Reader, vtype: int, what: str, depth: int = 0):
         if et in (_KV_STRING, _KV_ARRAY):
             if n > (r.size - r.tell()) // 8:
                 raise GGUFLayoutError("bad_array_length", what)
+            if et == _KV_STRING:
+                vals = r.strings(n, what, keep=True)
+                try:
+                    for i, b in enumerate(vals):            # 置き換えながら直す (両方の並びを同時に持たない)
+                        vals[i] = b.decode("utf-8")
+                except UnicodeDecodeError:
+                    return UNDECODABLE
+                return vals
             out, bad = [], False
             for _ in range(n):
                 v = _read_value(r, et, what, depth + 1)
                 if v is UNDECODABLE:
                     bad = True
-                elif et == _KV_ARRAY:
-                    if any(x is UNDECODABLE for x in v):
-                        bad = True
-                    out.extend(v)
                 else:
-                    out.append(v)
+                    out.extend(v)
             return UNDECODABLE if bad else out
         raise GGUFLayoutError("unknown_kv_type", what)
     raise GGUFLayoutError("unknown_kv_type", what)
 
 
-def read_metadata(path: str) -> dict:
+def _layout_from_kv(path, r: _Reader, version, n_tensors, kv: dict, types: dict, kv_error) -> dict | None:
+    """KV を読み終えた位置から続きを読み、``read_layout`` と同じ結果を作る (ファイルを 2 回読まないため)。テンソルの情報が
+    形式に合わなければ None。kv: ``read_metadata`` の値、types: {キー: 値の型の番号}。"""
+    strings = {k: v for k, v in kv.items() if types[k] == _KV_STRING and _KEEP_STRING.match(k)}
+    role = {k: v for k, v in kv.items() if (types[k] == _KV_STRING and _ROLE_STRING.match(k))
+            or (types[k] in _KV_FIXED and _ROLE_SCALAR.match(k))}
+    try:
+        if any(v is UNDECODABLE for v in (*strings.values(), *role.values())):
+            return read_layout(path)                    # 読めない文字を置き換えた文字列は、元のバイト列からしか作れない
+        tensors, n_many, max_nd = _read_tensor_infos(r, n_tensors)
+        arch = strings.pop("general.architecture", None)
+        return _layout(path, r.size, version, r.e, len(kv), r.tell(), tensors, n_many, max_nd, templates=strings,
+                       scalars={k: v for k, v in kv.items() if types[k] in _KV_FIXED and _KEEP_SCALAR.match(k)}, arch=arch,
+                       role_kv=role, has_tokens="tokenizer.ggml.tokens" in kv,
+                       kv_error=kv_error)
+    except GGUFLayoutError:
+        return None
+
+
+def read_metadata(path: str, with_layout: bool = False) -> dict:
     """GGUF の KV をすべて読む (テンソルの情報と重み本体は読まない)。形式に合わなければ ``GGUFLayoutError``。
 
     テンソルの型に依存しないので、gguf パッケージが知らない型 (独自の量子化形式) を含む GGUF でも読める。
     戻り値: version / endian / n_tensors / n_kv / kv ({キー: 値}、ファイルの順)。値の形は ``_read_value``。
-    同じキーが 2 回あれば ``duplicate_kv_key`` (gguf パッケージも読み込みを拒む)。"""
+    同じキーが 2 回あれば ``duplicate_kv_key`` (gguf パッケージも読み込みを拒む)。kv_error: 種類・語彙・チャットテンプレートの
+    KV の型が違えば ("bad_kv_type", キー)、無ければ None。lossy: UTF-8 として読めないチャットテンプレートを、読めない文字を
+    置き換えて読んだもの ({キー: 文字列}。kv では ``UNDECODABLE``)。
+    with_layout なら ``layout`` に ``read_layout`` と同じ結果 (テンソルの情報が形式に合わなければ None) も入れる。"""
+    _require_regular(path)
     size = os.path.getsize(path)
     with open(path, "rb", buffering=1 << 20) as fh:
-        if size < 24 or fh.read(4) != GGUF_MAGIC:
-            raise GGUFLayoutError("not_gguf", "magic")
-        raw = fh.read(4)
-        v_le, v_be = struct.unpack("<I", raw)[0], struct.unpack(">I", raw)[0]
-        if v_le in (2, 3):
-            endian, version = "<", v_le
-        elif v_be in (2, 3):
-            endian, version = ">", v_be
-        else:
-            raise GGUFLayoutError("unsupported_version", str(v_le if v_le < 1 << 16 else v_be))
-        r = _Reader(fh, size, endian)
-        n_tensors = r.unpack("Q", "n_tensors")
-        n_kv = r.unpack("Q", "n_kv")
-        if n_tensors > MAX_N_TENSORS:
-            raise GGUFLayoutError("too_many_tensors", str(n_tensors))
-        if n_kv > MAX_N_KV:
-            raise GGUFLayoutError("too_many_kv", str(n_kv))
+        r, version, n_tensors, n_kv = _open_header(fh, size)
         kv: dict = {}
+        types: dict = {}
+        bad: set = set()
+        lossy: dict = {}
         for _ in range(n_kv):
             kb = r.string("kv key", keep=True, limit=MAX_KEY_LEN)
             try:
@@ -391,9 +541,19 @@ def read_metadata(path: str) -> dict:
             vtype = r.unpack("I", "kv type")
             if key in kv:
                 raise GGUFLayoutError("duplicate_kv_key", key)
+            if _bad_value_type(r, key, vtype):
+                bad.add(key)
+            pos = r.tell()
             kv[key] = _read_value(r, vtype, key)
-    return {"version": version, "endian": "little" if endian == "<" else "big",
-            "n_tensors": n_tensors, "n_kv": n_kv, "kv": kv, "path": os.path.abspath(path)}
+            types[key] = vtype
+            if kv[key] is UNDECODABLE and _TEMPLATE_KEY.match(key) and vtype == _KV_STRING:
+                fh.seek(pos)
+                lossy[key] = r.string(key, keep=True).decode("utf-8", errors="replace")
+        err = _first_bad_type(bad)
+        lay = {"layout": _layout_from_kv(path, r, version, n_tensors, kv, types, err)} if with_layout else {}
+    return {"version": version, "endian": "little" if r.e == "<" else "big",
+            "n_tensors": n_tensors, "n_kv": n_kv, "kv": kv, "kv_error": err, "lossy": lossy,
+            "path": os.path.abspath(path), **lay}
 
 
 def split_info(kv: dict) -> dict | None:

@@ -165,6 +165,18 @@ PLAUSIBLE = {
 }
 
 
+# 規則の値がこの範囲の外なら、測った値が何であっても満たされない (上限が、測る値の取りうる最小より小さい・下限が最大より
+# 大きい)。書き間違いなので宣言の誤りにする (``validate``)。緩すぎる側の値 (上の PLAUSIBLE) は、これまでどおり空疎な規則と
+# して数える。("ge", b): b 以上 (上限の規則。[下限, 上限] なら上限の方)、("le", b): b 以下 (下限の規則)
+IMPOSSIBLE = {
+    "per_tensor.rank99_max": ("ge", 0), "per_tensor.top1_energy_min": ("le", 1),
+    "per_tensor.proj_cos_abs_min": ("le", 1), "per_component.proj_cos_abs_min": ("le", 1),
+    "cross_layer.abs_cos_min": ("le", 1), "per_tensor.floor_ratio_max": ("ge", 0),
+    "per_tensor.lowrank_floor_ratio_max": ("ge", 0), "per_tensor.residual_spectral_ratio_max": ("ge", 0),
+    "per_tensor.row_norm_change_max": ("ge", 0),
+}
+
+
 def plausible_range_text(key: str) -> str | None:
     """妥当範囲の説明 (レポート用の短い文字列)。"""
     ent = PLAUSIBLE.get(key)
@@ -255,7 +267,12 @@ def counts_as_content(r: dict) -> bool:
 
 
 class DeclarationError(ValueError):
-    pass
+    """宣言の誤り (CLI の終了コード 2)。文は英語の 1 行で、``ja`` に同じ内容の日本語の 1 行を持つ (CLI の既定の言語の
+    画面で使う。無ければ英語のまま出る)。"""
+
+    def __init__(self, msg: str, ja: str | None = None):
+        super().__init__(msg)
+        self.ja = ja
 
 
 # --------------------------------------------------------------------------- 読み込み
@@ -264,16 +281,32 @@ def _no_dup_pairs(pairs):
     out = {}
     for k, v in pairs:
         if k in out:
-            raise DeclarationError(f"duplicate key in declaration: {k!r}")
+            raise DeclarationError(f"duplicate key in declaration: {k!r}", f"同じ項目が 2 回書かれている: {k!r}")
         out[k] = v
     return out
 
 
 NESTED_TOO_DEEP = "declaration is nested too deeply to be read (a declaration needs only a few levels)"
+NESTED_TOO_DEEP_JA = "入れ子が深すぎて読めない (宣言に要る入れ子は数段だけ)"
+# JSON の構文の誤りの言い換え (標準ライブラリの文 → 日本語。無ければ元の文のまま出す)
+JSON_ERRORS_JA = {
+    "Expecting value": "値があるはずの所に値が無い",
+    "Expecting property name enclosed in double quotes": "項目の名前が、二重引用符で囲まれた形で書かれていない",
+    "Expecting ':' delimiter": "項目の名前の後に ':' が無い",
+    "Expecting ',' delimiter": "区切りの ',' が無い",
+    "Illegal trailing comma before end of object": "'}' の前に余分な ',' がある",
+    "Illegal trailing comma before end of array": "']' の前に余分な ',' がある",
+    "Extra data": "JSON の終わりの後に余分な文字がある",
+    "Unterminated string starting at": "文字列が閉じられていない",
+    "Invalid control character at": "文字列の中に、そのままでは書けない制御文字がある",
+    "Invalid \\escape": "'\\' の後の文字が正しくない",
+    "Invalid \\uXXXX escape": "\\uXXXX の書き方が正しくない",
+}
 
 
 def _reject_constant(name):
-    raise DeclarationError(f"non-finite number {name} is not allowed in a declaration")
+    raise DeclarationError(f"non-finite number {name} is not allowed in a declaration",
+                           f"有限でない数 {name} は宣言に書けない")
 
 
 def loads_json(text: str) -> dict:
@@ -281,9 +314,11 @@ def loads_json(text: str) -> dict:
     try:
         return json.loads(text, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_constant)
     except json.JSONDecodeError as e:
-        raise DeclarationError(f"declaration is not valid JSON: {e}") from e
+        why = JSON_ERRORS_JA.get(e.msg.removesuffix(": "), e.msg)
+        raise DeclarationError(f"declaration is not valid JSON: {e}",
+                               f"JSON として読めない: {why} ({e.lineno} 行目の {e.colno} 文字目)") from e
     except RecursionError as e:                 # 深い入れ子 (実行全体を止めずに理由つきで拒否する)
-        raise DeclarationError(NESTED_TOO_DEEP) from e
+        raise DeclarationError(NESTED_TOO_DEEP, NESTED_TOO_DEEP_JA) from e
 
 
 def _yaml_load(fh):
@@ -300,14 +335,23 @@ def _yaml_load(fh):
         for kn, _ in node.value:
             k = loader.construct_object(kn, deep=deep)
             if k in keys:
-                raise DeclarationError(f"duplicate key in declaration: {k!r}")
+                raise DeclarationError(f"duplicate key in declaration: {k!r}", f"同じ項目が 2 回書かれている: {k!r}")
             keys.add(k)
         return loader.construct_mapping(node, deep=deep)
     _Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
     try:
         return yaml.load(fh, Loader=_Loader)       # noqa: S506 (SafeLoader の派生)
     except RecursionError as e:                 # 深い入れ子 (JSON と同じく理由つきで拒否する)
-        raise DeclarationError(NESTED_TOO_DEEP) from e
+        raise DeclarationError(NESTED_TOO_DEEP, NESTED_TOO_DEEP_JA) from e
+    except (DeclarationError, UnicodeDecodeError):   # 理由は決まっている (後の方は呼び出し側が場所つきで言う)
+        raise
+    except (yaml.YAMLError, TypeError, ValueError, LookupError, AttributeError) as e:   # 構文の誤りと、値にできない書き方
+        mark = getattr(e, "problem_mark", None)     # 構文の誤りの場所 (1 から数える)
+        en, ja = (f" (line {mark.line + 1}, column {mark.column + 1})", f" ({mark.line + 1} 行 {mark.column + 1} 文字目)") \
+            if mark is not None else ("", "")
+        why = "" if isinstance(e, yaml.YAMLError) else ": " + " ".join(str(e).split())[:120]   # 値の誤りは理由も (例: 月の範囲)
+        raise DeclarationError(f"the declaration cannot be read as YAML ({type(e).__name__}{why}){en}",
+                               f"宣言を YAML として読めない ({type(e).__name__}{why}){ja}") from e
 
 
 def load(path: str) -> dict:
@@ -339,39 +383,67 @@ def _is_int(v) -> bool:
     return isinstance(v, int) and not isinstance(v, bool)
 
 
+def _type_ja(v) -> str:
+    """値の JSON での型の名前 (日本語の文の中で使う)。"""
+    if v is None:
+        return " null"
+    return next((n for t, n in ((bool, "真偽値"), ((int, float), "数"), (str, "文字列"), (list, "配列"), (dict, "オブジェクト"))
+                 if isinstance(v, t)), f" {type(v).__name__}")
+
+
+def _check_bounds(path: str, bounds: tuple, v) -> None:
+    """規則の値が、測る値の取りうる範囲から見て成り立ちえない側にあるか (``IMPOSSIBLE`` の表)。{型: 値} の形は値ごとに、
+    [下限, 上限] は上限を見る。"""
+    kind, b = bounds
+    for p, x in ([(f"{path}.{k}", y) for k, y in v.items()] if isinstance(v, dict) else [(path, v)]):
+        top = x[1] if isinstance(x, list) else x
+        if kind == "ge" and top < b:
+            raise DeclarationError(f"{p}: must be >= {b} (the measured value is never below {b}, so this limit can never be "
+                                   f"met) (got {x!r})",
+                                   f"{p}: {b} 以上の数を書く (測る値は {b} を下回らないので、この上限は決して満たされない) "
+                                   f"(書かれているのは {x!r})")
+        if kind == "le" and top > b:
+            raise DeclarationError(f"{p}: must be <= {b} (the measured value is never above {b}, so this limit can never be "
+                                   f"met) (got {x!r})",
+                                   f"{p}: {b} 以下の数を書く (測る値は {b} を超えないので、この下限は決して満たされない) "
+                                   f"(書かれているのは {x!r})")
+
+
 def _check_value(path: str, t, v) -> None:
-    def bad(what):
-        raise DeclarationError(f"{path}: {what} (got {type(v).__name__}: {v!r})"[:300])
+    def bad(what, ja=None):
+        raise DeclarationError(f"{path}: {what} (got {type(v).__name__}: {v!r})"[:300],
+                               f"{path}: {ja} (書かれているのは{_type_ja(v)}: {v!r})"[:300] if ja else None)
     if isinstance(t, tuple) and t[0] == "enum":
         if not isinstance(v, str) or v not in t[1]:
-            bad(f"must be one of {list(t[1])}")
+            bad(f"must be one of {list(t[1])}", f"{list(t[1])} のどれかを書く")
         return
     if t == "str":
         if not isinstance(v, str):
-            bad("must be a string")
+            bad("must be a string", "文字列を書く")
     elif t == "bool":
         if not isinstance(v, bool):
-            bad("must be true or false (a JSON boolean)")
+            bad("must be true or false (a JSON boolean)", "true か false (引用符なし) を書く")
     elif t == "num":
         if not _is_num(v):
-            bad("must be a finite real number")
+            bad("must be a finite real number", "有限の数を書く")
     elif t == "count":
         if not _is_int(v) or v < 0:
-            bad("must be an integer >= 0")
+            bad("must be an integer >= 0", "0 以上の整数を書く")
     elif t == "posint":
         if not _is_int(v) or v < 1:
-            bad("must be an integer >= 1")
+            bad("must be an integer >= 1", "1 以上の整数を書く")
     elif t in ("range", "intrange"):
         ok = (isinstance(v, list) and len(v) == 2
               and all((_is_int(x) if t == "intrange" else _is_num(x)) for x in v))
         if not ok:
             bad("must be a 2-element list [lo, hi] of " + ("integers" if t == "intrange"
-                                                           else "finite real numbers"))
+                                                           else "finite real numbers"),
+                f"[下限, 上限] の 2 要素の配列 ({'整数' if t == 'intrange' else '有限の数'}) を書く")
         if v[0] > v[1]:
-            bad("range must satisfy lo <= hi")
+            bad("range must satisfy lo <= hi", "[下限, 上限] は 下限 <= 上限 の順に書く")
     elif t == "strlist":
         if not (isinstance(v, list) and all(isinstance(x, str) for x in v)):
-            bad("must be a list of strings")
+            bad("must be a list of strings", "文字列の配列を書く")
     elif t in _VALUE_TYPES:                     # 登録した型 (register_value_type)
         _VALUE_TYPES[t](path, v, bad)
     else:                                       # pragma: no cover
@@ -380,12 +452,13 @@ def _check_value(path: str, t, v) -> None:
 
 def validate(d: dict) -> None:
     if not isinstance(d, dict):
-        raise DeclarationError("declaration must be an object")
+        raise DeclarationError("declaration must be an object", "宣言の全体は JSON のオブジェクト ({ … }) で書く")
     if d.get("kbi_declaration") != DECL_VERSION:
-        raise DeclarationError(f"kbi_declaration must be the string {DECL_VERSION!r}")
+        raise DeclarationError(f"kbi_declaration must be the string {DECL_VERSION!r}",
+                               f"kbi_declaration には文字列 {DECL_VERSION!r} を書く")
     unknown = sorted(set(d) - set(_TOP_TYPES) - set(_SECTION_SPECS))
     if unknown:
-        raise DeclarationError(f"unknown keys: {unknown}")   # 綴り違いで照合が黙って抜けるのを防ぐ
+        raise DeclarationError(f"unknown keys: {unknown}", f"知らない項目がある: {unknown}")   # 綴り違いで照合が黙って抜けるのを防ぐ
     if isinstance(d.get("per_tensor"), dict) and "components_max" in d["per_tensor"]:
         raise DeclarationError("per_tensor.components_max は廃止 (K を rank99 から決めなくなったため)。"
                                "当てはめる成分数は per_tensor.fit_components で宣言する")
@@ -393,28 +466,35 @@ def validate(d: dict) -> None:
         if k in d:
             if k == "provenance" and (not isinstance(d[k], str) or d[k] not in PROVENANCE_CLASSES):
                 raise DeclarationError(f"provenance must be one of {list(PROVENANCE_CLASSES)} "
-                                       "(free text goes to provenance_note)")
+                                       "(free text goes to provenance_note)",
+                                       f"provenance には {list(PROVENANCE_CLASSES)} のどれかを書く (自由な説明は "
+                                       "provenance_note に書く)")
             _check_value(k, t, d[k])
     if d.get("provenance") == "independent":
         src = d.get("provenance_source")
         if not isinstance(src, str) or not src.strip():
             raise DeclarationError("provenance 'independent' requires provenance_source "
-                                   "(a URL or the sha256 of the source document)")
+                                   "(a URL or the sha256 of the source document)",
+                                   "provenance が 'independent' なら provenance_source (出所の URL か、文書の sha256) が要る")
         if not _SOURCE_RE.match(src.strip()):
             raise DeclarationError("provenance_source must be an http(s) URL or a sha256 hex digest "
-                                   "('sha256:<64 hex>' or 64 hex digits)")
+                                   "('sha256:<64 hex>' or 64 hex digits)",
+                                   "provenance_source には http(s) の URL か、sha256 ('sha256:<16 進 64 桁>' か 16 進 "
+                                   "64 桁) を書く")
     elif "provenance_source" in d and not d["provenance_source"].strip():
-        raise DeclarationError("provenance_source must not be empty")
+        raise DeclarationError("provenance_source must not be empty", "provenance_source が空")
     for sec, spec in _SECTION_SPECS.items():
         if sec not in d:
             continue
         if not isinstance(d[sec], dict):
-            raise DeclarationError(f"{sec} must be an object")
+            raise DeclarationError(f"{sec} must be an object", f"{sec} はオブジェクト ({{ … }}) で書く")
         bad = sorted(set(d[sec]) - set(spec))
         if bad:
-            raise DeclarationError(f"unknown keys in {sec}: {bad}")
+            raise DeclarationError(f"unknown keys in {sec}: {bad}", f"{sec} に知らない項目がある: {bad}")
         for k, v in d[sec].items():
             _check_value(f"{sec}.{k}", spec[k], v)
+            if f"{sec}.{k}" in IMPOSSIBLE:
+                _check_bounds(f"{sec}.{k}", IMPOSSIBLE[f"{sec}.{k}"], v)
     for sec, fn in _SECTION_VALIDATORS:        # 項目どうしの関係 (登録順。節の型を確かめたあと)
         if sec in d:
             fn(d[sec])
@@ -423,18 +503,20 @@ def validate(d: dict) -> None:
 # --------------------------------------------------------------------------- 節と型の登録
 
 def register_value_type(name: str, fn) -> None:
-    """宣言の値の型 ``name`` を足す。``fn(path, value, bad)`` は値を確かめ、誤りなら ``bad(説明)``
+    """宣言の値の型 ``name`` を足す。``fn(path, value, bad)`` は値を確かめ、誤りなら ``bad(英語の説明, 日本語の説明)``
     (DeclarationError を送出する) か DeclarationError を送出する。"""
     if name in _VALUE_TYPES:
         raise ValueError(f"value type {name!r} is already registered")
     _VALUE_TYPES[name] = fn
 
 
-def register_section(name: str, spec: dict, validator=None, plausible: dict | None = None) -> None:
+def register_section(name: str, spec: dict, validator=None, plausible: dict | None = None,
+                     impossible: dict | None = None) -> None:
     """宣言の節 ``name`` ({項目: 型}) を足す (検査ごとの節。照合は検査側が行う)。
 
     validator: 節の項目どうしの関係を確かめる関数 (節の値を受け取り、誤りなら DeclarationError)。型の検証のあと、
-    登録順に呼ぶ。plausible: その節の中身の規則の値の妥当範囲 ({"節.項目": (種類, 境界)}。``PLAUSIBLE`` に足す)。"""
+    登録順に呼ぶ。plausible: その節の中身の規則の値の妥当範囲 ({"節.項目": (種類, 境界)}。``PLAUSIBLE`` に足す)。
+    impossible: 成り立ちえない値の境界 (同じ形。``IMPOSSIBLE`` に足す)。"""
     if name in _SECTION_SPECS or name in _TOP_TYPES:
         raise ValueError(f"declaration section {name!r} is already registered")
     _SECTION_SPECS[name] = spec
@@ -444,6 +526,7 @@ def register_section(name: str, spec: dict, validator=None, plausible: dict | No
         if k in PLAUSIBLE:
             raise ValueError(f"plausible range {k!r} is already registered")
         PLAUSIBLE[k] = v
+    IMPOSSIBLE.update(impossible or {})
 
 
 # --------------------------------------------------------------------------- 判定の共通部分
@@ -531,7 +614,10 @@ def finalize(decl: dict, rules: list, undeclared: list, extra: dict | None = Non
     elif uncovered:
         verdict = "not_judged"
         items = sorted(uncovered)
-        reason = (f"{len(items)} {(coverage or {}).get('unit', 'unit')}(s) are not covered by any "
+        unit = (coverage or {}).get("unit", "unit")
+        if unit == "quantization type" and any("tensors" in u for u in items):
+            unit = "quantization type(s) or tensor group"     # 型の名前ではない単位 ("unquantized tensors" など) が入る
+        reason = (f"{len(items)} {unit}(s) are not covered by any "
                   f"declared content rule: " + ", ".join(items[:10])
                   + (" ..." if len(items) > 10 else ""))
     elif prov == "independent":
@@ -601,7 +687,7 @@ def strip_covers(rules: list) -> None:
 # --------------------------------------------------------------------------- shape の照合
 
 # shape の行の status のうち「解析できなかった変更」(changed.unanalyzed に数える)
-UNANALYZED_STATUSES = ("skipped_dtype_or_shape", "skipped_memory", "skipped_too_large")
+UNANALYZED_STATUSES = ("skipped_dtype_or_shape", "skipped_memory", "skipped_too_large", "skipped_adapter_unsupported")
 
 def _rule(name, checked, failures, declared, source="declared", kind=CONTENT, covers=None,
           restated=False, vacuous=None):

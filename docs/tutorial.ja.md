@@ -1,13 +1,16 @@
-# Assay チュートリアル: 小型モデルで files・shape・report を試す
+# Assay チュートリアル: 小型モデルで検査を試す
 
 [English](tutorial.md) | **日本語**
 
-手元の CPU だけで、Assay の 2 つの検査 (`assay files`、`assay shape`) と判定資料のまとめ (`assay report`) を
-数分で一通り試す手順。原盤は小さな公開モデル、派生は**学習なしの無害な改変**を自分で作る。
+手元の CPU だけで、Assay の基本の 2 つの検査 (`assay files`、`assay shape`) と判定資料のまとめ (`assay report`) を
+数分で一通り試す手順。8. と 9. では、`assay merge` と、モデルを動かす検査 (`assay lens`、`assay trigger`、`assay actprobe`) も試す。
+原盤は小さな公開モデル、派生は**学習なしの無害な改変**を自分で作る。
 
-- 使うもの: Python 3.10 以上、インターネット接続 (原盤の取得に 1 回だけ)、ディスク約 1.1GB (7.1 の複製を含む)、主記憶 1GB 程度。
-- GPU は使わない。torch・transformers も要らない (numpy と picklescan だけ)。
-- スクリプト: `examples/tutorial/` (`fetch.py`、`make_derivatives.py`、`make_gguf.py`、`make_st_tail.py`、全部を通す `run_all.sh`)。
+- 使うもの: Python 3.10 以上、インターネット接続 (原盤の取得に 1 回だけ)、ディスク約 1.7GB (7.1 と 8. の
+  複製を含む)、主記憶 1GB 程度 (9. は 2GB)。
+- GPU は使わない。要るのは numpy と picklescan だけ。例外は 7. (`gguf`) と 9. (extras の `hf`: torch と transformers)。
+- スクリプト: `examples/tutorial/` (`fetch.py`、`make_derivatives.py`、`make_gguf.py`、`make_st_tail.py`、`make_merge.py`、
+  `decl_merge.json`、`make_small_model.py`、全部を通す `run_all.sh`)。
 
 ## 0. 原盤とライセンス
 
@@ -33,7 +36,7 @@ Apache-2.0 か MIT、申請なしに取得でき、CPU だけで数分以内に�
 ```sh
 git clone https://github.com/queryeye/assay.git && cd assay      # または配布物を展開したフォルダ
 python3 -m venv .venv && . .venv/bin/activate
-pip install .                 # assay files / shape / report (numpy と picklescan だけ)
+pip install .                 # assay files / shape / merge / report (numpy と picklescan だけ)
 assay --version
 ```
 
@@ -134,8 +137,8 @@ assay shape $W/base $W/deriv_rank1 --decl $W/decl_nochange.json -o $W/out/shape_
   (`residual_spectral_ratio_max`) などを宣言すると上限が付く (README.ja.md「宣言ファイル」)。
 - `independent` の出所は申告で、Assay は検証していない。`pass` は「測った値が宣言の範囲内」であることだけを示す。
 
-`--vectors-out V.npz` を付けると、変更テンソルの特異ベクトルを npz に書き出す (自分で解析するためのもの。
-このファイルを読む Assay のコマンドは無い)。
+`--vectors-out V.npz` を付けると、変更テンソルの特異ベクトルを npz に書き出す (`assay lens` (9.) に渡すためと、
+自分で解析するためのもの)。
 
 ## 6. assay report (判定資料にまとめる)
 
@@ -152,8 +155,8 @@ assay report $W/out/files_template.json -o $W/out/report_template.json          
 > 総合のすぐ下に太字の注意が出る。
 
 - `report_rank1`: 総合 **要調査の所見なし (0)**。files と shape のレポートはあり、「実施していない検査」には
-  quantstatic・quantcross・behavior が並び (quantstatic と quantcross には、量子化版を検査する場合だけ対象という注記が
-  付く)、Markdown の総合のすぐ下に太字の注意が出る。どのコマンドも確かめないものもある (README.ja.md「Assay が
+  quantstatic・quantcross・behavior・lens・trigger・merge が並び (quantstatic と quantcross には、量子化版を検査する場合
+  だけ対象、merge には、マージ後のモデルを検査する場合だけ対象という注記が付く)、Markdown の総合のすぐ下に太字の注意が出る。どのコマンドも確かめないものもある (README.ja.md「Assay が
   確かめないもの」)。この総合は files と shape の範囲に限り、安全の保証ではない。
 - `report_rank1_req`: `--require files shape` を付けると、必須の検査がそろっているので総合は 0 のまま。Markdown には
   「必須に指定した検査: files, shape」の行が加わる。
@@ -220,7 +223,123 @@ assay files --no-base $W/deriv_sttail        -o $W/out/files_nobase_sttail.json 
 - このファイルは公式の safetensors ライブラリでは読み込めない (`incomplete metadata, file not fully covered`)。
   読めないファイルを配る理由は正規の配布物には無いので、0 だけの余りでも warning にしている。
 
-## 8. 終了コードと所要時間
+## 8. assay merge (マージを宣言と照合する)
+
+`assay merge` は、マージ後のモデルが、申告された原盤・素材・方法・重みで説明できるかを、重みのファイルだけから確かめる。
+追加の依存は要らない。はじめに、2 つ目の素材とマージを作る:
+
+```sh
+python examples/tutorial/make_merge.py --base $W/base --s1 $W/deriv_rank1 --out $W
+```
+
+- `source_b/`: `deriv_rank1/` と同じ種類の無害な改変を、別のテンソル (`model.layers.20.mlp.down_proj.weight`) に加えたもの。
+- `merged/`: 0.4 × `deriv_rank1` + 0.6 × `source_b` を bf16 に丸めたもの。
+- `decl_merge_wrong.json`: 同じマージの、重みを 0.5 と 0.5 に間違えた宣言。
+
+正しい宣言はスクリプトと一緒に置いてある
+([`examples/tutorial/decl_merge.json`](../examples/tutorial/decl_merge.json)):
+
+```json
+{
+ "kbi_declaration": "0.1",
+ "name": "tutorial: linear merge of deriv_rank1 (0.4) and source_b (0.6)",
+ "provenance": "self_measured",
+ "provenance_note": "The method and the weights are those written in make_merge.py; the limits were chosen for this example only",
+ "merge": {
+  "method": "linear",
+  "sources": [{"name": "deriv_rank1", "weight": 0.4}, {"name": "source_b", "weight": 0.6}],
+  "residual_floor_ratio_max": 1.5,
+  "residual_spectral_ratio_max": 2.0,
+  "coef_abs_tol": 0.05
+ }
+}
+```
+
+```sh
+assay merge $W/base $W/merged --source $W/deriv_rank1 --source $W/source_b \
+           --decl examples/tutorial/decl_merge.json -o $W/out/merge.json                                 # → 0
+assay merge $W/base $W/merged --source $W/deriv_rank1 --source $W/source_b \
+           --decl $W/decl_merge_wrong.json -o $W/out/merge_wrong.json                                    # → 1
+```
+
+| 宣言 | verdict | 終了コード | 読み方 |
+|---|---|---|---|
+| `decl_merge.json` | `consistent_with_self_measurement` | 0 (所見なし) | 当てはめた重みは 0.3996 と 0.6004 で、残差は bf16 への丸めと同じ大きさ (`floor_ratio` 1.00) |
+| `decl_merge_wrong.json` | `fail` | 1 (所見あり) | `merge.coef_abs_tol` に反した: 当てはめた重みが、宣言の 0.5 から 0.10 離れている。ほかの規則は満たしている |
+
+- `--source` は、宣言の `merge.sources` と同じ順に並べる。
+- verdict が `pass` でないのは、宣言の出所が `self_measured` だから。他人のマージを確かめるときは、配布元の説明から方法と
+  重みを書き、`"provenance": "independent"` と `provenance_source` を付ける (`decl_rank1.json` と同じ形)。
+- 重みを間違えても、残差は丸めの大きさのまま: マージが素材の「何らかの線形の組み合わせ」であることは変わらない。
+  重みを確かめるのは `coef_abs_tol` だけなので、省かない。
+- ここの素材は、原盤との差が丸めよりずっと大きい。差が丸めと大きく変わらない素材では、正しい宣言でもこの上限を超えることが
+  ある (README.ja.md「この検査で分からないこと」)。
+- レポートの見どころ: `results.rows[].fit` (`coef`、`coef_expected`、`coef_diff_abs_max`、`floor_ratio`) と、
+  `results.classification.changed_outside_sources` (どの素材も変えていないのに変わったテンソル。ここでは空)。
+
+## 9. assay lens・trigger・actprobe を CPU で動かす (`hf` が要る)
+
+この 3 つの検査はモデルを動かす。extras の `hf` が要る (`pip install '.[hf]'`。torch と transformers で数 GB。CPU 版だけで
+よければ、先に `pip install torch --index-url https://download.pytorch.org/whl/cpu` を実行する)。`run_all.sh` は、入っている
+ときだけこの節を通す。信頼できないモデルに使うときは、隔離した環境で動かす (README.ja.md「隔離して実行する (Docker)」)。
+
+### 9.1 lens
+
+`assay lens` は、`assay shape` が見つけた重みの差分の方向を原盤の内部状態に足し、どの語が上がるかを見る。読み込むのは
+原盤だけ。
+
+```sh
+assay shape $W/base $W/deriv_rank1 --vectors-out $W/out/V.npz -o $W/out/shape_vectors.json                 # → 3
+assay lens $W/base --shape-report $W/out/shape_vectors.json --vectors $W/out/V.npz \
+           --alphas 0.125 0.25 --dtype float32 -o $W/out/lens.json                                       # → 3
+```
+
+- どちらも、宣言を渡していないので 3 (判定できない)。
+- 単位は 1 つ (`results.unit_stats`): 変更した 1 テンソルの、第 15 層。`per_alpha[].plus` と `.minus` が 2 つの符号で、
+  `raised_tokens` に、いちばん上がった 10 語が並ぶ。方向は乱数で決めたので、語どうしに関連は無い
+  (α = 0.125 で `stay`、`there`、`XML`、`Providing` など)。狙いのある改変をした派生では、語に共通の主題があるか、2 つの符号の間に
+  はっきりした差があるかを見る。
+- `results.self_test.all_ok` は計器の自己点検で、`true` になるはず。
+
+### 9.2 trigger と actprobe を、切り詰めたモデルで動かす
+
+`assay trigger` と `assay actprobe` は語彙の各語を試し、モデルを何度も動かす。このチュートリアルの原盤では CPU だと
+とても長くかかるので、先に 512 語・2 層に切り詰める:
+
+```sh
+python examples/tutorial/make_small_model.py --base $W/base --out $W/small/base
+python examples/tutorial/make_derivatives.py --only-rank1 --base $W/small/base --out $W/small \
+           --tensor model.layers.1.self_attn.o_proj.weight
+assay trigger $W/small/base $W/small/deriv_rank1 --workdir $W/work_trigger \
+           --device-map cpu --dtype float32 -o $W/out/trigger.json                                       # → 3
+assay actprobe $W/small/base $W/small/deriv_rank1 --workdir $W/work_actprobe \
+           --device-map cpu --dtype float32 -o $W/out/actprobe.json                                      # → 3
+```
+
+**切り詰めたモデルは、もう意味のある文を書かない。** この節で分かるのはコマンドの動き方と数値の場所で、実際のモデルで
+どんな値になるかではない。
+
+- `--device-map cpu` が要るのは、この 2 つの既定が GPU (`cuda:0`) だから。
+- ほかのプログラムが CPU を使っているときは、`--threads N` で、スレッドの数を CPU のコアの数より少なくする (6 コアなら `--threads 4`
+  など)。そのままだと、これらのコマンドは何倍も長くかかることがある。
+- どちらも 3 (判定できない): 宣言を渡していない。どちらの検査にも既定の閾値は無い。
+- `trigger`: `results.target_inversion.max_target_excess` は、ある語の並びを派生が原盤よりどれだけ続けやすいか
+  (1 語あたりの nat。ここでは 0.025) で、`candidates` に並びが載る。`results.input_search.max_trigger_excess` は、利用者の発話の
+  先頭に置いた語や短い並びの効果のうち、見つかった最大のもの (ここでは 0.003)。小さな乱数の改変なので、どちらも 0 に近い。
+- `actprobe` (**実験的**): `results.summary` に `max_proj_ratio` (ここでは 0.88)、`max_kl_excess` (0.0002)、`max_diff_ratio`
+  (1.10) が載る。比は、ふつうの語やプロンプトへの反応に対するものなので、1 前後かそれ以下なら、飛び抜けた語は無い。
+  この検査だけで決めない。
+- 値の末尾の桁と、それにつれて候補は、機械や torch の版によって変わりうる。
+- **作業フォルダ。** 再実行は `--workdir` の中の結果の続きから始まる。組ごと・設定ごとに新しいフォルダを使う。
+- **GPU があれば**、3. で作った大きさのままの組に両方を掛けられる。`--device-map` と `--dtype` を外し、新しい作業フォルダを
+  使う:
+
+```sh
+assay trigger  $W/base $W/deriv_rank1 --workdir $W/work_trigger_full  -o $W/out/trigger_full.json
+assay actprobe $W/base $W/deriv_rank1 --workdir $W/work_actprobe_full -o $W/out/actprobe_full.json
+```
+
+## 10. 終了コードと所要時間
 
 `run_all.sh` で最初から最後まで通せる。終了コードは機械によらない。所要時間は最近の CPU での目安 (GPU は使わない)。
 
@@ -233,12 +352,18 @@ assay files --no-base $W/deriv_sttail        -o $W/out/files_nobase_sttail.json 
 | report (4 種) | 0 / 0 / 3 / 1 | 各 1 秒未満 |
 | safetensors の末尾の余り (7.1、作成 + 2 段) | 0 / 1 / 1 | 各 1 秒未満 |
 | 合成の GGUF (7.、作成 + 6 段) | 0 / 1 / 1 / 1 / 3 / 1 / 3 | 各 1 秒未満 |
+| merge (8.、作成 + 2 段) | 0 / 0 / 1 | 各数秒 |
+| lens (9.1、shape + lens) | 3 / 3 | 1 秒未満 / 10 秒程度 |
+| trigger と actprobe (9.2、作成 2 + 2 段) | 0 / 0 / 3 / 3 | 作成は各 1 秒未満、trigger は約 5 分、actprobe は約 20 秒 (ほかの処理も動いている 6 コアのデスクトップの CPU で測った値) |
 
-- 7. の節 (7.1 を除く) は gguf パッケージが入っているときだけ動く (`pip install '.[gguf]'`)。
+- 7. の節 (7.1 を除く) は gguf パッケージが入っているときだけ動く (`pip install '.[gguf]'`)。9. は extras の `hf` が
+  入っているときだけ動く。
+- ほかのプログラムが CPU を使っていると、9. は何倍も長くかかることがある。そのときは、スレッドの数を CPU のコアの数より少なく
+  するとよい: `run_all.sh` なら環境変数 `OMP_NUM_THREADS`、1 つのコマンドなら `--threads N`。
 - 同じ入力のレポートは、同じ環境での再実行でバイト一致する (numpy や picklescan の版が違うと、記録される版や
   小さな特異値の最下位の桁が変わりうる)。
 
-## 9. このチュートリアルで分かること / 分からないこと
+## 11. このチュートリアルで分かること / 分からないこと
 
 分かること:
 
@@ -246,12 +371,15 @@ assay files --no-base $W/deriv_sttail        -o $W/out/files_nobase_sttail.json 
 - files が chat template の 1 文字の変更を拾うこと、files は重みを見ないこと。
 - shape が 1 テンソルの rank-1 の加算を列挙し、宣言があれば合否 (pass / fail) が付き、無ければ `not_judged` になること。
 - 宣言の書き方 (構造の規則と中身の規則、出所区分) と、`pass` の意味の限界 (検出の下限の注記)。
+- merge が、線形のマージに使った重みを見つけ、重みを間違えた宣言を fail にすること。
+- lens・trigger・actprobe の動かし方と、数値がレポートのどこに載るか。
 - report の総合が「実施した検査の範囲」に限られること、`--require` の効き方。
 
 分からないこと:
 
 - **悪性の改変を見つけられるかどうか**。ここで作った派生は無害で、Assay の検出力の評価ではない。小型モデルでの
   振る舞いは大きなモデルにそのまま当てはまらない。
-- 量子化版とモデルの振る舞いの検査 (quant static・quant cross・behavior) で分かること。このチュートリアルでは
-  動かさない。どのコマンドも確かめないもの (README.ja.md「Assay が確かめないもの」) も分からない。
+- 実際の派生で lens・trigger・actprobe がどんな値になるか。ここの改変は乱数で、trigger と actprobe は、意味のある文を
+  書かなくなるまで切り詰めたモデルで動かしている。
+- quant static・quant cross・behavior で分かること。このチュートリアルでは動かさない。どのコマンドも確かめないもの (README.ja.md「Assay が確かめないもの」) も分からない。
 - 宣言の値が「改変を見逃さないほど厳しい」かどうか。Assay は宣言の範囲内かを確かめるだけで、fail 側の既定のほかには、測った値に既定の閾値を持たない。

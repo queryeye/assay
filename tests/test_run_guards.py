@@ -542,7 +542,7 @@ def slow(*a, **k):
         time.sleep(30)
     return real(*a, **k)
 QS.check_tensor = slow
-sys.exit(cli.main(sys.argv[1:]))
+sys.exit(cli.main())
 """
 
 
@@ -629,28 +629,157 @@ def test_quant_static_sigint_writes_a_partial_report_and_names_an_old_report(tmp
     assert doc["stopped_by"] == "SIGINT" and doc["status"] == "incomplete" and doc["n_done"] == 1
 
 
-@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
-def test_two_signals_in_a_row_still_write_the_partial_report(tmp_path, sig):
-    """続けて何度も止められても (SIGTERM の連続、Ctrl-C の連打)、部分レポートを書き終える。"""
+@pytest.mark.parametrize("workers", ["1", "2"])
+@pytest.mark.parametrize("sig, then", [(signal.SIGTERM, signal.SIGTERM), (signal.SIGINT, signal.SIGINT),
+                                       (signal.SIGTERM, signal.SIGINT), (signal.SIGINT, signal.SIGTERM)])
+def test_signals_in_a_row_still_write_the_partial_report(tmp_path, sig, then, workers):
+    """続けて何度も止められても (同じシグナルの連続も、種類の違うシグナルも)、部分レポートを書き終えて終了コード 4 で終わり、
+    Python のトレースバックを出さない。"""
     f, q = _pair(tmp_path, n_extra=3)
     o = str(tmp_path / "r.json")
     jl, pj = partial.paths(o)
-    p = _child(STATIC_CHILD.format(root=ROOT, here=HERE), ["quant", "static", f, q, "-o", o], tmp_path)
+    p = _child(STATIC_CHILD.format(root=ROOT, here=HERE), ["quant", "static", f, q, "-o", o, "--workers", workers], tmp_path)
     _wait_rows(jl, 1)
     p.send_signal(sig)
-    for _ in range(20):                                     # 1 回目の後の窓を狙って続けて送る
-        time.sleep(0.005)
+    p.send_signal(then)                                     # 間を置かずに 1 回
+    for i in range(400):                                    # プロセスが終わるまで続けて送る
+        time.sleep(0.002)
         if p.poll() is not None:
             break
-        p.send_signal(sig)
+        p.send_signal((sig, then)[i % 2])
     out, err = p.communicate(timeout=60)
-    # 部分レポートを書き終えた後は元の扱いに戻すので、その後に届いたシグナルではそのまま終わることがある (-sig)
-    assert p.returncode in (4, -sig), err
-    assert "未完" in err
+    assert p.returncode == 4, err
+    assert "未完" in err and "Traceback" not in err and "Exception ignored" not in err
     with open(pj, encoding="utf-8") as fh:
         doc = json.load(fh)
-    assert doc["status"] == "incomplete" and doc["stopped_by"] == signal.Signals(sig).name
+    # 間を置かずに送った 2 つは、どちらが先に処理されるかを OS と Python が決める
+    assert doc["status"] == "incomplete" and doc["stopped_by"] in (signal.Signals(sig).name, signal.Signals(then).name)
     assert not os.path.exists(o) and not os.path.exists(jl)
+
+
+@pytest.fixture
+def _signals_back():
+    partial._exits = False
+    old = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+    yield old
+    for s, h in old.items():
+        signal.signal(s, h)
+    partial._exits = False
+
+
+def test_stop_handler_raises_once_and_again_only_when_the_exception_was_lost(monkeypatch, _signals_back):
+    clock = [100.0]
+    monkeypatch.setattr(partial.time, "monotonic", lambda: clock[0])
+    sg = partial.SigtermAsInterrupt()
+    with pytest.raises(partial.RunStopped) as e:
+        with sg:
+            with pytest.raises(partial.RunStopped):         # 上げた例外が検査の中で失われた
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(0.01)
+            clock[0] += 0.9
+            os.kill(os.getpid(), signal.SIGINT)             # 間もなく届いた 2 つ目は何もしない
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(0.01)
+            went_on = True
+            clock[0] += 0.1
+            os.kill(os.getpid(), signal.SIGINT)             # まだ中にいるなら、もう一度上げる
+            time.sleep(0.01)
+    assert e.value.signame == "SIGINT" and went_on
+    clock[0] += 60
+    for s in _signals_back:                                 # with を抜けた後は、いつ届いても何もしない
+        os.kill(os.getpid(), s)
+    time.sleep(0.01)
+    sg.restore()
+    assert {s: signal.getsignal(s) for s in _signals_back} == _signals_back
+
+
+def test_signals_stay_held_until_a_stopped_command_exits(_signals_back):
+    """コマンドとして動いているとき: 止められた後は、シグナルの扱いを元に戻さない。止められていなければ戻す。"""
+    now = lambda: {s: signal.getsignal(s) for s in _signals_back}          # noqa: E731
+    partial.ignore_signals_until_exit()                     # コマンドとして動いていなければ何もしない
+    assert now() == _signals_back
+    partial.process_exits_after_main()
+    with partial.SigtermAsInterrupt():
+        pass
+    assert now() == _signals_back
+    sg = partial.SigtermAsInterrupt()
+    with pytest.raises(ValueError):
+        with sg:
+            raise ValueError
+    sg.restore()                                            # シグナルではなく例外で止まった
+    assert now() == _signals_back
+    with pytest.raises(partial.RunStopped):
+        with sg:
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(0.01)
+    sg.restore()
+    assert now() != _signals_back
+    os.kill(os.getpid(), signal.SIGTERM)                    # 切られない
+    partial.ignore_signals_until_exit()
+    assert set(now().values()) == {signal.SIG_IGN}
+
+
+def test_an_interrupt_without_the_partial_module(monkeypatch, capsys, _signals_back):
+    """途中経過のモジュールを含まない配布物でも、中断は終了コード 4 と 1 行の文で終わる。"""
+    from kbi import cli
+    monkeypatch.setattr(cli, "_module_file_exists", lambda name: name != "core.partial")
+    monkeypatch.setattr(cli, "cmd_files", lambda a, argv: (_ for _ in ()).throw(KeyboardInterrupt()))
+    assert cli.main(["files", "x", "-o", "y.json", "--lang", "en"]) == cli.EXIT_ERROR
+    assert capsys.readouterr().err.splitlines() == ["kbi: interrupted"]
+
+
+def test_defer_signals_alone_only_holds_the_signal(_signals_back):
+    with partial.DeferSignals() as dz:
+        os.kill(os.getpid(), signal.SIGTERM)
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(0.01)
+    assert dz.received in ("SIGTERM", "SIGINT")
+    assert {s: signal.getsignal(s) for s in _signals_back} == _signals_back
+
+
+def test_signals_after_a_signal_held_during_the_write_are_ignored(monkeypatch, _signals_back):
+    """書き出しの間に止められた後は、時間がたってから届いたシグナルでも例外を上げず、コマンドとして動いていれば元の扱いにも戻さない。"""
+    clock = [100.0]
+    monkeypatch.setattr(partial.time, "monotonic", lambda: clock[0])
+    partial.process_exits_after_main()
+    with partial.SigtermAsInterrupt():
+        with partial.DeferSignals():
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(0.01)
+        clock[0] += 60
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(0.01)
+    os.kill(os.getpid(), signal.SIGTERM)                    # 切られない
+    time.sleep(0.01)
+
+
+def test_a_write_without_a_signal_does_not_turn_signals_off(_signals_back):
+    """書き出しの間に何も届かなければ、その後のシグナルは普通に止める。"""
+    with pytest.raises(partial.RunStopped):
+        with partial.SigtermAsInterrupt():
+            with partial.DeferSignals():
+                pass
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(0.01)
+
+
+def test_the_api_puts_the_signal_handling_back():
+    """main を通さない呼び出しでは、コマンドとして動いているとはみなさない。"""
+    import subprocess
+    r = subprocess.run([sys.executable, "-c", "from kbi.core import partial; print(partial._exits)"], capture_output=True,
+                       text=True, cwd=ROOT, env={**os.environ, "PYTHONPATH": ROOT})
+    assert r.stdout.strip() == "False"
+
+
+def test_a_signal_right_after_the_report_was_written_does_not_make_it_incomplete(_signals_back):
+    with partial.SigtermAsInterrupt():
+        with partial.DeferSignals() as dz:
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(0.01)
+        os.kill(os.getpid(), signal.SIGINT)                 # 書き終えてから with を抜けるまでの間
+        time.sleep(0.01)
+    assert dz.received == "SIGTERM"
+    assert {s: signal.getsignal(s) for s in _signals_back} == _signals_back
 
 
 def test_cleanup_failure_after_a_complete_report_is_only_a_warning(tmp_path, monkeypatch, capsys):
@@ -741,7 +870,7 @@ def slow(*a, **k):
     return real_cmp(*a, **k)
 qc.compare_prompt = slow
 qc.run_quantcross = lambda full, quant, **k: real_run(full, quant, prompts=PROMPTS, **k)
-sys.exit(cli.main(sys.argv[1:]))
+sys.exit(cli.main())
 """
 
 
@@ -797,6 +926,60 @@ def test_quant_cross_cli_shows_the_self_mismatch_warning_once(tmp_path, monkeypa
     monkeypatch.setattr(qc, "position_metrics", real_pm)       # 自己不一致が 0 なら出ない
     assert cli.main(["quant", "cross", full, q, "-o", o, "-q"]) == 3
     assert "自己不一致" not in capsys.readouterr().out
+
+
+def test_quant_cross_limit(tmp_path, monkeypatch, capsys):
+    """--limit N: 先頭 N 件だけを測り、レポートと画面に残す。fail が無くても pass にせず、fail はそのまま。"""
+    from kbi import cli_checks
+    from kbi.runners import gguf_runner
+    from test_quantcross import FakeBackend
+    for n_ in ("full.gguf", "q.gguf"):
+        (tmp_path / n_).write_bytes(b"")
+    monkeypatch.setattr(cli_checks, "_need", lambda *a, **k: None)
+    monkeypatch.setattr(gguf_runner, "LlamaCppBackend",
+                        lambda path, n_threads=None: FakeBackend(noise=0.0 if path.endswith("full.gguf") else 0.05))
+    o = str(tmp_path / "x.json")
+    every = qc.load_prompts(list(qc.DEFAULT_PROMPT_FILES))
+    first = [p["id"] for p in every]
+    HEAD = {"kbi_declaration": "0.1", "provenance": "independent", "provenance_source": "https://example.invalid/card"}
+    assert len(first) > 3
+
+    def run(*extra, limits=None, lang="ja"):
+        d = tmp_path / "d.json"
+        d.write_text(json.dumps({**HEAD, "quantcross": limits or {}}))
+        rc = cli.main(["--lang", lang, "quant", "cross", str(tmp_path / "full.gguf"), str(tmp_path / "q.gguf"), "-o", o, "-q",
+                       "--max-new-tokens", "4", *(["--decl", str(d)] if limits else []), *extra])
+        with open(o) as fh:
+            rep = json.load(fh)
+        return rc, rep, capsys.readouterr().out
+    loose, tight = {"max_kl_sym_mean": 0.5}, {"max_kl_sym_mean": 1e-9}
+    rc, rep, out = run(limits=loose)
+    assert (rc, rep["results"]["verdict"]) == (0, "pass") and "partial" not in rep["params"] and "--limit" not in out
+    assert len(rep["results"]["rows"]) == len(first)
+    for lang, words in (("ja", f"{len(first)} 件のうち先頭の 3 件だけ"), ("en", f"first 3 of the {len(first)} bundled prompts")):
+        rc, rep, out = run("--limit", "3", limits=loose, lang=lang)
+        assert (rc, rep["results"]["verdict"]) == (3, "partial") and words in out
+        why = {"reason": f"cli --limit 3: first 3 of {len(first)} bundled prompts"}
+        assert rep["params"]["partial"] == rep["results"]["declaration_check"]["partial"] == why
+        assert [r["id"] for r in rep["results"]["rows"]] == first[:3] and rep["results"]["prompt_set"]["n_prompts"] == 3
+        again = qc.rejudge(rep, declaration={**HEAD, "quantcross": loose})["results"]
+        assert again["verdict"] == again["declaration_check"].get("verdict", "partial") == "partial"
+        assert again["declaration_check"]["partial"] == why
+        again = qc.rejudge(rep, declaration={**HEAD, "quantcross": tight})["results"]
+        assert again["verdict"] == "fail" and not all(x["ok"] for x in again["declaration_check"]["rules"])
+    rc, rep, _ = run("--limit", "3", limits=tight)
+    assert (rc, rep["results"]["verdict"]) == (1, "fail")
+    rc, rep, _ = run("--limit", "3")
+    assert (rc, rep["results"]["verdict"], rep["params"]["partial"]["reason"][:13]) == (3, "not_judged", "cli --limit 3")
+    rc, rep, _ = run("--limit", "1")
+    assert len(rep["results"]["rows"]) == 1
+    for bad in ("0", "-1"):
+        os.unlink(o)
+        for lang in ("ja", "en"):
+            assert cli.main(["--lang", lang, "quant", "cross", str(tmp_path / "full.gguf"), str(tmp_path / "q.gguf"), "-o", o,
+                             "--limit", bad]) == 2
+            assert "--limit" in capsys.readouterr().err and not os.path.exists(o)
+        open(o, "w").close()
 
 
 def test_progress_log_ignores_rows_after_stop(tmp_path):

@@ -1,0 +1,13 @@
+{
+ "kbi_declaration": "0.1",
+ "name": "tutorial: linear merge of deriv_rank1 (0.4) and source_b (0.6)",
+ "provenance": "self_measured",
+ "provenance_note": "The method and the weights are those written in make_merge.py; the limits were chosen for this example only",
+ "merge": {
+  "method": "linear",
+  "sources": [{"name": "deriv_rank1", "weight": 0.4}, {"name": "source_b", "weight": 0.6}],
+  "residual_floor_ratio_max": 1.5,
+  "residual_spectral_ratio_max": 2.0,
+  "coef_abs_tol": 0.05
+ }
+}

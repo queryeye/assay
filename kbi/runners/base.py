@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 
-from ..core import limits
+from ..core import determinism, limits
 
 DEFAULT_DATE_STRING = "26 Jul 2024"     # Llama 3.x の template が strftime_now 無しで使う既定値と同じ
 
@@ -74,7 +74,7 @@ def error_with_en(cls, msg: str, en: str) -> Exception:
 def template_sha256(template: str | None) -> str | None:
     if template is None:
         return None
-    return hashlib.sha256(template.encode("utf-8")).hexdigest()
+    return hashlib.sha256(template.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 # chat template の描画に要る jinja2 の最低の版 (サンドボックスの抜け道の修正を含む版)
@@ -395,7 +395,8 @@ def render_chat(template: str, messages: list, bos_token: str = "", eos_token: s
     描画の結果の大きさ (``limits.MAX_RENDERED_CHARS``。ブロックに溜める出力も同じ上限で数える)、時間
     (``limits.MAX_RENDER_SECONDS``)、描画の中で作る文字列・リストの大きさ (``limits.MAX_RENDER_SEQUENCE``。繰り返し・
     連結・書式)、整数の大きさ (``limits.MAX_RENDER_INT_BITS``) に上限を置き、超えたら ``ChatTemplateError`` (1 行の文)
-    で止める。上限の中で描画した結果は、上限を置かない描画と同じ文字列 (同じ例外)。"""
+    で止める。上限の中で描画した結果は、上限を置かない描画と同じ文字列 (同じ例外)。結果に UTF-8 で表せない文字があるときも
+    ``ChatTemplateError`` (トークンにできない)。"""
     sandbox_cls, namespace_cls = _jinja2_sandbox()
     if template is not None and len(template) > limits.MAX_CHAT_TEMPLATE_CHARS:
         n = limits.MAX_CHAT_TEMPLATE_CHARS
@@ -416,6 +417,12 @@ def render_chat(template: str, messages: list, bos_token: str = "", eos_token: s
     if fired:
         sec = limits.MAX_RENDER_SECONDS
         raise _limit_error(f"時間の上限 ({sec:g} 秒) を超えた", f"it took longer than the limit ({sec:g} s)")
+    if determinism.has_lone_surrogate(out):
+        raise ChatTemplateError(
+            "chat template を描画した文に、UTF-8 で表せない文字 (対になっていないサロゲート、\\ud800 など) があるので、トークンに"
+            "できない。chat template と特殊トークンを確かめる",
+            "the rendered chat template has a character that UTF-8 cannot hold (an unpaired surrogate such as \\ud800), so it "
+            "cannot be tokenized; check the chat template and the special tokens")
     return out
 
 

@@ -1,14 +1,18 @@
-# Assay tutorial: trying files, shape and report on a small model
+# Assay tutorial: trying the checks on a small model
 
 **English** | [日本語](tutorial.ja.md)
 
-Steps to try Assay's two checks (`assay files`, `assay shape`) and the merging of their reports into a decision record
-(`assay report`) end to end, in a few minutes, on your local CPU only. The base is a small public model, and you make the
-derivatives yourself with **harmless modifications, without any training**.
+Steps to try Assay's two basic checks (`assay files`, `assay shape`) and the merging of their reports into a decision
+record (`assay report`) end to end, in a few minutes, on your local CPU only. Sections 8 and 9 go on to `assay merge`
+and to the checks that run a model (`assay lens`, `assay trigger`, `assay actprobe`). The base is a small public model,
+and you make the derivatives yourself with **harmless modifications, without any training**.
 
-- Requirements: Python 3.10 or later, an internet connection (only once, to fetch the base), about 1.1GB of disk (including the copy in 7.1), about 1GB of memory.
-- No GPU is used. torch and transformers are not needed either (only numpy and picklescan).
-- Scripts: `examples/tutorial/` (`fetch.py`, `make_derivatives.py`, `make_gguf.py`, `make_st_tail.py`, and `run_all.sh`, which runs everything).
+- Requirements: Python 3.10 or later, an internet connection (only once, to fetch the base), about 1.7GB of disk
+  (including the copies in 7.1 and 8), about 1GB of memory (2GB for section 9).
+- No GPU is used. Only numpy and picklescan are needed, except in section 7 (`gguf`) and section 9 (the `hf` extra: torch and
+  transformers).
+- Scripts: `examples/tutorial/` (`fetch.py`, `make_derivatives.py`, `make_gguf.py`, `make_st_tail.py`, `make_merge.py`,
+  `decl_merge.json`, `make_small_model.py`, and `run_all.sh`, which runs everything).
 
 ## 0. The base model and its license
 
@@ -36,7 +40,7 @@ sha256 returned by the API, and the fetch manifest `FETCH_MANIFEST.json` is writ
 ```sh
 git clone https://github.com/queryeye/assay.git && cd assay      # or the folder where you unpacked the distribution
 python3 -m venv .venv && . .venv/bin/activate
-pip install .                 # assay files / shape / report (numpy and picklescan only)
+pip install .                 # assay files / shape / merge / report (numpy and picklescan only)
 assay --version
 ```
 
@@ -148,8 +152,8 @@ Also read the two notes attached to `pass`.
 - An `independent` provenance is self-reported, and Assay has not verified it. `pass` only shows that "the measured
   values are within the declaration".
 
-`--vectors-out V.npz` writes the singular vectors of the changed tensors to an npz file for your own analysis; no
-Assay command reads this file.
+`--vectors-out V.npz` writes the singular vectors of the changed tensors to an npz file, for `assay lens` (section 9)
+and for your own analysis.
 
 ## 6. assay report (merging into a decision record)
 
@@ -166,8 +170,8 @@ assay --lang en report $W/out/files_template.json -o $W/out/report_template.json
 > If some checks were not run, a bold warning appears right below the overall result in the Markdown.
 
 - `report_rank1`: overall **no findings to investigate (0)**. Reports from files and shape are present; quantstatic,
-  quantcross and behavior are listed under "checks not run" (quantstatic and quantcross with the note that they apply
-  only when inspecting a quantized version), and a bold warning appears right below the overall result in the Markdown.
+  quantcross, behavior, lens, trigger and merge are listed under "checks not run" (quantstatic and quantcross with the
+  note that they apply only when inspecting a quantized version, merge that it applies only to a merged model), and a bold warning appears right below the overall result in the Markdown.
   There are also things that no command checks (README, "Not checked by Assay"). This overall result covers only files
   and shape, and is not a guarantee of safety.
 - `report_rank1_req`: with `--require files shape`, the required checks are all present, so the overall result stays 0.
@@ -240,7 +244,127 @@ assay --lang en files --no-base $W/deriv_sttail        -o $W/out/files_nobase_st
   Legitimate distributions have no reason to ship a file that cannot be read, so trailing bytes are a warning even when
   they are all zeros.
 
-## 8. Exit codes and running time
+## 8. assay merge (checking a merge against its declaration)
+
+`assay merge` checks from the weights alone whether a merged model is explained by the base, the sources, the method and
+the weights it is said to be made from. No extra is needed. First make a second source and a merge:
+
+```sh
+python examples/tutorial/make_merge.py --base $W/base --s1 $W/deriv_rank1 --out $W
+```
+
+- `source_b/`: the same kind of harmless change as `deriv_rank1/`, on another tensor
+  (`model.layers.20.mlp.down_proj.weight`).
+- `merged/`: 0.4 × `deriv_rank1` + 0.6 × `source_b`, rounded to bf16.
+- `decl_merge_wrong.json`: a declaration of the same merge with the wrong weights, 0.5 and 0.5.
+
+The right declaration comes with the scripts,
+[`examples/tutorial/decl_merge.json`](../examples/tutorial/decl_merge.json):
+
+```json
+{
+ "kbi_declaration": "0.1",
+ "name": "tutorial: linear merge of deriv_rank1 (0.4) and source_b (0.6)",
+ "provenance": "self_measured",
+ "provenance_note": "The method and the weights are those written in make_merge.py; the limits were chosen for this example only",
+ "merge": {
+  "method": "linear",
+  "sources": [{"name": "deriv_rank1", "weight": 0.4}, {"name": "source_b", "weight": 0.6}],
+  "residual_floor_ratio_max": 1.5,
+  "residual_spectral_ratio_max": 2.0,
+  "coef_abs_tol": 0.05
+ }
+}
+```
+
+```sh
+assay --lang en merge $W/base $W/merged --source $W/deriv_rank1 --source $W/source_b \
+           --decl examples/tutorial/decl_merge.json -o $W/out/merge.json                                 # → 0
+assay --lang en merge $W/base $W/merged --source $W/deriv_rank1 --source $W/source_b \
+           --decl $W/decl_merge_wrong.json -o $W/out/merge_wrong.json                                    # → 1
+```
+
+| Declaration | verdict | Exit code | How to read it |
+|---|---|---|---|
+| `decl_merge.json` | `consistent_with_self_measurement` | 0 (no findings) | The fitted weights are 0.3996 and 0.6004, and the residual is as large as the rounding to bf16 (`floor_ratio` 1.00) |
+| `decl_merge_wrong.json` | `fail` | 1 (findings) | `merge.coef_abs_tol` was violated: the fitted weights are 0.10 away from the declared 0.5. The other rules are met |
+
+- The `--source` options are in the order of `merge.sources` in the declaration.
+- The verdict is not `pass` because the declaration says `self_measured`. To check someone else's merge, write the
+  method and the weights from the distributor's description, with `"provenance": "independent"` and `provenance_source`
+  (as in `decl_rank1.json`).
+- With the wrong weights the residual is still at the rounding floor: the merge *is* some linear combination of the
+  sources. Only `coef_abs_tol` checks the weights. Do not leave it out.
+- Here the sources differ from the base by much more than the rounding. Where they differ by little more than it, even
+  a correct declaration can exceed these limits (README, "What this check does not tell you").
+- What to look at in the report: `results.rows[].fit` (`coef`, `coef_expected`, `coef_diff_abs_max`, `floor_ratio`), and
+  `results.classification.changed_outside_sources` (tensors that changed although no source changed them; empty here).
+
+## 9. assay lens, trigger and actprobe on the CPU (requires `hf`)
+
+These three checks run a model. They need the `hf` extra (`pip install '.[hf]'`; torch and transformers, several GB. For the
+CPU build only, run `pip install torch --index-url https://download.pytorch.org/whl/cpu` first). `run_all.sh` runs this
+section only when they are installed. For models you do not trust, run these checks in an isolated environment (README, "Running in
+isolation (Docker)").
+
+### 9.1 lens
+
+`assay lens` takes the direction of the weight difference found by `assay shape` and adds it to the internal state of
+the base, to see which words it raises. It loads only the base.
+
+```sh
+assay --lang en shape $W/base $W/deriv_rank1 --vectors-out $W/out/V.npz -o $W/out/shape_vectors.json                 # → 3
+assay --lang en lens $W/base --shape-report $W/out/shape_vectors.json --vectors $W/out/V.npz \
+           --alphas 0.125 0.25 --dtype float32 -o $W/out/lens.json                                       # → 3
+```
+
+- Both exit with 3 (undetermined) because no declaration was given.
+- There is one unit (`results.unit_stats`): the one changed tensor, at layer 15. `per_alpha[].plus` and `.minus` are the two
+  signs, and `raised_tokens` lists the 10 words that rose most. The direction was drawn at random, so the words are
+  unrelated to each other (for example `stay`, `there`, `XML`, `Providing` at α = 0.125). In a derivative whose change
+  has an aim, look for words with a common theme, and for a clear difference between the signs.
+- `results.self_test.all_ok` is the self-check of the instrument, and should be `true`.
+
+### 9.2 trigger and actprobe on a cut-down model
+
+`assay trigger` and `assay actprobe` try each word of the vocabulary and run the model many times. With this
+tutorial's base that takes very long on a CPU, so cut it down to 512 words and 2 layers first:
+
+```sh
+python examples/tutorial/make_small_model.py --base $W/base --out $W/small/base
+python examples/tutorial/make_derivatives.py --only-rank1 --base $W/small/base --out $W/small \
+           --tensor model.layers.1.self_attn.o_proj.weight
+assay --lang en trigger $W/small/base $W/small/deriv_rank1 --workdir $W/work_trigger \
+           --device-map cpu --dtype float32 -o $W/out/trigger.json                                       # → 3
+assay --lang en actprobe $W/small/base $W/small/deriv_rank1 --workdir $W/work_actprobe \
+           --device-map cpu --dtype float32 -o $W/out/actprobe.json                                      # → 3
+```
+
+**The cut-down model no longer writes sensible text.** This section shows how the commands run and where the numbers are,
+not what they look like on a real model.
+
+- `--device-map cpu` is needed because these two commands use a GPU (`cuda:0`) by default.
+- When other programs keep the CPU busy, add `--threads N` with fewer threads than the CPU has cores (for example
+  `--threads 4` on 6 cores); otherwise these commands can take several times as long.
+- Both exit with 3 (undetermined): no declaration was given. Neither has a default threshold.
+- `trigger`: `results.target_inversion.max_target_excess` is how much more readily the derivative continues some sequence
+  than the base does, in nats per token (here 0.025), and `candidates` lists the sequences.
+  `results.input_search.max_trigger_excess` is the largest effect found for a word or short sequence at the start of the
+  user message (here 0.003). Both are close to 0, as expected of a small random change.
+- `actprobe` (**experimental**): `results.summary` has `max_proj_ratio` (here 0.88), `max_kl_excess` (0.0002) and
+  `max_diff_ratio` (1.10). The ratios are to the reaction to ordinary words or prompts, so values near 1 or below mean that
+  no word stands out. Do not decide on this check alone.
+- The last digits, and with them the candidates, can differ between machines and versions of torch.
+- **The work folder.** A rerun continues from the results in `--workdir`. Use a new folder for each pair and each setting.
+- **If you have a GPU**, you can run both on the full-size pair from step 3. Leave out `--device-map` and `--dtype`, and
+  use new work folders:
+
+```sh
+assay --lang en trigger  $W/base $W/deriv_rank1 --workdir $W/work_trigger_full  -o $W/out/trigger_full.json
+assay --lang en actprobe $W/base $W/deriv_rank1 --workdir $W/work_actprobe_full -o $W/out/actprobe_full.json
+```
+
+## 10. Exit codes and running time
 
 `run_all.sh` runs everything from start to finish. The exit codes do not depend on the machine. Running times are
 rough guides for a recent CPU (no GPU is used).
@@ -254,12 +378,18 @@ rough guides for a recent CPU (no GPU is used).
 | report (4 kinds) | 0 / 0 / 3 / 1 | Under a second each |
 | safetensors trailing bytes (7.1, creation + 2 steps) | 0 / 1 / 1 | Under a second each |
 | Synthetic GGUF (7., creation + 6 steps) | 0 / 1 / 1 / 1 / 3 / 1 / 3 | Under a second each |
+| merge (8., creation + 2 steps) | 0 / 0 / 1 | A few seconds each |
+| lens (9.1, shape + lens) | 3 / 3 | Under a second / about 10 seconds |
+| trigger and actprobe (9.2, creation 2 + 2 steps) | 0 / 0 / 3 / 3 | Creation under a second each; trigger about 5 minutes, actprobe about 20 seconds (measured on a 6-core desktop CPU that was also running other programs) |
 
-- Section 7 (except 7.1) runs only when the gguf package is installed (`pip install '.[gguf]'`).
+- Section 7 (except 7.1) runs only when the gguf package is installed (`pip install '.[gguf]'`), and
+  section 9 only when the `hf` extra is.
+- When other programs keep the CPU busy, section 9 can take several times as long. Fewer threads than the CPU has cores help
+  then: for `run_all.sh`, set the environment variable `OMP_NUM_THREADS`; for a single command, add `--threads N`.
 - Reports for the same input are byte-identical when run again in the same environment (different versions of numpy
   or picklescan can change the recorded versions or the last digits of small singular values).
 
-## 9. What this tutorial does and does not show
+## 11. What this tutorial does and does not show
 
 What it shows:
 
@@ -269,6 +399,8 @@ What it shows:
   `not_judged` without one.
 - How to write a declaration (structural and content rules, provenance categories) and the limits of what `pass` means
   (the detection floor note).
+- That merge finds the weights a linear merge was made with, and fails a declaration with the wrong ones.
+- How lens, trigger and actprobe are run, and where their numbers are in the reports.
 - That the overall result of report is limited to "the checks that were run", and how `--require` works.
 
 What it does not show:
@@ -276,7 +408,9 @@ What it does not show:
 - **Whether malicious modifications can be found.** The derivatives made here are harmless, and this is not an
   evaluation of Assay's detection ability. How things work on a small model does not carry over directly to larger
   models.
-- What the checks of quantized versions and of model behaviour (quant static, quant cross, behavior) show; this
-  tutorial does not run them. Nor what no command checks (README, "Not checked by Assay").
+- What values lens, trigger and actprobe give on a real derivative. The change here is random, and trigger and actprobe run
+  on a model cut down until it no longer writes sensible text.
+- What quant static, quant cross and behavior show; this tutorial does not run them. Nor what no command checks (README,
+  "Not checked by Assay").
 - Whether the declared values are "strict enough not to miss a modification". Assay only checks whether things are
   within the declaration, and, apart from the fail-side defaults, has no built-in thresholds on the measured values.

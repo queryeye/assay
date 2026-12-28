@@ -1,7 +1,7 @@
 """入力に由来する文字列を、画面 (端末) とまとめの Markdown に出す前に無害にする (それぞれ 1 つの関数に集める)。
 
 - ``screen``: 画面に出す文字列。制御文字 (U+0000〜U+001F と U+007F〜U+009F。改行・タブ・ESC・DEL を含む) を ``\\xNN`` に、双方向の制御文字
-  (U+061C、U+200E・U+200F、U+202A〜U+202E、U+2066〜U+2069)、行と段落の区切り (U+2028・U+2029)、U+FEFF を
+  (U+061C、U+200E・U+200F、U+202A〜U+202E、U+2066〜U+2069)、行と段落の区切り (U+2028・U+2029)、U+FEFF、対になっていないサロゲート (UTF-8 で書けない) を
   ``\\uNNNN`` に直し、長さを切る。端末の制御列で画面の行を書き換えられないようにする。
 - ``md_value``: Markdown に出す、入力に由来する値 (ファイル名・パスなど)。``screen`` と同じ置き換えのうえで、
   Markdown と HTML の記法に使う文字を無効にする (``<`` ``>`` は ``&lt;`` ``&gt;`` に、``\\ ` * _ [ ] ( ) & ! |`` は
@@ -19,7 +19,7 @@ import re
 
 from . import limits
 
-_CTRL_RE = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]")
+_CTRL_RE = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff\ufeff]")
 _MD_SPECIAL = set("\\`*[]()&!|")
 _HTML_START_RE = re.compile(r"<(?=[A-Za-z/!?])")
 _LINK_RE = re.compile(r"\](?=[(\[])")
@@ -31,7 +31,7 @@ def _esc_ctrl(m) -> str:
 
 
 def neutralize(s: str) -> str:
-    """制御文字と双方向の制御文字を ``\\xNN`` / ``\\uNNNN`` の表記に直す (それ以外は変えない)。"""
+    """制御文字・双方向の制御文字・サロゲートを ``\\xNN`` / ``\\uNNNN`` の表記に直す (それ以外は変えない)。"""
     return _CTRL_RE.sub(_esc_ctrl, s)
 
 

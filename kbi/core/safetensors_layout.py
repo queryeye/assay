@@ -72,15 +72,32 @@ def _parse_header(text: str):
     return obj, lead, end, dup[0]
 
 
-def inspect(path: str) -> dict:
-    """safetensors の構造の要約。読めなければ {"readable": False, "reason": ...}。"""
+_CONTAINERS = frozenset((dict, list))
+
+
+def too_deep(v) -> bool:
+    """入れ子が ``limits.MAX_JSON_DEPTH`` 段より深いか (再帰を使わない。v は json で読んだ値。正しい ``__metadata__`` は 1 段)。"""
+    level = [v] if type(v) in _CONTAINERS else []
+    for _ in range(limits.MAX_JSON_DEPTH):
+        # json が作る値だけを見るので、型は等しいかで足りる (大きな tokenizer.json でも速い)
+        level = [x for c in level for x in (c.values() if type(c) is dict else c) if type(x) in _CONTAINERS]
+        if not level:
+            return False
+    return True
+
+
+def inspect(path: str, tally: dict | None = None) -> dict:
+    """safetensors の構造の要約。読めなければ {"readable": False, "reason": ...}。
+
+    tally を渡すと、ヘッダにあるテンソルの名前 (``names``: 集合) と、dtype ごとの本数とバイト数 (``dtypes``: {dtype:
+    [本数, バイト数]}) をそこに足す (戻り値は変わらない。形の正しいテンソルの行だけを数える)。"""
     try:
-        return _inspect(path)
+        return _inspect(path, tally)
     except OSError as e:
         return {"readable": False, "reason": "os_error:" + type(e).__name__}
 
 
-def _inspect(path: str) -> dict:
+def _inspect(path: str, tally: dict | None) -> dict:
     size = os.path.getsize(path)
     with open(path, "rb") as fh:
         head = fh.read(8)
@@ -111,6 +128,8 @@ def _inspect(path: str) -> dict:
               "non_whitespace_after_json_bytes": len(tail_non_ws.encode("utf-8")),
               "n_duplicate_keys": n_dup, "has_metadata": "__metadata__" in obj,
               "data_start_aligned_8": ds % 8 == 0}
+    if too_deep(obj.get("__metadata__")):
+        header["metadata_too_deep"] = True
     out = {"readable": True, "file_size": size, "header_length": n, "data_start": ds, "header": header}
     ranges = []                     # (begin, end) 大きさの検査を通ったかに関わらず、begin ≤ end のもの
     n_size = n_bad_off = n_unknown = 0
@@ -134,6 +153,11 @@ def _inspect(path: str) -> dict:
             n_bad_off += 1
             continue
         ranges.append((b, e))
+        if tally is not None:
+            tally.setdefault("names", set()).add(name)
+            d = tally.setdefault("dtypes", {}).setdefault(dt if len(dt) <= 32 else dt[:32] + "...", [0, 0])
+            d[0] += 1
+            d[1] += e - b
         bits = DTYPE_BITS.get(dt)
         if bits is None:
             n_unknown += 1

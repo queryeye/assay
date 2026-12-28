@@ -483,7 +483,7 @@ def _baseline_needed_error(need: list) -> ValueError:
     return ValueError(f"quantcross declaration uses {need}, which need a baseline report")
 
 
-def _declaration_check(decl: dict | None, results: dict) -> tuple:
+def _declaration_check(decl: dict | None, results: dict, partial: dict | None = None) -> tuple:
     if not decl:
         return "not_judged", declare.no_declaration()
     if "quantcross" not in decl:
@@ -634,7 +634,7 @@ def _declaration_check(decl: dict | None, results: dict) -> tuple:
     notes = [f"{w['kind']}: {w['detail']}" for w in warnings]
     verdict, info = declare.finalize(decl, rules, undeclared,
                                      {"defaults": dict(DEFAULTS), "warnings": warnings},
-                                     coverage=cov, notes=notes,
+                                     coverage=cov, notes=notes, partial=partial,
                                      relaxed=declare.relaxed_defaults(spec, DEFAULTS))
     info["rules"] = rules
     return verdict, info
@@ -695,7 +695,7 @@ def rejudge(report: dict, baseline=None, declaration=None) -> dict:
         decl = declare.load(decl)
     elif decl is not None:
         declare.validate(decl)
-    res["verdict"], res["declaration_check"] = _declaration_check(decl, res)
+    res["verdict"], res["declaration_check"] = _declaration_check(decl, res, rep["params"].get("partial"))
     _add_self_mismatch_note(res["declaration_check"], res["summary"], res["rows"])
     res["verdict_notes"] = res["declaration_check"].get("verdict_notes", [])
     rep["params"]["declaration_sha256"] = declare.digest(decl)
@@ -711,7 +711,7 @@ def rejudge(report: dict, baseline=None, declaration=None) -> dict:
 
 def run_quantcross(full, quant, prompts=None, max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
                    baseline=None, declaration=None, float_sig_digits: int | None = None,
-                   prompt_files=None,
+                   prompt_files=None, partial_reason: str | None = None,
                    progress: Callable[[int, int, str], None] | None = None,
                    on_row: Callable[[int, int, dict], None] | None = None) -> dict:
     """full / quant: ``kbi.runners.base.Backend``。prompts: ``load_prompts()`` の形 (None で同梱の既定)。
@@ -719,6 +719,8 @@ def run_quantcross(full, quant, prompts=None, max_new_tokens: int = DEFAULT_MAX_
     baseline: 基準対の quantcross レポート (dict かパス)。declaration: dict か JSON のパス
     (``{"kbi_declaration": "0.1", "quantcross": {...}}``)。float_sig_digits: レポートに書く浮動小数の
     有効桁数 (None で determinism.FLOAT_SIG_DIGITS)。書き出しは ``write_report`` を使う。
+    partial_reason: 既定の集合の一部だけ (先頭 N 問など) を実行した場合の理由 (params.partial に残す)。fail が無ければ verdict は
+    ``partial`` になる。
     on_row: プロンプトを 1 件測り終えるたびに (終えた件数, 全件数, 行) で呼ぶ (途中経過の記録用)。
     """
     # 宣言と基準は実行の前に読んで確かめる (基準の要る規則があるのに基準が無い、などの誤りでプロンプトを全部動かさない)
@@ -761,7 +763,8 @@ def run_quantcross(full, quant, prompts=None, max_new_tokens: int = DEFAULT_MAX_
     results["baseline_comparison"] = (baseline_compare(results, base_rep, base_src,
                                                        _clean_inputs(inputs))
                                       if base_rep is not None else None)
-    verdict, dc = _declaration_check(decl, results)
+    partial = {"reason": partial_reason} if partial_reason else None
+    verdict, dc = _declaration_check(decl, results, partial)
     _add_self_mismatch_note(dc, results["summary"], rows)
     results["verdict"] = verdict
     results["declaration_check"] = dc
@@ -769,6 +772,7 @@ def run_quantcross(full, quant, prompts=None, max_new_tokens: int = DEFAULT_MAX_
     params = {
         "declaration_sha256": declare.digest(decl),
         "max_new_tokens": max_new_tokens,
+        **({"partial": partial} if partial else {}),            # 絞ったときだけ (絞らない実行のレポートは変えない)
         "decoding": "greedy argmax (ties -> smallest token id), no sampler, stop at backend stop_ids",
         "positions": "teacher forcing along the full-precision greedy output: positions "
                      "len(prompt)-1 .. len(prompt)+len(gen_full)-2 (one per answer token)",

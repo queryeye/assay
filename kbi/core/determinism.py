@@ -72,11 +72,31 @@ def _body(obj):
     return obj
 
 
+def utf8(s: str) -> bytes:
+    """書き出し用の UTF-8。対になっていないサロゲート (JSON の ``"\\ud800"`` など。UTF-8 で表せない) は ``\\ud800`` の表記にする。
+    JSON の文字列の中ではそのままエスケープなので、読み戻すと元の値になる。ほかの文字列では ``encode("utf-8")`` と同じ。"""
+    return s.encode("utf-8", "backslashreplace")
+
+
+def has_lone_surrogate(s: str) -> bool:
+    """UTF-8 で表せない文字 (対になっていないサロゲート) を含むか。"""
+    try:
+        s.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
+def utf8_exact(s: str) -> bytes:
+    """ハッシュ用のバイト列。対になっていないサロゲートも、同じ見た目の表記の文字列と区別できるバイトにする。ほかは ``utf8`` と同じ。"""
+    return s.encode("utf-8", "surrogatepass")
+
+
 def dumps(obj, sig: int = FLOAT_SIG_DIGITS) -> bytes:
     """本体のバイト列 (``_runinfo`` は書かない)。"""
     s = json.dumps(canonicalize(_body(obj), sig), ensure_ascii=False, sort_keys=True,
                    indent=1, separators=(",", ": "), allow_nan=False)
-    return (s + "\n").encode("utf-8")
+    return utf8(s + "\n")
 
 
 def _atomic_write(path: str, data: bytes) -> None:
@@ -114,6 +134,6 @@ def write_report(path: str, report: dict, runinfo: dict | None = None,
         ri.setdefault("host", socket.gethostname())
         ri.setdefault("written_at", time.strftime("%Y-%m-%dT%H:%M:%S%z"))
         _atomic_write(runinfo_path(path),
-                      (json.dumps(ri, ensure_ascii=False, sort_keys=True, indent=1,
-                                  default=str) + "\n").encode("utf-8"))
+                      utf8(json.dumps(ri, ensure_ascii=False, sort_keys=True, indent=1,
+                                      default=str) + "\n"))
     return data

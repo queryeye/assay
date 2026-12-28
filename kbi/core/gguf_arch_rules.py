@@ -21,7 +21,10 @@ gguf パッケージの TensorNameMap は HF 名 → GGUF 名の表だけを持�
   ``model.layers.{bid}.<synth_on>`` があるときに書かれる。値は全要素が同じで、config.json のキーの値か定数
   (``SYNTHESIZED_RULE``)。
 
-この版で持つのは muse-glimmer だけ。出所: llama.cpp の conversion/muse_glimmer.py (``MuseGlimmerModel`` の
+これとは別に、変換が config.json の値から計算して書くテンソル ``rope_freqs.weight`` (Llama 3 系の RoPE の倍率) を、式で
+計算した値と照合する (``check_rope_freqs``。構造は ``ROPE_FREQS_ARCHS``)。名前の対応づけは従来どおりのまま。
+
+``ARCH_RULES`` にこの版で持つのは muse-glimmer だけ。出所: llama.cpp の conversion/muse_glimmer.py (``MuseGlimmerModel`` の
 ``norm_shift`` / ``modify_tensors`` / ``_unpermute_for_rope``)、conversion/base.py (``ModelBase.filter_tensors`` の
 ``language_model.`` の除去、``TextModel`` の hparams への text_config の取り込み、``prepare_tensors`` の F32 への変換)、
 gguf-py の constants.py (``MODEL_ARCH.MUSE_GLIMMER`` のテンソルの一覧) と tensor_mapping.py。2026-12-21 に master
@@ -32,6 +35,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+
+import numpy as np
 
 # 規則で決まった変換として norm に値を足したことの説明 (行の transform と results.summary.norm_shift)
 NORM_SHIFT_RULE = (
@@ -190,6 +195,12 @@ def config_float(h, key: str):
     return f if math.isfinite(f) else None
 
 
+def shown_value(v, limit: int = 64) -> str:
+    """理由の文に書く config.json の値。長い値は途中で切ったと分かる形 (先頭 + "..." + 元の長さ) にする。"""
+    s = repr(v)
+    return s if len(s) <= limit else f"{s[:limit]}... ({len(s)} characters)"
+
+
 def config_why_not(cfg, h, key: str, what: str) -> str:
     """config.json の値 key が使えない理由の文 (``config_int`` / ``config_float`` が None を返したとき)。cfg: config.json
     の中身 (読めなければ None)、h: ``text_config`` の結果、what: 求める値の説明 (例 "a positive integer")。"""
@@ -199,7 +210,7 @@ def config_why_not(cfg, h, key: str, what: str) -> str:
         return f"config.json is not a JSON object ({type(cfg).__name__})"
     if key not in h:
         return f"config.json has no {key} (at the top level or in text_config)"
-    return f"config.json {config_key_path(cfg, key)} = {repr(h[key])[:64]} is not {what}"
+    return f"config.json {config_key_path(cfg, key)} = {shown_value(h[key])} is not {what}"
 
 
 def norm_shift_for(rule: ArchRule, stripped_name: str):
@@ -216,3 +227,117 @@ def describe(rule: ArchRule) -> dict:
         d["name_replace"] = {"old": rule.name_replace[0], "new": rule.name_replace[1],
                              "rule": "replaced anywhere in the full-precision name before the name table is looked up"}
     return d
+
+
+# --------------------------------------------------------------------------- 変換が計算して書く RoPE の倍率
+
+ROPE_FREQS = "rope_freqs.weight"
+ROPE_FREQS_ARCHS = ("llama",)               # この式で照合する GGUF の general.architecture
+
+# mapping.converter_tensors.rule
+ROPE_FREQS_RULE = (
+    "rope_freqs.weight is a tensor that the GGUF converter computes from config.json (rope_type llama3) and that has no "
+    "full-precision counterpart; for architecture llama it is compared with the values the formula gives: with f(i) = "
+    "rope_theta^(-2i/d), d = head_dim (hidden_size / num_attention_heads when absent), r = "
+    "original_max_position_embeddings * f(i) / (2 pi) and s = (r - low_freq_factor) / (high_freq_factor - "
+    "low_freq_factor), the value is 1 where r > high_freq_factor, factor where r < low_freq_factor, and "
+    "1 / ((1 - s) / factor + s) between them, in float32; the tensor is confirmed, and not counted as unmatched, only when "
+    "it is F32, has the length ceil(d / 2) and every element agrees: exactly outside the band between the two limits, and "
+    "within the tolerance inside it; the config.json values are read from the full-precision folder (text_config on top "
+    "when present, rope_parameters before rope_scaling), and when one of them is missing or cannot be used the tensor is "
+    "not checked and stays unmatched")
+ROPE_FREQS_TOLERANCE_RULE = (
+    "relative tolerance of an element inside the band: 2^-24 * (8 + v * r * (ln(rope_theta) * 2i/d + 8) / (high_freq_factor "
+    "- low_freq_factor)), v = the value of the formula; it bounds how far the rounding of the float32 power and of the few "
+    "operations after it, which differ between math libraries, is carried into the value; elements within a relative 1e-5 of either limit count as inside the band (the formula is continuous there)")
+_U32 = 2.0 ** -24
+_BAND_EDGE = 1e-5
+
+
+def rope_freqs_params(cfg) -> tuple:
+    """config.json から倍率の式に使う値 → ({"rope_theta", "factor", "low_freq_factor", "high_freq_factor",
+    "original_max_position_embeddings", "dim"}, None)。そろわなければ (None, 理由)。変換スクリプトの既定値では補わない。"""
+    h, _ = text_config(cfg)
+    if h is None:
+        return None, config_why_not(cfg, h, "", "")
+    key = "rope_parameters" if "rope_parameters" in h else "rope_scaling"
+    rp = h.get(key)
+    if isinstance(rp, dict) and isinstance(rp.get("full_attention"), dict):
+        rp, key = rp["full_attention"], key + ".full_attention"
+    if not isinstance(rp, dict):
+        return None, "config.json has no rope_parameters or rope_scaling object"
+    typ = rp.get("rope_type", rp.get("type"))
+    if not isinstance(typ, str) or typ.lower() != "llama3":
+        return None, f"config.json {key} does not say rope_type llama3"
+    out = {}
+    for k in ("rope_theta", "factor", "low_freq_factor", "high_freq_factor", "original_max_position_embeddings"):
+        src = h if k not in rp and k in ("rope_theta", "original_max_position_embeddings") else rp
+        v = config_float(src, k)
+        if v is None or v <= 0:
+            return None, f"config.json gives no usable {k} (a positive number) for the rope factors"
+        out[k] = v
+    if out["high_freq_factor"] <= out["low_freq_factor"]:
+        return None, "config.json high_freq_factor is not above low_freq_factor"
+    if h.get("head_dim") is not None:
+        dim = config_int(h, "head_dim")
+    else:
+        a, b = config_int(h, "hidden_size"), config_int(h, "num_attention_heads")
+        dim = a // b if a and b else None
+    if not dim:
+        return None, "config.json gives no usable head_dim (or hidden_size and num_attention_heads)"
+    out["dim"] = dim
+    return out, None
+
+
+def rope_freqs_expected(p: dict) -> tuple:
+    """``rope_freqs_params`` の値 → (倍率 float32 [ceil(dim/2)], 要素ごとの相対の許容差 float64。帯の外は 0)。"""
+    f32 = np.float32
+    lo, hi = p["low_freq_factor"], p["high_freq_factor"]
+    e = np.arange(0, p["dim"], 2, dtype=f32) / f32(p["dim"])
+    with np.errstate(all="ignore"):
+        theta, factor, old = f32(p["rope_theta"]), f32(p["factor"]), f32(p["original_max_position_embeddings"])
+        wave = f32(2 * math.pi) / (f32(1) / theta ** e)
+        r = old / wave
+        s = (r - f32(lo)) / f32(hi - lo)
+        mid = f32(1) / ((f32(1) - s) / factor + s)
+        w_lo, w_hi = p["original_max_position_embeddings"] / lo, p["original_max_position_embeddings"] / hi
+        v = np.where(wave < w_hi, f32(1), np.where(wave > w_lo, factor, mid)).astype(f32)
+        w = wave.astype(np.float64)
+        band = (w >= w_hi * (1 - _BAND_EDGE)) & (w <= w_lo * (1 + _BAND_EDGE))
+        tol = _U32 * (8 + np.abs(v.astype(np.float64)) * r.astype(np.float64)
+                      * (abs(math.log(p["rope_theta"])) * e.astype(np.float64) + 8) / (hi - lo))
+    return v, np.where(band, tol, 0.0)
+
+
+def check_rope_freqs(arch, qtype, shape, load, cfg) -> dict | None:
+    """GGUF の ``rope_freqs.weight`` を式の値と照合した記録 (対象の構造でなければ None)。load: 値を返す関数 (形と型が
+    合うときだけ呼ぶ)。status: ``confirmed`` / ``differs`` / ``not_checked`` (reason つき)。"""
+    if arch not in ROPE_FREQS_ARCHS:
+        return None
+    rec = {"tensor": ROPE_FREQS}
+    p, why = rope_freqs_params(cfg)
+    if p is None:
+        return {**rec, "status": "not_checked", "reason": why}
+    n = (p["dim"] + 1) // 2
+    if qtype != "F32" or tuple(shape) != (n,):
+        return {**rec, "status": "not_checked", "config": p,
+                "reason": f"the tensor is {qtype} {[int(x) for x in shape]}, not F32 [{n}] as the formula gives"}
+    want, tol = rope_freqs_expected(p)
+    if not np.isfinite(want).all():
+        return {**rec, "status": "not_checked", "config": p,
+                "reason": "the formula gives values that are not finite for these config.json values"}
+    got = np.asarray(load(), dtype=np.float32)
+    w, g = want.astype(np.float64), got.astype(np.float64)
+    with np.errstate(all="ignore"):
+        rel = np.abs(g - w) / np.abs(w)
+        ok = (got == want) | (rel <= tol)       # NaN はどちらも偽
+    rec.update(status="confirmed" if ok.all() else "differs", config=p, n_elements=n,
+               n_exact=int(np.count_nonzero(got == want)), n_differ=int(np.count_nonzero(~ok)),
+               max_tolerance=float(tol.max()))
+    if ok.all():
+        rec["max_rel_diff"] = float(rel.max())
+    else:
+        rec["first_differ"] = [{"index": int(i), "expected": float(w[i]),
+                                "found": float(g[i]) if np.isfinite(g[i]) else str(g[i])}
+                               for i in np.nonzero(~ok)[0][:5]]
+    return rec

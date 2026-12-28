@@ -21,7 +21,8 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PAIRS = (("README.md", "README.ja.md"), ("docs/tutorial.md", "docs/tutorial.ja.md"),
-         ("docs/findings.md", "docs/findings.ja.md"), ("docs/for-llm-agents.md", "docs/for-llm-agents.ja.md"))
+         ("docs/findings.md", "docs/findings.ja.md"), ("docs/for-llm-agents.md", "docs/for-llm-agents.ja.md"),
+         ("docs/evaluation.md", "docs/evaluation.ja.md"))
 FENCE = re.compile(r"^(\s*)```(.*)$")
 CODE = re.compile(r"`([^`\n]+)`")
 REASON = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)+")

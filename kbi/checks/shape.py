@@ -10,6 +10,9 @@
   dtype のときは行に ``reason`` と ``unknown_dtype`` を足す (値は読まない)。
 - ``skipped_memory``: メモリの見張りが、解析に要るメモリが使えるメモリに収まらないと見積もって読まずに飛ばした。
 - ``skipped_too_large``: 実行の引数 max_tensor_elements (CLI ``--max-tensor-elements``) を超えたので読まずに飛ばした。
+- ``skipped_adapter_unsupported``: 派生が LoRA アダプタだけのフォルダで、この版が計算できない種類の部品が付いている。
+
+派生が LoRA アダプタだけのフォルダなら、アダプタが足す差 ΔW を作って同じ統計を出す (``shape_adapter``)。
 
 どれも「解析できなかった変更」で、宣言照合では fail 側 (``changed.unanalyzed``。明示の allow_unanalyzed = true でだけ
 外れ、そのときも中身の規則は被覆されない)。メモリの見張りの考え方と言葉は quant static と同じ (``kbi.core.memguard``)。
@@ -30,6 +33,7 @@ import numpy as np
 
 from .. import adapters
 from ..core import declare, direction, finding_guide as fgd, io_safetensors as io, json_schema, memguard, svd
+from . import shape_adapter as sad
 
 FLOAT_DTYPES = {"BF16", "F16", "F32", "F64"}
 DEFAULT_AXIS_THRESHOLD = 0.9999
@@ -39,6 +43,7 @@ MAX_LISTED = 50
 STATUS_SKIPPED_DTYPE = "skipped_dtype_or_shape"
 STATUS_SKIPPED_MEMORY = "skipped_memory"
 STATUS_SKIPPED_TOO_LARGE = "skipped_too_large"
+STATUS_SKIPPED_ADAPTER = sad.STATUS_SKIPPED
 UNANALYZED_STATUSES = declare.UNANALYZED_STATUSES
 
 # --------------------------------------------------------------------------- 大きすぎるテンソルを飛ばす上限
@@ -138,9 +143,15 @@ class MemoryGuard:
         f = self._available or _available_memory_bytes
         return f()
 
-    def check(self, shape, expert_axis) -> dict | None:
-        """収まらなければ記録 (行の skipped_memory の中身) を返す。収まる・使えるメモリを読めないなら None。"""
+    def check(self, shape, expert_axis, adapter_rank: int | None = None) -> dict | None:
+        """収まらなければ記録 (行の skipped_memory の中身) を返す。収まる・使えるメモリを読めないなら None。
+        adapter_rank: アダプタの因子から計算するとき (原盤の重みと因子だけを読む)、その rank。"""
         path, est, detail = estimate_bytes(shape, expert_axis)
+        if adapter_rank is not None:
+            b, f = sad.MEMORY_BYTES_PER_ELEMENT, sad.MEMORY_BYTES_PER_FACTOR_ELEMENT
+            n_f = adapter_rank * sum(int(x) for x in shape)
+            path, est = "adapter_factors", _n_elements(shape) * b + n_f * f
+            detail = {"bytes_per_element": b, "factor_elements": n_f, "bytes_per_factor_element": f}
         avail = self.available()
         if avail is None:
             self.unreadable = True
@@ -157,6 +168,8 @@ def _memory_skipped_reason(m: dict) -> str:
     how = (f"{m['n_elements']} elements x {m['bytes_per_element']} bytes" if m["path"] != "experts" else
            f"{m['n_elements']} elements x {m['bytes_per_element']} bytes + one slice of {m['slice_elements']} elements "
            f"x {m['slice_bytes_per_element']} bytes")
+    if m["path"] == "adapter_factors":
+        how += f" + {m['factor_elements']} factor elements x {m['bytes_per_factor_element']} bytes"
     return (f"not analyzed: the estimated memory for this tensor ({gb(m['estimated_bytes'])}, {how}) exceeds the "
             f"memory budget ({gb(m['budget_bytes'])} = {MEMORY_GUARD_FRACTION:g} of {gb(m['available_bytes'])} "
             "available); the tensor was not read (memory guard)")
@@ -215,6 +228,32 @@ def skipped_verdict_notes(rows: list, limit: int | None) -> list:
 
 # --------------------------------------------------------------------------- このレポートから言えること・言えないこと
 
+ADAPTER_CONFIG = "adapter_config.json"
+
+
+def has_adapter_config(folder: str) -> bool:
+    """``adapter_config.json`` があるか。名前つきパイプ・フォルダ・切れたリンクのように開けないものも「ある」とする (読めない理由は
+    ``shape_adapter.read_config`` が伝える)。"""
+    return os.path.lexists(os.path.join(folder, ADAPTER_CONFIG))
+
+
+def adapter_only(base_dir: str, deriv_dir: str, counts: dict) -> dict | None:
+    """``results.adapter_only`` (共通のテンソルが 0 本で、どちらかのフォルダに ``adapter_config.json`` があるときだけ):
+    {"adapter_config_in": [側]}。アダプタ (LoRA など) をマージせずに渡したので、重みを 1 本も比べていない。"""
+    sides = [s for s, d in (("base", base_dir), ("deriv", deriv_dir)) if has_adapter_config(d)]
+    return {"adapter_config_in": sides} if sides and counts["common"] == 0 else None
+
+
+def adapter_verdict_notes(results: dict) -> list:
+    """アダプタだけのフォルダを渡されたときの verdict の注記 (該当するときだけ)。"""
+    ad = results.get("adapter_only")
+    if results.get("adapter_delta"):
+        return [fgd.ADAPTER_DELTA_NOTE]
+    if not ad:
+        return []
+    return [fgd.adapter_note(ad["adapter_config_in"])]
+
+
 CLAIM_LIMITS_CANNOT = (
     "that the derivative behaves like the base, or is safe or clean: no model was run and behaviour was not examined",
     "that a changed tensor which was not analyzed (results.claim_limits.values_analyzed) changed only in a benign "
@@ -264,9 +303,14 @@ def claim_limits(diff: dict, rows: list, changed_names: list, only: list | None)
 
 # --------------------------------------------------------------------------- 途中経過の文 (画面用。レポートには関わらない)
 
-def diff_counts_text(counts: dict, lang: str = "en") -> str:
+def diff_counts_text(counts: dict, lang: str = "en", adapter: bool = False) -> str:
     """sha256 の照合が終わった時点の数え上げの 1 行。"""
     c = counts
+    if adapter:                                 # アダプタが足す差 (ファイルの sha256 の比べではない)
+        return (f"アダプタが変える原盤のテンソル: {c['changed']:,} / {c['common']:,} 本 (加わる丸ごとのテンソル "
+                f"{c['only_in_deriv']:,})" if lang == "ja" else
+                f"base tensors the adapter targets: {c['changed']:,} of {c['common']:,} (full tensors it "
+                f"adds {c['only_in_deriv']:,})")
     if lang == "ja":
         return (f"変更のあるテンソル: {c['changed']:,} / 共通 {c['common']:,} 本 (変更なし {c['unchanged']:,}、"
                 f"原盤だけ {c['only_in_base']:,}、派生だけ {c['only_in_deriv']:,})。全テンソルのバイトの sha256 で比べた数")
@@ -420,16 +464,36 @@ def run_shape(base_dir: str, deriv_dir: str, declaration=None, method: str = "nu
     di = io.ShardIndex.from_dir(deriv_dir, unknown_dtype=io.UNKNOWN_DTYPE_KEEP)
     ad = adapters.detect(base_dir, name=adapter)
 
+    def held(shape, expert_axis=None, adapter_rank=None) -> dict | None:
+        """読まずに飛ばすテンソルの行の中身 (status・理由・記録。読んでよければ None)。因子から計算するテンソルは、計画の段で
+        1 回だけ決め、解析でもその結果を使う (使えるメモリはその間に変わるので、2 回見積もると食い違う)。"""
+        n_el = _n_elements(shape)
+        if max_tensor_elements is not None and n_el > max_tensor_elements:   # MAX_TENSOR_ELEMENTS_RULE
+            return {"status": STATUS_SKIPPED_TOO_LARGE, "reason": _too_large_reason(n_el, max_tensor_elements),
+                    "skipped_too_large": {"n_elements": n_el, "limit": max_tensor_elements}}
+        m = guard.check(shape, expert_axis, adapter_rank=adapter_rank) if guard is not None else None
+        if m is None:
+            return None
+        return {"status": STATUS_SKIPPED_MEMORY, "reason": _memory_skipped_reason(m), "skipped_memory": m}   # MEMORY_GUARD_RULE
+
     def prog(i, n):
         if i % 200 == 0 or i == n:
             log(_progress_text("hash", progress_lang, i=i, n=n))
 
-    diff = io.diff_models(bi, di, workers=workers, progress=prog)
+    # 派生が LoRA アダプタだけのフォルダ: 計算できるものがあれば、アダプタが足す差を調べる (無ければ従来どおり)
+    ap = None
+    if (has_adapter_config(deriv_dir) and not has_adapter_config(base_dir)
+            and not any(n in bi for n in di.tensors)):
+        ap = sad.plan(deriv_dir, di, bi, FLOAT_DTYPES, held, ad.config)
+    lora = ap if ap and ap["usable"] else None
+    diff = sad.diff_of(lora, bi, di) if lora else io.diff_models(bi, di, workers=workers, progress=prog)
     changed_names = diff["changed_tensors"]
     only_set = set(only) if only is not None else None
     targets = set(n for n in changed_names if only_set is None or n in only_set)
-    n_targets = len(targets)
-    log(diff_counts_text(diff["counts"], progress_lang))
+    # アダプタの、原盤に相手の無い計算できない部品 (解析していない行にする。数え上げは原盤のテンソルだけなので入れない)
+    orphans = lora["orphans"] if lora else {}
+    n_targets = len(targets) + sum(only_set is None or n in only_set for n in orphans)
+    log(diff_counts_text(diff["counts"], progress_lang, adapter=lora is not None))
     if on_diff:
         on_diff(diff)
     n_done = n_skipped = n_rows_an = 0
@@ -438,7 +502,7 @@ def run_shape(base_dir: str, deriv_dir: str, declaration=None, method: str = "nu
         if on_row:
             on_row(n_done, n_targets, row)
 
-    def skip(row):
+    def skip(row, why=None):
         """解析していない行を足す (メモリ・上限で飛ばした行は 1 行ずつ、ほかは PROGRESS_EVERY 本ごとに画面に出す)。"""
         nonlocal n_skipped
         rows.append(row)
@@ -446,15 +510,22 @@ def run_shape(base_dir: str, deriv_dir: str, declaration=None, method: str = "nu
         emit(row)
         if row["status"] != STATUS_SKIPPED_DTYPE:
             log(_progress_text("skip", progress_lang, i=n_done, n=n_targets, name=row["tensor"], status=row["status"],
-                               why=row.get("reason", "")))
+                               why=why or row.get("reason", "")))
         elif n_done % PROGRESS_EVERY == 0:
             log(_progress_text("count", progress_lang, i=n_done, n=n_targets, n_rows=n_rows_an, n_skipped=n_skipped))
+
+    def skip_adapter(n, rd, kind, reason):
+        """アダプタが変えるが計算できない原盤のテンソルの行 (画面の理由は、日本語なら種類の呼び名)。"""
+        skip({"tensor": n, "parent": n, "expert": None, "role": rd, "status": STATUS_SKIPPED_ADAPTER,
+              "reason": f"not analyzed: {kind}: {reason}"},
+             f"計算できない部品: {sad.KINDS_JA.get(kind, kind)}: {sad.reason_ja(reason)}" if progress_lang == "ja" else None)
 
     changed, rows, unresolved, shape_mismatch = [], [], [], []
     vec_res: dict = {}            # 残差側の第 1 成分ベクトル (層間の軸の一致用)
     vec_save: dict = {}
     for i, n in enumerate(changed_names):
-        bt, dt = bi[n], di[n]
+        tg = lora["targets"][n] if lora else None
+        bt, dt = bi[n], tg.get("tensor") if tg else di[n]           # dt: アダプタの因子から計算する行では None
         role = ad.resolve(n, bt.shape)
         rd = role.to_dict()
         changed.append({"tensor": n, "dtype": bt.dtype, "shape": list(bt.shape), "role": rd,
@@ -469,26 +540,29 @@ def run_shape(base_dir: str, deriv_dir: str, declaration=None, method: str = "nu
         if n not in targets:
             continue
         n_done += 1
-        if bt.dtype not in FLOAT_DTYPES or dt.dtype not in FLOAT_DTYPES or bt.shape != dt.shape:
+        if tg and tg["kind"] == "unsupported":
+            skip_adapter(n, rd, tg["what"], tg["reason"])
+            continue
+        from_factors = tg is not None and tg["kind"] == "lora"
+        if not from_factors and (bt.dtype not in FLOAT_DTYPES or dt.dtype not in FLOAT_DTYPES or bt.shape != dt.shape):
             row = {"tensor": n, "parent": n, "expert": None, "role": rd, "status": STATUS_SKIPPED_DTYPE}
             unk = {side: t.dtype for side, t in (("base", bt), ("deriv", dt)) if t.dtype not in io.DTYPE_SIZE}
             if unk:                             # この版が知らない dtype のときだけ (ほかの入力の行は変わらない)
                 row.update({"reason": _unknown_dtype_reason(unk), "unknown_dtype": unk})
             skip(row)
             continue
-        n_el = _n_elements(bt.shape)
-        if max_tensor_elements is not None and n_el > max_tensor_elements:   # MAX_TENSOR_ELEMENTS_RULE
-            skip({"tensor": n, "parent": n, "expert": None, "role": rd, "status": STATUS_SKIPPED_TOO_LARGE,
-                  "reason": _too_large_reason(n_el, max_tensor_elements),
-                  "skipped_too_large": {"n_elements": n_el, "limit": max_tensor_elements}})
+        h = tg["held"] if from_factors else held(bt.shape, role.expert_axis)
+        if h is not None:                       # 上限を超えるか、メモリに収まらないと見積もったテンソルは読まない
+            skip({"tensor": n, "parent": n, "expert": None, "role": rd, **h})
             continue
-        if guard is not None:                   # 収まらないと見積もったテンソルは読まない (MEMORY_GUARD_RULE)
-            m_ = guard.check(bt.shape, role.expert_axis)
-            if m_ is not None:
-                skip({"tensor": n, "parent": n, "expert": None, "role": rd, "status": STATUS_SKIPPED_MEMORY,
-                      "reason": _memory_skipped_reason(m_), "skipped_memory": m_})
+        W, D = io.load_tensor(bt), None if from_factors else io.load_tensor(dt)
+        if from_factors:
+            try:
+                got = sad.analyze(W, *sad.factors(tg), role.side or direction.SIDE_OUT, max(topk, K), K, fit_model)
+            except sad.NotComputable as e:
+                sad.mark_failed(lora, n, "not finite", str(e))
+                skip_adapter(n, rd, "not finite", str(e))
                 continue
-        W, D = io.load_tensor(bt), io.load_tensor(dt)
         if W.ndim < 2:
             rows.append({"tensor": n, "parent": n, "expert": None, "role": rd,
                          "status": "not_decomposed_ndim_lt_2", "elementwise": _stats_1d(W, D)})
@@ -513,11 +587,19 @@ def run_shape(base_dir: str, deriv_dir: str, declaration=None, method: str = "nu
             continue
         for e, Ws, Ds in slices:
             name = n if e is None else f"{n}[{e}]"
-            st, dr, UV = _analyze_2d(Ws, Ds, side, method, device, max(topk, K), K, fit_model,
-                                     dt.dtype)
+            if from_factors:
+                st, dr, UV = got
+            else:                               # アダプタの丸ごとの重みは、マージで保存する dtype が分からない (床を出さない)
+                st, dr, UV = _analyze_2d(Ws, Ds, side, method, device, max(topk, K), K, fit_model,
+                                         f"unknown (adapter tensor stored as {dt.dtype})" if tg else dt.dtype)
             row = {"tensor": name, "parent": n, "expert": e, "role": rd, "status": "analyzed",
                    "side_used": side if role.side else f"{side} (role unknown; default)",
                    "spectral": st, "direction": dr}
+            if tg:
+                row["adapter"] = ({"from": "lora", "rank": tg["rank"], "scaling": tg["scaling"]} if from_factors else
+                                  {"from": "full tensor", "dtype": dt.dtype})
+                if from_factors and not tg["confirmed"]:
+                    row["adapter"]["direction_confirmed"] = False
             rows.append(row)
             n_rows_an += 1
             if UV is not None:
@@ -538,6 +620,13 @@ def run_shape(base_dir: str, deriv_dir: str, declaration=None, method: str = "nu
                      f"spec_ratio={(dr or {}).get('residual_spectral_ratio')}"))
             emit(row)
         del W, D
+
+    for n, tg in orphans.items():
+        rd = ad.resolve(n, (0, 0)).to_dict()        # 形は分からないので、2 次元の重みとして役割を読む
+        changed.append({"tensor": n, "dtype": None, "shape": None, "role": rd, "class": io.tensor_class(n), "in_base": False})
+        if only_set is None or n in only_set:
+            n_done += 1
+            skip_adapter(n, rd, tg["what"], tg["reason"])
 
     # 層間の軸の一致: モジュールごと、および残差側の全ベクトル
     groups = []
@@ -583,13 +672,28 @@ def run_shape(base_dir: str, deriv_dir: str, declaration=None, method: str = "nu
         results["skipped_too_large"] = _skipped_too_large_summary(rows, max_tensor_elements)
     if any(r["status"] == STATUS_SKIPPED_MEMORY for r in rows):     # 見張りで飛ばしたときだけ
         results["skipped_memory"] = _skipped_memory_summary(rows)
-    partial = _partial(only, changed_names)
-    results["declaration_check"] = declare.check(decl, results, partial=partial)
+    ad_only = adapter_only(base_dir, deriv_dir, diff["counts"])
+    if lora:                                    # アダプタが足す差を調べたとき
+        results["adapter_delta"] = lora["record"]
+    elif ap:                                    # アダプタだけのフォルダで、計算できるものが 1 つも無かったとき (理由)
+        results["adapter_not_computed"] = {k: ap["record"][k] for k in ("counts", "unsupported", "unmatched", "adapters_in_subfolders")
+                                         if k in ap["record"]}
+    if ad_only:                                 # アダプタだけのフォルダを渡されたときだけ
+        results["adapter_only"] = ad_only
+    all_changed = [c["tensor"] for c in changed]
+    partial = _partial(only, all_changed)
+    results["declaration_check"] = _check(decl, results, partial)
     _add_skip_notes(results, max_tensor_elements)
     results["verdict"] = results["declaration_check"]["verdict"]
     results["verdict_notes"] = results["declaration_check"].get("verdict_notes", [])
     results["finding_guide"] = fgd.shape_report_guide(results["declaration_check"].get("rules"), "en")
-    results["claim_limits"] = claim_limits(diff, rows, changed_names, only)
+    results["claim_limits"] = claim_limits(diff, rows, all_changed, only)
+    if ad_only:
+        results["claim_limits"]["weights_compared"] = False
+    if lora:
+        cl = results["claim_limits"]
+        cl.update(enumeration=sad.COUNTS_RULE, all_tensors_byte_identical=False)
+        cl["cannot_conclude"].insert(0, "anything about the merged weights: " + sad.NOT_EXAMINED)
 
     if vectors_out and vec_save:
         os.makedirs(os.path.dirname(os.path.abspath(vectors_out)), exist_ok=True)
@@ -647,9 +751,15 @@ def run_shape(base_dir: str, deriv_dir: str, declaration=None, method: str = "nu
                                   "source": "default of this run (an explicit max_tensor_elements replaces it; "
                                             "memory_guard = False / --no-memory-guard turns it off)",
                                   "rule": MEMORY_GUARD_RULE}
+        if lora:
+            params["memory_guard"]["bytes_per_element"]["adapter_factors"] = sad.MEMORY_BYTES_PER_ELEMENT
+            params["memory_guard"]["bytes_per_factor_element"] = sad.MEMORY_BYTES_PER_FACTOR_ELEMENT
         notes.append("the memory guard skipped changed tensors whose estimated memory exceeded what was available "
                      "(results.skipped_memory); they were not analyzed, and a run on a machine with more free memory "
                      "analyzes more; the run is never a pass while any tensor is skipped")
+    if lora:
+        notes.insert(0, "the derivative is a LoRA adapter without merged weights: the rows describe the difference the adapter "
+                        "adds, computed from its factors (results.adapter_delta); " + sad.NOT_EXAMINED)
     if any("unknown_dtype" in r for r in rows) or bi.unknown_dtype or di.unknown_dtype:
         notes.append("some tensors have a dtype this version does not know (inputs.*.unknown_dtype): they are counted "
                      "as changed or unchanged from the sha256 of their bytes, their values are never read, and the "
@@ -663,11 +773,33 @@ def run_shape(base_dir: str, deriv_dir: str, declaration=None, method: str = "nu
 
 
 def _add_skip_notes(results: dict, limit: int | None) -> None:
-    """読まずに飛ばしたテンソルがあるとき、宣言照合の verdict の注記に足す (該当があるときだけ)。"""
-    extra = skipped_verdict_notes(results["rows"], limit)
+    """アダプタを渡されたとき・読まずに飛ばしたテンソルがあるとき、宣言照合の verdict の注記に足す (該当があるときだけ)。"""
+    extra = adapter_verdict_notes(results) + skipped_verdict_notes(results["rows"], limit)
     if extra:
         dc = results["declaration_check"]
         dc["verdict_notes"] = list(dc.get("verdict_notes") or []) + extra
+
+
+def _check(decl, results: dict, partial) -> dict:
+    """宣言照合。アダプタが足す差では、丸め床を基準にする規則を照合せず (``shape_adapter.FLOOR_RULES``)、その規則がある
+    宣言は、ほかの規則をすべて満たしても判定なしにする (fail は fail のまま)。向きを確かめていない層の値を使う規則があるときも、
+    同じ扱いにする (規則の照合はそのまま行う)。"""
+    if not results.get("adapter_delta"):
+        return declare.check(decl, results, partial=partial)
+    kept, gone = sad.split_declaration(decl)
+    dc = declare.check(kept, results, partial=partial)
+    if gone:
+        dc["rules_not_applicable"] = gone
+    for note in (sad.not_applicable_note(gone) if gone else None, sad.direction_note(decl, results)):
+        if note is None:
+            continue
+        if dc["verdict"] in ("pass", declare.VERDICT_SELF):
+            dc["verdict"], dc["not_judged_reason"] = "not_judged", note
+        elif dc["verdict"] == "not_judged":     # ほかの理由 (中身の規則が無い、など) もあるとき
+            dc["not_judged_reason"] = note + sad.OTHER_REASON + str(dc.get("not_judged_reason"))
+        else:                                   # 理由の文に出ない verdict (fail・partial) では、注記に出す
+            dc["verdict_notes"] = [note] + list(dc.get("verdict_notes") or [])
+    return dc
 
 
 def _partial(only, changed_names):
@@ -716,7 +848,7 @@ def apply_declaration(report: dict, declaration) -> dict:
     res = rep["results"]
     only = rep["params"].get("only")
     partial = _partial(only, [c["tensor"] for c in res["changed"]]) if only else None
-    res["declaration_check"] = declare.check(decl, res, partial=partial)
+    res["declaration_check"] = _check(decl, res, partial)
     _add_skip_notes(res, ((rep["params"].get("max_tensor_elements") or {}).get("limit")))
     res["verdict"] = res["declaration_check"]["verdict"]
     res["verdict_notes"] = res["declaration_check"].get("verdict_notes", [])

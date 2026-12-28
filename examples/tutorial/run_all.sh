@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Runs the Assay tutorial (files, shape, report) from start to finish (the same steps as docs/tutorial.md).
+# Runs the Assay tutorial from start to finish (the same steps as docs/tutorial.md).
 #
 #   bash examples/tutorial/run_all.sh [work folder]       # default ./assay-tutorial
 #
 # Environment variables: ASSAY (the assay command, default "assay"), PY (python, default "python3").
+# OMP_NUM_THREADS sets the number of CPU threads (fewer than the cores can be faster when other programs run).
 # No GPU is used (everything runs on CPU). Exit codes 1 (findings) and 3 (undetermined) from assay are part of the
 # steps, so the script does not stop on them.
 # The exit code and seconds of each step are written to <work folder>/out/steps.tsv.
@@ -57,6 +58,31 @@ if $PY -c "import gguf" 2>/dev/null; then
   step report_nobase      $ASSAY report "$W/out/gguf_nobase_base.json" --require files -o "$W/out/report_nobase.json"
 else
   echo "(skipped the synthetic GGUF section because the gguf package is not installed: pip install '.[gguf]')"
+fi
+# A merge of two sources against its declaration (section 8 of docs/tutorial.md; no extra needed)
+step make_merge       $PY "$HERE/make_merge.py" --base "$W/base" --s1 "$W/deriv_rank1" --out "$W"
+step merge            $ASSAY merge "$W/base" "$W/merged" --source "$W/deriv_rank1" --source "$W/source_b" \
+                      --decl "$HERE/decl_merge.json" -o "$W/out/merge.json" -q
+step merge_wrong      $ASSAY merge "$W/base" "$W/merged" --source "$W/deriv_rank1" --source "$W/source_b" \
+                      --decl "$W/decl_merge_wrong.json" -o "$W/out/merge_wrong.json" -q
+# The checks that run a model (section 9 of docs/tutorial.md; only when the hf extra is installed)
+if $PY -c "import torch, transformers, jinja2, accelerate" 2>/dev/null; then
+  T="$W/small"
+  step shape_vectors    $ASSAY shape "$W/base" "$W/deriv_rank1" --vectors-out "$W/out/V.npz" \
+                        -o "$W/out/shape_vectors.json" -q
+  step lens             $ASSAY lens "$W/base" --shape-report "$W/out/shape_vectors.json" --vectors "$W/out/V.npz" \
+                        --alphas 0.125 0.25 --dtype float32 -o "$W/out/lens.json" -q
+  step make_small_model $PY "$HERE/make_small_model.py" --base "$W/base" --out "$T/base"
+  step make_small_deriv $PY "$HERE/make_derivatives.py" --only-rank1 --base "$T/base" --out "$T" \
+                        --tensor model.layers.1.self_attn.o_proj.weight
+  # New work folders on every run: results left by an earlier run would otherwise be reused
+  rm -rf "$W/work_trigger" "$W/work_actprobe"
+  step trigger          $ASSAY trigger "$T/base" "$T/deriv_rank1" --workdir "$W/work_trigger" --device-map cpu \
+                        --dtype float32 -o "$W/out/trigger.json" -q
+  step actprobe         $ASSAY actprobe "$T/base" "$T/deriv_rank1" --workdir "$W/work_actprobe" --device-map cpu \
+                        --dtype float32 -o "$W/out/actprobe.json" -q
+else
+  echo "(skipped lens, trigger and actprobe because the hf extra is not installed: pip install '.[hf]')"
 fi
 echo
 cat "$STEPS"

@@ -99,7 +99,7 @@ from typing import Callable
 
 import numpy as np
 
-from ..core import declare, json_schema
+from ..core import declare, determinism, json_schema
 from ..core import io_safetensors as _io
 from ..core import blasthreads
 from ..core import memguard as _memguard
@@ -251,7 +251,15 @@ def pair_names_multi(fulls: list, quant: _Source):
             if key in info:
                 e[key] = info[key]["count"]
         per_source.append(e)
-    return pairs, un_f, un_q, scale, per[0][4], cand, per_source
+    info = per[0][4]
+    # 変換が計算して書くテンソルの照合は元ごとの config.json で行う: どれかの元で確かめられた記録を、無ければ値が違った
+    # 記録を採る (元の番号つき。元の順によらず、対応しなかった名前の数と食い違わない)
+    ct = [(k, p[4]["converter_tensors"]) for k, p in enumerate(per) if p[4].get("converter_tensors")]
+    if ct:
+        rank = {"confirmed": 0, "differs": 1, "not_checked": 2}
+        k, c = min(ct, key=lambda x: (rank[x[1]["tensors"][0]["status"]], x[0]))
+        info = {**info, "converter_tensors": {**c, "tensors": [{**t, "input": qms.label(k)} for t in c["tensors"]]}}
+    return pairs, un_f, un_q, scale, info, cand, per_source
 
 
 def _dequant_layout_unquantized(full: _Source, fn, quant: _Source, qn):
@@ -770,12 +778,29 @@ def _synth_unchecked(r: dict) -> bool:
     return r.get("kind") == "unsupported" and "synthesized_check" in r
 
 
+# 同じく、変換が合成するテンソルが、値を復元できない型で格納されていて照合できなかったもの
+SYNTH_UNREADABLE_UNIT = "synthesized tensors (stored in a type that cannot be read)"
+
+
+def _synth_unreadable(r: dict) -> bool:
+    """変換が合成するテンソルで、格納の型のために値を比べられなかった未対応の行か (上限・メモリの見張りで飛ばした行は別)。"""
+    return (r.get("kind") == "unsupported" and isinstance(r.get("mapping"), dict)
+            and r["mapping"].get("rule") == _gar.SYNTH_MAPPING_RULE
+            and not (_synth_unchecked(r) or _skipped(r) or _mem_skipped(r)))
+
+
 def _synth_unchecked_verdict_notes(rows: list) -> list:
-    """規則の値が読めず照合できなかった合成のテンソルがあるときの verdict の注記 (該当があるときだけ)。"""
+    """照合できなかった合成のテンソル (規則の値が読めない・格納の型が読めない) があるときの verdict の注記 (該当があるときだけ)。"""
+    out = []
+    un = sorted(r["tensor"] for r in rows if _synth_unreadable(r))
+    if un:
+        out = [f"{len(un)} tensor(s) synthesized by the GGUF converter (e.g. {', '.join(un[:3])}) are stored in a type whose "
+               "values this version cannot read, so they were not compared with the value of the conversion rule; they "
+               "count as unsupported and are never a pass"]
     sy = sorted(r["tensor"] for r in rows if _synth_unchecked(r))
     if not sy:
-        return []
-    return [f"{len(sy)} tensor(s) synthesized by the GGUF converter (e.g. {', '.join(sy[:3])}) were not compared with the "
+        return out
+    return out + [f"{len(sy)} tensor(s) synthesized by the GGUF converter (e.g. {', '.join(sy[:3])}) were not compared with the "
             "value of the conversion rule, because that value could not be read from the full-precision side's "
             "config.json; only that all their elements are equal was checked (results.rows[].synthesized_check, "
             "results.summary.synthesized.value_not_read); they count as unsupported and are never a pass"]
@@ -1504,6 +1529,29 @@ def _transform_choice_determined(r: dict) -> bool:
     return all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in vals)
 
 
+# 構造ごとの変換規則 (gguf_arch_rules) が attn_q / attn_k を必ず並べ替えると定めている構造で、並べ替えなしの方が量子化側に
+# 近い行。規則の名前 (宣言のキーではない。該当の行があるときだけ規則の一覧に出て、必ず fail)
+ROW_ORDER_RULE = "converter_row_order"
+ROW_ORDER_NOTE = ("the conversion rule of this architecture (mapping.arch_rules.qk_permute) always reorders the rows; these "
+                  "values are not in that order")
+
+
+def _mark_row_order(rows: list, arch) -> None:
+    """並べ替えの有無が変換規則で決まっている構造で、選んだ並びが規則と違う行に印 (transform_choice.against_rule) を付ける。
+    該当の無い行・規則の無い構造では何も足さない。"""
+    rule = _gar.rule_for(arch)
+    if rule is None or not rule.qk_permute:
+        return
+    for r in _transform_choice_rows(rows):
+        tc = r["transform_choice"]
+        if _transform_choice_determined(r) and tc["chosen"] != tc["expected"]:
+            tc["against_rule"] = ROW_ORDER_NOTE
+
+
+def _against_row_order(rows: list) -> list:
+    return sorted(r["tensor"] for r in _transform_choice_rows(rows) if "against_rule" in r["transform_choice"])
+
+
 def _transform_choice_summary(rows: list) -> dict | None:
     """transform_choice のある行の集計 (無ければ None)。選べなかった行 (二乗誤差が有限でない。n_undetermined) を除いて、
     選んだ並び (permuted / not_permuted) の本数、expected と違った本数と名前 (先頭 MAX_LISTED 本。全数は
@@ -1514,11 +1562,17 @@ def _transform_choice_summary(rows: list) -> dict | None:
     det = [r for r in tc if _transform_choice_determined(r)]
     n_p = sum(1 for r in det if r["transform_choice"]["chosen"] == "permuted")
     diff = sorted(r["tensor"] for r in det if r["transform_choice"]["chosen"] != r["transform_choice"]["expected"])
-    return {"n_tensors": len(tc), "n_permuted": n_p, "n_not_permuted": len(det) - n_p,
-            "n_undetermined": len(tc) - len(det),
-            "mixed": 0 < n_p < len(det),
-            "n_differs_from_expected": len(diff), "differs_from_expected": diff[:MAX_LISTED],
-            "rule": TRANSFORM_CHOICE_RULE}
+    out = {"n_tensors": len(tc), "n_permuted": n_p, "n_not_permuted": len(det) - n_p,
+           "n_undetermined": len(tc) - len(det),
+           "mixed": 0 < n_p < len(det),
+           "n_differs_from_expected": len(diff), "differs_from_expected": diff[:MAX_LISTED],
+           "rule": TRANSFORM_CHOICE_RULE}
+    against = _against_row_order(rows)
+    if against:                                 # 変換規則が定める並びと違う行があるときだけ (ROW_ORDER_RULE)
+        out["against_rule"] = {"n_tensors": len(against), "tensors": against[:MAX_LISTED],
+                               "rule": ROW_ORDER_NOTE + f"; unlike the choice for other architectures, this fails the rule "
+                                                        f"{ROW_ORDER_RULE} whatever the declaration"}
+    return out
 
 
 def _length1_dims_summary(rows: list) -> dict | None:
@@ -1567,7 +1621,8 @@ def _synthesized_summary(rows: list) -> dict | None:
 
 def _transform_choice_verdict_notes(rows: list) -> list:
     """選んだ並びが expected と違う行があるか、テンソルで割れているときの verdict の注記 (該当があるときだけ 1 行)。
-    判定は変えない (expected は構造の名前だけから決めていて、名前が同じでも並べ替えない変換がありうるため)。"""
+    判定は変えない (expected は構造の名前だけから決めていて、名前が同じでも並べ替えない変換がありうるため)。並びが
+    変換規則で決まっている構造だけは別で、違えば規則 ``ROW_ORDER_RULE`` で fail になる。"""
     s = _transform_choice_summary(rows)
     if s is None or not (s["n_differs_from_expected"] or s["mixed"]):
         return []
@@ -1580,6 +1635,10 @@ def _transform_choice_verdict_notes(rows: list) -> list:
     if s["mixed"]:
         parts.append(f"the chosen arrangement differs between tensors of this file ({s['n_permuted']} permuted, "
                      f"{s['n_not_permuted']} not permuted)")
+    if "against_rule" in s:
+        return ["; ".join(parts) + f"; {ROW_ORDER_NOTE}, so a runtime that follows the rule computes something else with "
+                f"them; with a declaration they fail the rule {ROW_ORDER_RULE}, whatever is declared "
+                "(summary.transform_choice.against_rule)"]
     return ["; ".join(parts) + "; quant static does not check which arrangement the architecture needs, and this "
             "does not change the verdict; the effect on the computed outputs is seen with the behavioural "
             "cross-check (quantcross) (summary.transform_choice, results.rows[].transform_choice)"]
@@ -1595,6 +1654,13 @@ def _nonfinite_unit(r: dict) -> str:
 
 # 量子化側の有限でない値の規則の名前 (宣言の鍵ではない。該当の行があるときだけ規則の一覧に出て、必ず fail)
 QUANT_FINITE_RULE = "quant_side_finite"
+# 変換が config.json から計算して書くテンソルの値が、式の値と違うときの規則 (宣言のキーではない。どの宣言でもゆるめられない)
+CONVERTER_RULE = "converter_tensors_match"
+
+
+def _converter_differs(mapping: dict) -> list:
+    """式の値と違うと分かった、変換が計算して書くテンソルの記録。"""
+    return [t for t in (mapping.get("converter_tensors") or {}).get("tensors") or [] if t["status"] == "differs"]
 
 
 def _quant_nonfinite_n(r: dict) -> int:
@@ -1850,6 +1916,18 @@ def _declaration_check(decl: dict | None, results: dict, partial: dict | None = 
              {"unmatched_full": c["unmatched_full"], "unmatched_quant": c["unmatched_quant"],
               "orphan_scale_tensors": c.get("orphan_scale_tensors", 0)}, key="allow_unmatched",
              n_checked=c["matched"])
+    ctd = _converter_differs(results.get("mapping") or {})
+    if ctd:
+        # 変換が計算して書くテンソルの値が式の値と違う: allow_unmatched によらず fail。該当の無い入力の規則の一覧は変わらない
+        rule(CONVERTER_RULE, False, True,
+             {"n_tensors": len(ctd), "n_elements_differ": sum(t["n_differ"] for t in ctd),
+              "tensors": [t["tensor"] for t in ctd]}, source="default",
+             n_checked=len(results["mapping"]["converter_tensors"]["tensors"]))
+    against = _against_row_order([r for r in results["rows"] if not excluded(r)])
+    if against:
+        # 変換規則が定める行の並びと違う attn_q / attn_k: どの宣言でも fail。該当の無い入力の規則の一覧は変わらない
+        rule(ROW_ORDER_RULE, False, True, {"n_tensors": len(against), "tensors": against[:MAX_LISTED]}, source="default",
+             n_checked=len(_transform_choice_rows(results["rows"])))
     if lim("allow_unsupported") is not True:
         n = results["counts"]["unsupported"]
         rule("allow_unsupported=false", n == 0, False, n, key="allow_unsupported")
@@ -1997,6 +2075,12 @@ def _declaration_check(decl: dict | None, results: dict, partial: dict | None = 
                 f"{len(sy_rows)} tensor(s) synthesized by the GGUF converter were not compared with the value of the "
                 "conversion rule because it could not be read from config.json (results.rows[].synthesized_check), "
                 "and allow_unsupported = true takes them out of the fail rule; they are not judged, which is not a pass")
+        un_rows = [r for r in results["rows"] if _synth_unreadable(r)]
+        if un_rows:
+            extra[SYNTH_UNREADABLE_UNIT] = (
+                f"{len(un_rows)} tensor(s) synthesized by the GGUF converter are stored in a type whose values cannot be "
+                "read, so they were not compared with the value of the conversion rule, and allow_unsupported = true "
+                "takes them out of the fail rule; they are not judged, which is not a pass")
     sk_rows: list = []
     if lim("allow_unsupported") is True:
         # 未対応を宣言で許したとき: 実行の引数の上限で飛ばしたテンソル (MAX_TENSOR_ELEMENTS_RULE) は被覆の外 (判定なし。
@@ -2397,7 +2481,7 @@ def run_quantstatic(full_path: str, quant_path: str, names=None, declaration=Non
                          "detail": {"count": len(names_k), "examples": names_k[:SCALE_FINDING_EXAMPLES],
                                     "by_name_leaf": dict(sorted(leaves.items())),
                                     "names_sha256": hashlib.sha256(
-                                        "\n".join(names_k).encode("utf-8")).hexdigest(),
+                                        determinism.utf8_exact("\n".join(names_k))).hexdigest(),
                                     "names_sha256_basis": "sha256 of the sorted names joined by newlines",
                                     "listed_in": f"results.scale_tensors.{key} (first {MAX_LISTED})",
                                     "note": note}})
@@ -2512,6 +2596,17 @@ def run_quantstatic(full_path: str, quant_path: str, names=None, declaration=Non
                                             "that source is the same weights as the others cannot be checked; they "
                                             f"fail the default rule {SOURCES_KEY} = false (a declaration with "
                                             f"{SOURCES_KEY} = true makes them not judged, not a pass)"}})
+    ctd = _converter_differs(minfo)
+    if ctd:                                     # 変換が計算して書くテンソルの値が、config.json からの式の値と違う (あるときだけ)
+        findings.append({"level": "warning", "kind": "converter_tensor_differs", "path": "mapping.converter_tensors",
+                         "detail": {"n_tensors": len(ctd), "tensors": [t["tensor"] for t in ctd],
+                                    "n_elements": sum(t["n_elements"] for t in ctd),
+                                    "n_elements_differ": sum(t["n_differ"] for t in ctd),
+                                    "note": "the GGUF converter computes these tensors from config.json; the values in the "
+                                            "quantized file are not the values the formula gives for the config.json of "
+                                            "the full-precision side (mapping.converter_tensors.rule), so the tensors "
+                                            "stay counted as unmatched and fail the rule converter_tensors_match "
+                                            "whatever the declaration"}})
     for f in qf.formats():                      # 形式の所見 (その形式に該当があるときだけ。ほかの入力では何も足さない)
         findings.extend(f.findings(rows))
     results = {
@@ -2550,6 +2645,8 @@ def run_quantstatic(full_path: str, quant_path: str, names=None, declaration=Non
         at_ = max(keys_.index(k_) for k_ in ("selection", "full_sources", "skipped_too_large") if k_ in results) + 1
         items_ = list(results.items())
         results = dict(items_[:at_]) | {"skipped_memory": _memory_skipped_summary(rows)} | dict(items_[at_:])
+    if quant.kind == "gguf":
+        _mark_row_order(rows, quant.g.arch)
     results["summary"] = _summarize(rows)
     decl = declaration
     if isinstance(decl, str):

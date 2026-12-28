@@ -11,6 +11,7 @@
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -30,8 +31,11 @@ pytestmark = pytest.mark.skipif(SCRIPT is None or BASH is None or os.name != "po
 REQUIRED = ["--rm", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only"]
 
 
+THREAD_VARS = ["OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "GOTO_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS"]
+
+
 def _env(**kw):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("ASSAY_DOCKER")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ASSAY_DOCKER") and k not in THREAD_VARS}
     env["ASSAY_DOCKER_DRY_RUN"] = "1"
     env["ASSAY_DOCKER"] = "docker-not-called"
     env.update(kw)
@@ -111,6 +115,79 @@ def test_bad_env_is_rejected(tmp_path, env):
     r = _run(["--in", str(a), "--out", str(o), "--version"], **env)
     assert r.returncode == 2
     assert r.stdout == ""
+
+
+@pytest.mark.parametrize("value,want", [("all", "all"), ("1", "1"), ("device=0", "device=0"),
+                                        ("device=0,1", '"device=0,1"'), ("device=GPU-0a1b", "device=GPU-0a1b")])
+def test_gpus_only_when_asked(tmp_path, value, want):
+    a, _, o = _dirs(tmp_path)
+    base = _run(["--in", str(a), "--out", str(o), "--version"]).stdout.splitlines()
+    assert "--gpus" not in base
+    r = _run(["--in", str(a), "--out", str(o), "--version"], ASSAY_DOCKER_GPUS=value)
+    assert r.returncode == 0, r.stderr
+    argv = r.stdout.splitlines()
+    i = argv.index("--gpus")
+    assert argv[i + 1] == want and i < argv.index("assay-local")
+    assert argv[:i] + argv[i + 2:] == base                # ほかの設定は何も変わらない
+
+
+@pytest.mark.parametrize("value", ["0", "none", "device=", "device=0,", "device=0 --privileged", "all,capabilities=all",
+                                   'all" --privileged "', "--privileged"])
+def test_bad_gpus_is_rejected(tmp_path, value):
+    a, _, o = _dirs(tmp_path)
+    r = _run(["--in", str(a), "--out", str(o), "--version"], ASSAY_DOCKER_GPUS=value)
+    assert r.returncode == 2 and r.stdout == ""
+
+
+def test_thread_counts_are_passed_on(tmp_path):
+    a, _, o = _dirs(tmp_path)
+    args = ["--in", str(a), "--out", str(o), "--version"]
+    base = _run(args).stdout.splitlines()
+    assert not [x for x in base if "_NUM_THREADS" in x] and _run(args, OMP_NUM_THREADS="").stdout.splitlines() == base
+    for given in ({"OMP_NUM_THREADS": "3"}, {"OMP_NUM_THREADS": "4,2"}, {v: str(i + 1) for i, v in enumerate(THREAD_VARS)}):
+        r = _run(args, OTHER_NUM_THREADS="9", **given)
+        assert r.returncode == 0, r.stderr
+        argv = r.stdout.splitlines()
+        want = [x for v in THREAD_VARS if v in given for x in ("-e", f"{v}={given[v]}")]
+        i = base.index("HOME=/tmp") + 1                    # ほかの設定は何も変わらない
+        assert argv == base[:i] + want + base[i:]
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "four", "3 --privileged", "3,", ",3", "3\n--privileged", "1.5"])
+@pytest.mark.parametrize("name", THREAD_VARS)
+def test_bad_thread_count_is_rejected(tmp_path, name, value):
+    a, _, o = _dirs(tmp_path)
+    r = _run(["--in", str(a), "--out", str(o), "--version"], **{name: value})
+    assert r.returncode == 2 and r.stdout == "" and name in r.stderr
+
+
+def test_help_ends_with_the_exit_code_line():
+    """--help は先頭のコメントを行番号で切り出すので、コメントを増やしたときの切れ・はみ出しを見る。"""
+    r = _run(["--help"])
+    assert r.returncode == 0
+    lines = r.stdout.rstrip("\n").splitlines()
+    assert lines[0].startswith("Run Assay in a container") and lines[-1].startswith("The exit code is assay's.")
+    assert "ASSAY_DOCKER_GPUS" in r.stdout and all(v in r.stdout for v in THREAD_VARS) and "set -euo" not in r.stdout
+
+
+def _dockerfile():
+    with open(os.path.join(os.path.dirname(os.path.dirname(SCRIPT)), "Dockerfile"), encoding="utf-8") as fh:
+        return fh.read()
+
+
+def test_dockerfile_default_is_small_and_pinned():
+    s = _dockerfile()
+    assert re.search(r"^ARG BASE_IMAGE=python:[\w.-]+@sha256:[0-9a-f]{64}$", s, re.M)
+    assert re.search(r"^ARG EXTRAS=$", s, re.M)            # 既定では任意の依存を入れない
+    assert re.search(r"^ARG TORCH_INDEX_URL=https://download\.pytorch\.org/whl/cpu$", s, re.M)
+    assert re.search(r"^USER 10001:10001$", s, re.M)
+
+
+def test_dockerfile_torch_bound_matches_pyproject():
+    """Dockerfile は torch を先に別の配布場所から入れるので、下限を extras の hf とそろえておく。"""
+    with open(os.path.join(os.path.dirname(os.path.dirname(SCRIPT)), "pyproject.toml"), encoding="utf-8") as fh:
+        hf = re.search(r'^hf = \[.*"(torch>=[\d.]+)"', fh.read(), re.M).group(1)
+    assert f'"{hf}"' in _dockerfile()
 
 
 def test_out_overlapping_in_is_rejected(tmp_path):

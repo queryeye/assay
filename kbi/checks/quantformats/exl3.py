@@ -61,6 +61,7 @@ import threading
 
 import numpy as np
 
+from ...core import infile
 from ...core import io_safetensors as io
 from .base import DERIVED_LARGE_REL_ERROR, EXPERT_INDEX, MeasureContext, QuantFormat
 from .measure import full_nonfinite, full_nonfinite_reason
@@ -439,6 +440,8 @@ def _quant_config_file(quant) -> tuple:
     p = os.path.join(quant.path, "quantization_config.json")
     if not os.path.exists(p):
         return {}, None
+    if infile.not_regular(p):                       # 名前つきパイプやデバイスは開かない
+        return {}, CONFIG_FILE_UNREADABLE.format(error=infile.NOT_REGULAR)
     try:
         with open(p, "r", encoding="utf-8-sig") as fh:     # 先頭の BOM は読み飛ばす (無ければ UTF-8 と同じ)
             c = json.load(fh)

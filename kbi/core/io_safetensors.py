@@ -30,12 +30,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import struct
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable, Iterable
 
 import numpy as np
+
+from . import infile, limits, safetensors_layout as stl
 
 # safetensors の dtype 名 → 1 要素のバイト数
 DTYPE_SIZE = {
@@ -59,6 +62,20 @@ class SafetensorsFormatError(ValueError):
 
 class UnknownDtypeError(SafetensorsFormatError):
     """``DTYPE_SIZE`` に無い dtype (この版が知らない型)。"""
+
+
+class NoSafetensorsError(FileNotFoundError):
+    """フォルダの直下に safetensors の重みが無い (CLI の終了コード 2。文は日本語で、``en`` に同じ内容の英語を持つ)。"""
+
+    def __init__(self, root: str):
+        pk = infile.pickle_like(root)
+        more = len(pk) - 3
+        ja = "、".join(pk[:3]) + (f" ほか {more} 個" if more > 0 else "")
+        en = ", ".join(pk[:3]) + (f" and {more} more" if more > 0 else "")
+        super().__init__(f"{root}: フォルダの直下に safetensors の重みが無い" + (
+            f"。pickle 形式らしい {ja} は読まない (中身の走査は assay files で行う)" if pk else ""))
+        self.en = f"{root}: no safetensors weights directly in the folder" + (
+            f"; pickle-like files ({en}) are not read (use assay files to scan them)" if pk else "")
 
 
 UNKNOWN_DTYPE_ERROR, UNKNOWN_DTYPE_KEEP = "error", "keep"
@@ -93,16 +110,19 @@ class ShardIndex:
     unknown_dtype: dict = field(default_factory=dict)        # テンソル名 → 知らない dtype (unknown_dtype="keep" のとき)
 
     @classmethod
-    def from_dir(cls, root: str, unknown_dtype: str = UNKNOWN_DTYPE_ERROR) -> "ShardIndex":
+    def from_dir(cls, root: str, unknown_dtype: str = UNKNOWN_DTYPE_ERROR,
+                 deep_metadata: bool = False) -> "ShardIndex":
         """unknown_dtype: ``DTYPE_SIZE`` に無い dtype のテンソルの扱い。"error" (既定) は ``UnknownDtypeError``、
-        "keep" は索引に残す (大きさの検査だけ行わず、``unknown_dtype`` に記録する)。"""
+        "keep" は索引に残す (大きさの検査だけ行わず、``unknown_dtype`` に記録する)。
+        deep_metadata: 入れ子が ``limits.MAX_JSON_DEPTH`` 段より深い ``__metadata__`` も受け取るか。受け取らなければ (既定)
+        ``SafetensorsFormatError`` (レポートに書くときの再帰で止まるため)。"""
         if unknown_dtype not in (UNKNOWN_DTYPE_ERROR, UNKNOWN_DTYPE_KEEP):
             raise ValueError(f"unknown_dtype must be 'error' or 'keep': {unknown_dtype!r}")
         keep = unknown_dtype == UNKNOWN_DTYPE_KEEP
         root = os.path.abspath(root)
         files = sorted(f for f in os.listdir(root) if f.endswith(".safetensors"))
         if not files:
-            raise FileNotFoundError(f"no *.safetensors in {root}")
+            raise NoSafetensorsError(root)
         tensors: dict = {}
         metadata: dict = {}
         sizes: dict = {}
@@ -110,6 +130,8 @@ class ShardIndex:
         for f in files:
             p = os.path.join(root, f)
             hdr, meta, data_start, fsize = read_header(p)
+            if not deep_metadata and stl.too_deep(meta):
+                raise SafetensorsFormatError(f"{p}: __metadata__ is nested deeper than {limits.MAX_JSON_DEPTH} levels")
             sizes[f] = fsize
             metadata[f] = meta
             spans = []
@@ -159,7 +181,10 @@ class ShardIndex:
 
 def read_header(path: str):
     """(テンソルのヘッダ dict, __metadata__ or None, データ部の開始オフセット, ファイルサイズ)"""
-    fsize = os.path.getsize(path)
+    st = os.stat(path)
+    if not stat.S_ISREG(st.st_mode):            # 名前つきパイプなどは、開くと読み終わらないことがある
+        raise SafetensorsFormatError(f"{path}: not a regular file")
+    fsize = st.st_size
     with open(path, "rb") as fh:
         head = fh.read(8)
         if len(head) != 8:
@@ -172,6 +197,8 @@ def read_header(path: str):
         hdr = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as e:
         raise SafetensorsFormatError(f"{path}: header is not valid JSON: {e}") from e
+    except RecursionError:
+        raise SafetensorsFormatError(f"{path}: header is nested too deeply to be read as JSON") from None
     if not isinstance(hdr, dict):
         raise SafetensorsFormatError(f"{path}: header is not a JSON object")
     meta = hdr.pop("__metadata__", None)
@@ -220,6 +247,8 @@ def _check_index_json(root: str, tensors: dict) -> list:
     p = os.path.join(root, "model.safetensors.index.json")
     if not os.path.exists(p):
         return []
+    if not os.path.isfile(p):                   # 名前つきパイプなどは開かない
+        return [{"problem": "index_json_unreadable", "detail": "not a regular file"}]
     try:
         with open(p, "r", encoding="utf-8") as fh:
             wm = json.load(fh).get("weight_map", {})

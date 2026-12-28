@@ -116,3 +116,18 @@ def test_duplicate_tensor_across_shards(tmp_path):
 def test_tensor_class_rule():
     assert io.tensor_class("model.language_model.layers.5.mlp.down_proj.weight") == "down_proj"
     assert io.tensor_class("model.layers.0.self_attn.o_proj.weight") == "o_proj"
+
+
+def test_no_safetensors_error_and_the_files_report(tmp_path):
+    from kbi.checks import files as F
+    with pytest.raises(FileNotFoundError) as ei:
+        io.ShardIndex.from_dir(str(tmp_path))
+    assert isinstance(ei.value, io.NoSafetensorsError)
+    assert str(ei.value) == f"{tmp_path}: フォルダの直下に safetensors の重みが無い"
+    assert ei.value.en == f"{tmp_path}: no safetensors weights directly in the folder"
+    assert F._st_metadata(str(tmp_path)) == (None, "FileNotFoundError")       # files のレポートの項目は変わらない
+    for n in ("p.bin", "q.pickle", "r.pkl"):
+        (tmp_path / n).write_bytes(b"")
+        with pytest.raises(io.NoSafetensorsError) as ei:
+            io.ShardIndex.from_dir(str(tmp_path))
+        assert n in str(ei.value) and n in ei.value.en and "ほか" not in str(ei.value) and "more" not in ei.value.en

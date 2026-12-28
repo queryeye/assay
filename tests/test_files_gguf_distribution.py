@@ -204,6 +204,24 @@ def test_gguf_distribution_with_identical_aux_files(tmp_path):
 # --------------------------------------------------------------------------- 下げない (回帰)
 
 @needs_gguf
+@pytest.mark.parametrize("hf_weights", [False, True])
+def test_only_undetermined_gguf_gets_the_gguf_explanation(tmp_path, hf_weights):
+    """派生にだけあるのが構造を判定できない GGUF だけなら、コードや未知の形式の解説は出ない。warning と終了コードは残る。"""
+    base = _hf_base(tmp_path / "hf")
+    d = tmp_path / "d"
+    _deriv(d)
+    _lm(d / "m.gguf", unknown_type=42)
+    if hf_weights:                             # GGUF だけの配布でなくても同じ
+        (d / "model.safetensors").write_bytes((tmp_path / "hf" / "model.safetensors").read_bytes())
+    rep = _run(base, str(d))
+    f = _f(rep, "file_only_in_deriv", "m.gguf")[0]
+    assert f["level"] == "warning" and f["detail"] == {"category": "gguf", "reason": "gguf_structure_undetermined"}
+    bc = rep["results"]["finding_guide"]["file_only_in_deriv"]["by_case"]
+    assert "warning:gguf_structure_undetermined" in bc and "warning" not in bc
+    assert reporting.classify(rep)["exit_code"] == 1
+
+
+@needs_gguf
 def test_other_deriv_only_files_keep_their_level(tmp_path):
     """.py・実行ファイルの形式・構造が判定できない GGUF・余りのある GGUF は下げない。ほかの GGUF だけ下げる。"""
     base = _hf_base(tmp_path / "hf")
@@ -219,7 +237,11 @@ def test_other_deriv_only_files_keep_their_level(tmp_path):
     assert _lvl(rep, "file_only_in_deriv", ".gitattributes") == "info"      # git の付帯ファイル
     for p in ("convert.py", "helper", "custom-IQ1.gguf", "model-tail.gguf"):
         assert _lvl(rep, "file_only_in_deriv", p) == "warning", p
-        assert "reason" not in _f(rep, "file_only_in_deriv", p)[0]["detail"]
+        assert _f(rep, "file_only_in_deriv", p)[0]["detail"].get("reason") == (
+            "gguf_structure_undetermined" if p == "custom-IQ1.gguf" else None), p
+    # 構造を判定できなかった GGUF には、GGUF に合う解説が出る (ほかの種類の解説も残る)
+    bc = rep["results"]["finding_guide"]["file_only_in_deriv"]["by_case"]
+    assert set(bc) == {"info", "notice", "warning", "warning:gguf_structure_undetermined"}
     assert _lvl(rep, "code_file", "convert.py") == "warning"
     assert _lvl(rep, "gguf_structure_undetermined", "custom-IQ1.gguf") == "warning"
     assert _lvl(rep, "gguf_trailing_executable_or_archive", "model-tail.gguf") == "danger"

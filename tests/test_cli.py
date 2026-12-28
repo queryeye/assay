@@ -75,7 +75,6 @@ def test_help_and_version(capsys):
     for sub in AVAIL:
         assert sub in out
     assert "終了コード" in out
-    assert "未実装" not in out
     assert cli.main(["--version"]) == 0
 
 

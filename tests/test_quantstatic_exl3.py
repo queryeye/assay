@@ -916,7 +916,7 @@ def test_screen_shows_screen_notes_including_the_exl3_note(tmp_path, monkeypatch
     for lang, tag in (("ja", "  注記: "), ("en", "  Note: ")):
         cli._summary("quant static", str(tmp_path / "r.json"), rep, lang=lang)
         shown = [ln[len(tag):] for ln in capsys.readouterr().out.splitlines() if ln.startswith(tag)]
-        assert shown == vn[:Q.SCREEN_NOTES], lang
+        assert shown == [cli.reporting.note_text(n, lang) for n in vn[:Q.SCREEN_NOTES]], lang     # 日本語では一部の注記を訳す
         assert sum(n.startswith("EXL3:") for n in shown) == 1, lang
 
 

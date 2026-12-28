@@ -1,9 +1,9 @@
 """モデル族ごとのテンソル名の解決 (層番号・役割)。``detect`` が config.json から選ぶ。"""
 from __future__ import annotations
 
-import json
 import os
 
+from ..core import infile
 from .gemma4 import Gemma4Adapter
 from .generic import GenericAdapter, TensorRole  # noqa: F401
 from .llama import LlamaAdapter
@@ -15,8 +15,7 @@ def load_config(model_dir: str) -> dict:
     p = os.path.join(model_dir, "config.json")
     if not os.path.exists(p):
         return {}
-    with open(p, "r", encoding="utf-8") as fh:
-        return json.load(fh)
+    return infile.load_object(p)
 
 
 def detect(model_dir: str | None = None, config: dict | None = None, name: str | None = None):
@@ -25,7 +24,8 @@ def detect(model_dir: str | None = None, config: dict | None = None, name: str |
         config = load_config(model_dir) if model_dir else {}
     if name:
         return ADAPTERS[name](config)
-    archs = " ".join(config.get("architectures") or [])
+    a = config.get("architectures")             # 配列のはず。文字列でない要素は構造の名前ではないので見ない
+    archs = " ".join(x for x in a if isinstance(x, str)) if isinstance(a, (list, tuple, dict, str)) else ""
     mt = str(config.get("model_type", ""))
     if "Gemma4" in archs or mt.startswith("gemma4"):
         return Gemma4Adapter(config)

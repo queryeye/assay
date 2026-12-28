@@ -20,6 +20,7 @@ import json
 import os
 import signal
 import threading
+import time
 
 from . import determinism
 
@@ -44,40 +45,75 @@ def paths(out: str) -> tuple:
     return out + ".partial.jsonl", out + ".partial.json"
 
 
+_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+RAISE_AGAIN_SECONDS = 1.0       # 上げた例外が検査の中で失われたとみなす時間 (``SigtermAsInterrupt``)
+_exits = False                  # このプロセスは main の後に終わる (コマンドとして動いている)
+
+
+def process_exits_after_main(yes: bool = True) -> None:
+    """コマンドとして動いている (``main`` が終わればプロセスも終わる) かどうかを覚える。止められた後の
+    ``SigtermAsInterrupt.restore`` は、シグナルの扱いを元に戻さない: 戻すと、部分レポートを書いた後の片付けの間に届いた
+    2 つ目のシグナルでプロセスが切られ、終了コードが 4 でなくなる。"""
+    global _exits
+    _exits = bool(yes)
+
+
+def ignore_signals_until_exit() -> None:
+    """止められた後の終わり際: 以後の SIGINT・SIGTERM を OS の側で無視にする (Python の終了処理は自分のハンドラを既定の
+    扱いに戻すので、その間に届くと切られる)。コマンドとして動いているときだけ。"""
+    if _exits and threading.current_thread() is threading.main_thread():
+        for sg in _SIGNALS:
+            signal.signal(sg, signal.SIG_IGN)
+
+
+def _drop(signum, frame) -> None:
+    """受けても何もしない。``SIG_IGN`` に切り替えると、切り替える前に届いて処理を待っていたシグナルについて Python が
+    「Signal N ignored due to race condition」とトレースバックを標準エラーに出すので、何もしない関数を使う。"""
+
+
 class SigtermAsInterrupt:
     """``with`` の間、SIGTERM と SIGINT (Ctrl-C) を ``RunStopped`` として主スレッドに上げる (主スレッド以外では何も
-    しない)。最初のシグナルを受けた時点で、以後の SIGINT・SIGTERM は無視に切り替える (続けて止められても、部分
-    レポートを書き終えられるように)。``with`` を例外で抜けたときも無視のままにしておき、呼び出し側が部分レポートを
-    書いた後に ``restore()`` で元に戻す (例外なしで抜けたときはその場で戻す)。"""
-
-    SIGNALS = (signal.SIGTERM, signal.SIGINT)
+    しない)。最初のシグナルの後に届いた SIGINT・SIGTERM は、種類が違っても何もしない (続けて止められても、部分レポートを
+    書き終えられるように)。ただし ``RAISE_AGAIN_SECONDS`` 秒たってもまだ ``with`` の中にいるときは、もう一度上げる (上げた例外が
+    デストラクタの中などで失われると、止まらないままになるので)。``with`` を例外で抜けた後も何もしないままにし、
+    呼び出し側が部分レポートを書いた後に ``restore()`` で元に戻す (例外なしで抜けたときはその場で戻す)。"""
 
     def __enter__(self):
         self._old = {}
+        self._at = None                         # 最初のシグナルを受けた時刻
+        self._left = False                      # with を抜けたか、もう上げてはいけない (レポートを書いた)
         if threading.current_thread() is threading.main_thread():
-            def handler(signum, frame):
-                self._ignore()
-                raise RunStopped(signal.Signals(signum).name)
-            for sg in self.SIGNALS:
+            for sg in _SIGNALS:
                 try:
-                    self._old[sg] = signal.signal(sg, handler)
+                    self._old[sg] = signal.getsignal(sg)
+                    signal.signal(sg, self._on_signal)
                 except (ValueError, OSError):
-                    pass
+                    self._old.pop(sg, None)
         return self
 
-    def _ignore(self) -> None:
-        for sg in self._old:
-            signal.signal(sg, signal.SIG_IGN)
+    def _on_signal(self, signum, frame) -> None:
+        now = time.monotonic()
+        if self._left or (self._at is not None and now - self._at < RAISE_AGAIN_SECONDS):
+            return
+        self._at = now
+        raise RunStopped(signal.Signals(signum).name)
+
+    def finished(self) -> None:
+        """レポートを書き終えたところで止められていた: 以後のシグナルで「未完」にしない。"""
+        self._at = self._at or time.monotonic()
+        self._left = True
 
     def __exit__(self, exc_type, *exc):
+        self._left = True
         if exc_type is None:
             self.restore()
-        else:                                   # 部分レポートを書き終えるまで、続くシグナルで切られないように
-            self._ignore()
         return False
 
     def restore(self) -> None:
-        """元のシグナルの扱いに戻す (何度呼んでもよい)。"""
+        """元のシグナルの扱いに戻す (何度呼んでもよい)。止められた後で、プロセスがこのまま終わるときは戻さない
+        (``process_exits_after_main``)。"""
+        if _exits and self._at is not None:
+            return
         for sg, h in self._old.items():
             signal.signal(sg, h)
         self._old = {}
@@ -99,7 +135,7 @@ class ProgressLog:
             os.unlink(self.partial)
         d = os.path.dirname(os.path.abspath(self.jsonl))
         os.makedirs(d, exist_ok=True)
-        self._fh = open(self.jsonl, "w", encoding="utf-8")
+        self._fh = open(self.jsonl, "w", encoding="utf-8", errors="backslashreplace")   # determinism.utf8 と同じ
         self._write({"kbi_partial": PARTIAL_ID, "check": check, "status": "in_progress", "unit": unit,
                      "n_total": self.n_total, "note": NOT_A_REPORT, **(header or {})})
 
@@ -157,7 +193,7 @@ class ProgressLog:
         if threading.current_thread() is threading.main_thread():
             for s in (signal.SIGINT, signal.SIGTERM):
                 try:
-                    old[s] = signal.signal(s, signal.SIG_IGN)
+                    old[s] = signal.signal(s, _drop)
                 except (ValueError, OSError):
                     pass
         try:
@@ -193,6 +229,11 @@ class DeferSignals:
         return self
 
     def __exit__(self, *exc):
+        if self.received:
+            for h in self._old.values():        # 囲んでいる SigtermAsInterrupt に、もう止められたと伝える
+                sg = getattr(h, "__self__", None)
+                if isinstance(sg, SigtermAsInterrupt):
+                    sg.finished()
         for s, h in self._old.items():
             signal.signal(s, h)
         return False

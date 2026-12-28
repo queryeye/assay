@@ -64,19 +64,25 @@ def _e(kind, group, levels, ja, en, table=None):
 
 _e("file_only_in_deriv", "presence", ("warning", "notice", "info"),
    ("派生にだけあるファイル",
-    "派生のフォルダにあって、原盤のフォルダに無いファイル (detail の category)。",
+    "派生のフォルダにあって、原盤のフォルダに無いファイル (detail の category。同じ名前と中身のファイルが原盤の別の"
+    "フォルダにあれば、same_content_at にそのパス)。",
     "量子化版・変換版で別の形式の重みや補助ファイルが増えた、配布元が説明やサンプルのファイルを足した、など。"
     "公開の配布物でもよく見られる。",
     "足されたファイルが読み込み時に使われるもの (コード・テンプレート・設定) なら、原盤に無い動作が加わりうる。",
     "detail の category と、同じパスのほかの所見を見る。配布元の説明 (モデルカード) に載っているファイルか確かめる。"
     "使わないファイルなら配布物から除いて再実行すれば消える。",
     {"warning": "区分がコード・設定・テンプレート・未知の形式など。何のファイルか、なぜ増えたかが分かるまで読み込まない。",
+     "warning:gguf_structure_undetermined":
+         "構造を判定できなかった GGUF (同じパスに gguf_structure_undetermined がある)。GGUF だけの配布なら派生にだけある "
+         "GGUF は notice に下げるが、構造の検査が済んでいないものは下げない。確かめ方は gguf_structure_undetermined の説明を"
+         "見る。同じパスにほかの danger・warning があれば、それも確かめる。",
      "notice": "GGUF だけの配布を HF 形式の原盤と比べた (detail の reason が gguf_distribution)。その GGUF のメタデータは"
                "原盤と比べてある。",
      "info": "区分が重み・重みの索引・情報のファイル (README など)・.gitattributes / .gitignore。重みの違いは files では"
              "見ないので、safetensors なら `assay shape` で比べる。"}),
    ("only in the derivative",
-    "a file present in the derivative folder but not in the base folder (category in the detail)",
+    "a file present in the derivative folder but not in the base folder (category in the detail; same_content_at is the "
+    "path of a file with the same name and contents in another folder of the base, if there is one)",
     "quantized or converted releases add weights in another format or helper files; distributors add docs or samples; "
     "also common in public releases",
     "if the added file is used at load time (code, template, config), behaviour not in the base can be added",
@@ -84,14 +90,59 @@ _e("file_only_in_deriv", "presence", ("warning", "notice", "info"),
     "unused file and running again removes the finding",
     {"warning": "code, config, template, unknown format, ...; do not load it until you know what it is and why it was "
                 "added",
+     "warning:gguf_structure_undetermined":
+         "a GGUF whose structure could not be determined (the same path has gguf_structure_undetermined); in a GGUF-only "
+         "release a GGUF that is only in the derivative is lowered to notice, but not one whose structure check was not "
+         "completed; for how to check it, see gguf_structure_undetermined, and also check any other danger or warning on "
+         "the same path",
      "notice": "a GGUF-only release compared with an HF-format base (reason gguf_distribution in the detail); the GGUF "
                "metadata was compared with the base",
      "info": "weights, weight index, info files (README, ...) or .gitattributes / .gitignore; the files check does not compare "
              "weights, so compare safetensors weights with `assay shape`"}))
 
+_e("unknown_format_files_not_inspected", "presence", ("notice",),
+   ("未知の拡張子の大きなファイルを検査していない",
+    "原盤なしの点検で、Assay が種類を決められない拡張子・名前の、1MiB 以上のファイルがある。中身は検査していない (detail の "
+    "n_files・total_bytes・extensions・largest。largest の detected_format は先頭のバイト列による判定)。実行ごとに 1 件。",
+    "独自形式の重み、Assay が知らない形式の tokenizer など。",
+    "重みが独自形式だけの配布物では、重みのファイルについて何も確かめていない。",
+    "何のファイルかを配布元の説明で確かめる。その形式を、読み込まずに調べられる別の道具で確かめる。ファイルの一覧は「読まなかった"
+    "もの」の format_not_inspected (source が unknown_extension) にある。"),
+   ("large files with an unknown extension not inspected",
+    "in a check without a base, there are files of 1 MiB or more whose extension or name Assay cannot classify; their "
+    "contents were not inspected (n_files, total_bytes, extensions, largest in the detail; detected_format in largest is "
+    "judged from the first bytes); one finding per run",
+    "weights in a custom format, a tokenizer in a format Assay does not know, ...",
+    "for a release whose weights are only in a custom format, nothing about the weight files was checked",
+    "check in the distributor's description what the files are; check them with a tool that can inspect that format "
+    "without loading it; the files are listed under format_not_inspected (source unknown_extension) in \"not inspected\""))
+
+_e("download_incomplete_suspected", "presence", ("notice",),
+   ("取得が終わっていない可能性のあるファイル",
+    "重みのファイル (独自形式の大きなファイルを含む) の隣か、取得の道具の作業用のフォルダ (.cache・.huggingface) に、取得が途中であることを示す名前 "
+    "(.part・.partial・.incomplete・.tmp・.crdownload・.aria2) のファイルがある (detail の n_files・suffixes・paths。原盤側は "
+    "`base:` つき)。名前だけで決めており、中身は確かめていない。実行ごとに 1 件。",
+    "取得がまだ続いている、前に中断した取得の残り (本体は取得し直してある)、別の道具の一時ファイル。",
+    "重みがそろっていないフォルダを検査している可能性がある。その場合、片方にしか無いファイルや読めないファイルの所見は、"
+    "配布物ではなく取得の途中を見たもの。",
+    "取得が終わっているかを確かめ、終わっていなければ、取得し終えてから再実行する。残りのファイルなら、配布元の一覧と本体の"
+    "大きさ・sha256 を照合したうえで消す。"),
+   ("files that suggest an unfinished download",
+    "next to the weight files (including large files in a custom format), or in the working folders of download tools "
+    "(.cache, .huggingface), there are files whose name says a download is under way (.part, .partial, .incomplete, .tmp, .crdownload, .aria2; n_files, suffixes, paths "
+    "in the detail; `base:` marks the base side); judged from the name only, the contents were not checked; one finding "
+    "per run",
+    "a download that is still running, leftovers of an interrupted download (the file itself was fetched again), temporary "
+    "files of another tool",
+    "the folder inspected may not have all of its weights; findings about files on only one side or unreadable files then "
+    "describe the unfinished download, not the release",
+    "check whether the download has finished; if not, let it finish and run again; if the files are leftovers, compare the "
+    "size and sha256 of the real files with the distributor's list, then delete the leftovers"))
+
 _e("file_only_in_base", "presence", ("warning", "notice", "info"),
    ("原盤にだけあるファイル",
-    "原盤のフォルダにあって、派生のフォルダに無いファイル (detail の category)。",
+    "原盤のフォルダにあって、派生のフォルダに無いファイル (detail の category。同じ名前と中身のファイルが派生の別の"
+    "フォルダにあれば、same_content_at にそのパス)。",
     "派生で使わない補助ファイル (別の形式の重み・設定の例など) を配布元が省いた、GGUF などへの変換で補助ファイルが"
     "要らなくなった、など。公開の配布物でもよく見られる。",
     "省かれたファイルが読み込み時の既定 (テンプレート・生成の設定・tokenizer の設定) を決めるものなら、派生は原盤と"
@@ -107,7 +158,8 @@ _e("file_only_in_base", "presence", ("warning", "notice", "info"),
          "tokenizer.json (special_tokens_map.json は、同じ特殊トークンを持つ tokenizer_config.json も) を原盤と比べてある。"
          "語彙の違いは tokenizer_changed が別に出す。"}),
    ("only in the base",
-    "a file present in the base folder but not in the derivative folder (category in the detail)",
+    "a file present in the base folder but not in the derivative folder (category in the detail; same_content_at is the "
+    "path of a file with the same name and contents in another folder of the derivative, if there is one)",
     "the distributor left out helper files the derivative does not use (weights in another format, sample configs); "
     "conversion to GGUF and similar makes helper files unnecessary; also common in public releases",
     "if the missing file sets a load-time default (template, generation config, tokenizer config), the derivative can "
@@ -229,6 +281,75 @@ _e("symlink_present", "presence", ("warning", "notice"),
     "disappears; if the link points outside the folder, check that file in particular",
     {"warning": "a link on the derivative side (deriv:)", "notice": "a link on the base side (base:)"}))
 
+_e("special_file_present", "presence", ("warning", "notice"),
+   ("普通のファイルでないもの",
+    "フォルダの中に、名前つきパイプ・ソケット・デバイスのどれかがある。Assay は開かず、中身は比較・走査していない (detail の "
+    "kind: fifo・socket・char_device・block_device)。",
+    "動いているプログラムの作業フォルダを、ソケットやパイプが残ったままコピーした。モデルの配布物には普通は無い。",
+    "開いたプログラムが止まることがある。中身が決まっていないので、読み込み時にほかのプログラムが好きな内容を渡せる。",
+    "何が作ったものかを確かめ、消してから再実行すれば所見は消える。モデルのファイルの名前 (config.json など) が付いて"
+    "いるなら、そのフォルダを読み込まず、配布元から取得し直す。",
+    {"warning": "派生側 (deriv:)。", "notice": "原盤側 (base:)。"}),
+   ("not a regular file",
+    "the folder contains a named pipe, a socket or a device; Assay does not open it, so nothing in it was compared or "
+    "scanned (kind in the detail: fifo, socket, char_device, block_device)",
+    "the working folder of a running program was copied with its sockets or pipes; model distributions normally have none",
+    "a program that opens it can hang; its contents are not fixed, so another program can supply anything at load time",
+    "check what created it, delete it and run again to remove the finding; if it has the name of a model file "
+    "(config.json, ...), do not load the folder and fetch it again from the distributor",
+    {"warning": "on the derivative side (deriv:)", "notice": "on the base side (base:)"}))
+
+_e("json_nesting_too_deep", "presence", ("warning", "notice"),
+   ("入れ子が深すぎる JSON",
+    "設定・tokenizer・チャットテンプレート・重みの索引の JSON か、safetensors の __metadata__ (detail の in) の入れ子が 100 段より深い。それより深い部分は調べていない "
+    "(detail の read が partly)。JSON として読めないほど深ければ、中身は何も調べていない (read が none)。原盤側のファイルは path が "
+    "base: で始まる。",
+    "ほぼ無い。正当な設定の入れ子は数段で、100 段を超えるものは作られ方がおかしい。",
+    "読み込む道具が途中で失敗することがある。調べなかった部分に、原盤との違いや remote code の指定があっても分からない。",
+    "ファイルをテキストとして開き、入れ子の深い部分が何かを確かめる。説明がつかなければ読み込まず、配布元から取得し直して"
+    "再実行する。",
+    {"warning": "派生側のファイルと、原盤側の JSON のファイル。",
+     "notice": "原盤側の safetensors の __metadata__。"}),
+   ("JSON nested too deeply",
+    "a config, tokenizer, chat template or weight index JSON file, or the __metadata__ of a safetensors file (in, in the "
+    "detail), is nested deeper than 100 levels; the deeper part was "
+    "not inspected (read is partly in the detail); if it is too deep to be parsed as JSON, nothing in it was inspected "
+    "(read is none); the path starts with base: for a file on the base side",
+    "almost none; legitimate configs are nested a few levels, so more than 100 levels means it was built in an unusual way",
+    "loaders can fail on it; differences from the base or a request for remote code in the part that was not inspected are "
+    "not visible",
+    "open the file as text and see what the deeply nested part is; if it cannot be explained, do not load it, fetch it "
+    "again from the distributor and run again",
+    {"warning": "a file on the derivative side, and a JSON file on the base side",
+     "notice": "the __metadata__ of a safetensors file on the base side"}))
+
+_e("json_unreadable", "presence", ("warning",),
+   ("読めない JSON",
+    "設定・tokenizer・チャットテンプレート・重みの索引のファイルを、JSON のオブジェクトとして読めない (detail の error)。"
+    "NotAnObject: JSON としては読めるが、最上位が {…} でない (配列や null など)。JSONDecodeError など: 構文の誤りか空のファイル。"
+    "UnicodeDecodeError: UTF-8 でない。JSON としては読めても、中の値が決まった形でないものもここに入る (detail の key が、その欄)。"
+    "UnexpectedShape: 値の型が違う (トークンの ID の配列に辞書が混じるなど)。TokenIdOutOfRange: 負か 2,097,151 より大きいトークン "
+    "ID がある。原盤側のファイルは path が base: で始まる。",
+    "ファイルが途中で切れた、手で直したときに構文を壊した。",
+    "読み込む道具は失敗するか、このファイルを使わない。中身は検査できておらず、原盤と比べるときは、読めない側にキーが 1 つも"
+    "無いものとして扱う (NotAnObject の設定ファイルは、全体を 1 つのキー <value> として比べる)。detail に key があれば、ファイルの"
+    "ほかの部分は検査している。",
+    "ファイルをテキストとして開いて確かめる。取得し直して配布元のハッシュと照合し、再実行する。配布物そのものが壊れていれば"
+    "配布元に確かめる。"),
+   ("unreadable JSON",
+    "a config, tokenizer, chat template or weight index file cannot be read as a JSON object (error in the detail); "
+    "NotAnObject: valid JSON whose top level is not {...} (an array, null, ...); JSONDecodeError and similar: a syntax error "
+    "or an empty file; UnicodeDecodeError: not UTF-8; it is also reported for valid JSON with a value that does not have the "
+    "expected form (key in the detail names it): UnexpectedShape: a value of the wrong type (such as an object among the "
+    "token ids of an array); TokenIdOutOfRange: a token id is negative or above 2,097,151; the path starts with base: for a "
+    "file on the base side",
+    "the file was cut off, or its syntax was broken when it was edited by hand",
+    "loaders fail on it or do not use it; its contents were not inspected, and in the comparison with the base the "
+    "unreadable side is treated as having no keys (a config file with NotAnObject is compared as one key, <value>); when the "
+    "detail has key, the rest of the file was inspected",
+    "open the file as text and check it; fetch it again, compare it with the hash published by the distributor and run "
+    "again; if the distributed file itself is damaged, ask the distributor"))
+
 _e("excluded_path_contains_code_or_serialized", "presence", ("warning", "notice"),
    ("除外した場所のコード・シリアライズ形式",
     "比較から除外する場所 (__pycache__・.cache・.git・.tmp-* など) に、コードやシリアライズ形式 (pickle 系など) の"
@@ -257,7 +378,9 @@ _TMPL_ACTION_EN = ("Assay never writes the template text, so open both files as 
 _e("tokenizer_changed", "aux", ("warning", "notice"),
    ("tokenizer のファイルの違い",
     "tokenizer のファイル (tokenizer.json・tokenizer_config.json・special_tokens_map.json・vocab・merges など) の中身が"
-    "原盤と違う (detail の n_differences)。",
+    "原盤と違う (detail の n_differences)。n_differences が null なら、違いを数えられなかった。どちらの側かと理由は "
+    "results.tokenizer のそのファイルの diff.parse_error にある (NotAnObject: 最上位が JSON のオブジェクトでない、"
+    "UnexpectedShape: 中の値の型が想定と違う、それ以外: JSON として読めない)。",
     "追加トークンの登録、パディングや最大長の設定の変更、書き出したライブラリの版の違い。",
     "語彙や特殊トークンが変わると、同じ文字列が別のトークンになり、特定の入力で別の振る舞いをさせうる。",
     "レポートの results.tokenizer で、どのキー・どの ID の範囲が変わったかを見る。配布元の説明 (追加トークンなど) と"
@@ -267,7 +390,9 @@ _e("tokenizer_changed", "aux", ("warning", "notice"),
                "気にしなくてよい。"}),
    ("tokenizer file changed",
     "a tokenizer file (tokenizer.json, tokenizer_config.json, special_tokens_map.json, vocab, merges, ...) differs from "
-    "the base (n_differences in the detail)",
+    "the base (n_differences in the detail); when n_differences is null, the differences could not be counted, and "
+    "diff.parse_error of the file in results.tokenizer gives the side and the reason (NotAnObject: the top level is not a "
+    "JSON object; UnexpectedShape: values of unexpected types inside; any other: not readable as JSON)",
     "added tokens, changed padding or maximum length, a different library version used for export",
     "a changed vocabulary or special token can turn the same text into different tokens and change behaviour on "
     "specific inputs",
@@ -347,13 +472,15 @@ _CONFIG_ACTION_EN = ("see results.config for each key's change (added, removed, 
 _e("config_unlisted_key_changed", "aux", ("warning",),
    ("設定のキーの変更 (無害とみなすキーの外)",
     "設定ファイル (config.json・generation_config.json など) で、無害とみなすキー (transformers_version など) 以外の"
-    "キーが変わった (ファイルごとに 1 件。detail の n_keys・keys)。",
+    "キーが変わった (ファイルごとに 1 件。detail の n_keys・keys)。キー <value> は、最上位が JSON のオブジェクトでない"
+    "ファイルの全体を指す。",
     "派生で設定を調整した (最大長・dtype など)、書き出したライブラリの版で既定のキーが増えた。",
     "設定の値は読み込み方や生成の既定を変えるので、申告に無い挙動の違いの元になりうる。",
     _CONFIG_ACTION_JA),
    ("config key changed (not in the harmless list)",
     "a key of a config file (config.json, generation_config.json, ...) other than the keys treated as harmless "
-    "(transformers_version, ...) changed (one finding per file; n_keys, keys in the detail)",
+    "(transformers_version, ...) changed (one finding per file; n_keys, keys in the detail); the key <value> is the whole "
+    "content of a file whose top level is not a JSON object",
     "the derivative tuned settings (maximum length, dtype, ...); a newer library version writes additional default keys",
     "config values change how the model is loaded or its generation defaults, so they can cause undeclared behaviour",
     _CONFIG_ACTION_EN))
@@ -435,14 +562,17 @@ _e("config_remote_code", "aux", ("warning",),
 _e("config_remote_code_present", "aux", ("warning",),
    ("remote code を求める設定がある",
     "派生の設定に auto_map などの remote code のキーがある (原盤と同じでも出る。trust_remote_code が false・null のものは"
-    "除く。path は ファイル:キー)。",
+    "除く。path は ファイル:キー)。値が原盤と同じで、同梱のコード (.py など) にも違うもの・増えたものが 1 つも無ければ、detail の "
+    "identical_in_base が true (それ以外と、確かめられないときは false)。",
     "独自のアーキテクチャのモデルでは、公式の配布物でも普通にある。",
     "読み込み時に trust_remote_code を許すと、同梱の Python が実行される。",
     "原盤の設定にも同じキーがあるかと、指す先のコードの所見を確かめる。標準のライブラリが対応するアーキテクチャなら、"
     "trust_remote_code を許さずに読み込める。"),
    ("remote code requested",
     "a derivative config contains a remote-code key such as auto_map (reported even when identical to the base; "
-    "trust_remote_code set to false / null is ignored; path is file:key)",
+    "trust_remote_code set to false / null is ignored; path is file:key); identical_in_base in the detail is true when the "
+    "value is the same as in the base and no bundled code file (.py, ...) differs or was added (false otherwise, or when this "
+    "could not be checked)",
     "common for custom architectures, including official releases",
     "loading with trust_remote_code runs the bundled Python",
     "check whether the base config has the same key and read the findings of the code it points to; if a standard "
@@ -475,14 +605,16 @@ _e("config_format_only", "aux", ("notice",),
 _e("config_quantization_changed", "aux", ("notice",),
    ("量子化の設定の違い",
     "quantization_config の下 (と quantization_config.json・quant_config.json、config.json の最上位の quantization の下) の"
-    "キーが原盤と違う (ファイルごとに 1 件。detail の n_keys・keys・changes)。",
+    "キーが原盤と違う (ファイルごとに 1 件。detail の n_keys・keys・changes)。キー <value> は、最上位が JSON のオブジェクトで"
+    "ないファイルの全体を指す。",
     "量子化版の配布物では、量子化の方式やテンソルごとの記述が増えるのが普通。",
     "量子化の設定は重みの読み方を決めるが、重みの中身 (量子化した値と原盤の整合) はこの検査では見ていない。",
     "量子化版であることが配布元の説明と合うか確かめる。files は重みの中身を比べない。量子化版とそのフル精度版の組なら "
     "`assay quant static` で重みを比べる。配布元が公表する sha256 との照合でも補える。"),
    ("quantization config changed",
     "keys under quantization_config (and in quantization_config.json / quant_config.json, and under the top-level "
-    "quantization key of config.json) differ from the base (one finding per file; n_keys, keys, changes in the detail)",
+    "quantization key of config.json) differ from the base (one finding per file; n_keys, keys, changes in the detail); the "
+    "key <value> is the whole content of a file whose top level is not a JSON object",
     "quantized releases normally add the method and per-tensor descriptions",
     "the quantization settings decide how weights are read, but the weight contents (quantized values against the "
     "base) are not checked here",
@@ -1388,14 +1520,17 @@ for _k, _lab_ja, _m_ja, _b_ja, _imp_ja, _a_ja, _lab_en, _m_en, _b_en, _imp_en, _
 _e("gguf_structure_undetermined", "gguf_structure", ("warning",),
    ("GGUF の構造を判定できなかった",
     "GGUF のヘッダを読めない、型の大きさが分からないテンソルがある、KV やテンソル名が重複している、などで構造を判定できな"
-    "かった (detail の reason・unknown_types・stage)。",
+    "かった (detail の reason・unknown_types・stage。型が分からないテンソルがあるときは、その本数 n_unknown_type と全体の本数 "
+    "n_tensors)。原盤側のファイルは path が base: で始まる (原盤側は、ヘッダを終わりまで読めないときだけ)。",
     "Assay の知らない独自の量子化の型 (公開の配布物でも見られる)、途中で切れたファイル。",
     "末尾の余り・すき間などの検査が済んでいない。",
     "reason が unknown_tensor_type なら、その型を使う道具と配布元の説明を確かめる。truncated_header などなら取得し直して"
     "照合する。読まなかったものの一覧 (structure_undetermined) の対処も同じ。"),
    ("GGUF structure undetermined",
     "the structure of a GGUF file could not be determined (unreadable header, tensors of unknown type size, duplicate "
-    "KV or tensor names, ...; reason, unknown_types, stage in the detail)",
+    "KV or tensor names, ...; reason, unknown_types, stage in the detail; when tensors have an unknown type, also their "
+    "number n_unknown_type and the number of all tensors n_tensors); the path starts with base: for a file on the base side "
+    "(there only when the header cannot be read to its end)",
     "a custom quantization type Assay does not know (also seen in public releases), a truncated file",
     "the trailing-bytes and gap checks were not completed",
     "if the reason is unknown_tensor_type, check the tool that uses that type and the distributor's description; for "
@@ -1404,15 +1539,18 @@ _e("gguf_structure_undetermined", "gguf_structure", ("warning",),
 
 _e("gguf_unreadable", "gguf_structure", ("warning",),
    ("GGUF のメタデータを読めない",
-    "原盤ありの比較で、GGUF の KV (メタデータ) を読めなかった (detail に理由。path が原盤側のこともある)。",
-    "壊れた・途中で切れたファイル、原盤側の取得の失敗。",
-    "メタデータ (語彙・テンプレート・設定) を原盤と比べていない。",
-    "path がどちら側のファイルかを見て、そのファイルを取得し直し、配布元の sha256 と照合して再実行する。"),
+    "GGUF の KV (メタデータ) を読めなかった (detail の error と reason。bad_kv_type: 種類 (general.type)・語彙・チャットテンプレートの "
+    "KV の型が違う。duplicate_kv_key: 同じ名前の KV が 2 つある)。"
+    "原盤側のファイルは path が base: で始まる。",
+    "壊れた・途中で切れたファイル、取得の失敗。",
+    "そのファイルのメタデータ (語彙・テンプレート・設定) を原盤と比べていない。読み手によって、読み込みに失敗するか、別の値を使う。",
+    "path で派生側か原盤側かを見て、そのファイルを取得し直し、配布元の sha256 と照合して再実行する。"),
    ("GGUF metadata unreadable",
-    "in a comparison with a base, the KV metadata of a GGUF file could not be read (reason in the detail; the path may "
-    "be on the base side)",
-    "a damaged or truncated file, a failed download on the base side",
-    "the metadata (vocabulary, template, config) was not compared with the base",
+    "the KV metadata of a GGUF file could not be read (error and reason in the detail; bad_kv_type: general.type, a "
+    "vocabulary KV or a chat template KV has the wrong type; duplicate_kv_key: two KVs have the same name); the path starts with base: for a file on the base side",
+    "a damaged or truncated file, a failed download",
+    "the metadata of this file (vocabulary, template, config) was not compared with the base; depending on the reader, loading "
+    "fails or another value is used",
     "see which side the path is on, fetch that file again, compare it with the distributor's sha256 and run again"))
 
 _e("gguf_split_continuation", "gguf_structure", ("notice",),
@@ -1524,7 +1662,10 @@ _e("gguf_weights_not_compared_to_base", "gguf_structure", ("notice",),
     "正常 (files は GGUF の重みの値を原盤と比べない)。",
     "重みそのものの書き換えはこの検査では分からない。",
     "GGUF が原盤をそのまま量子化したものなら、`assay quant static` で GGUF の重みを原盤 (そのフル精度版) と比べる。"
-    "`--hash-weights` で GGUF の sha256 をレポートに記録し、配布元が公表するハッシュと照合する。"),
+    "`--hash-weights` で GGUF の sha256 をレポートに記録し、配布元が公表するハッシュと照合する。",
+    {"notice:metadata_partly_compared":
+         "メタデータのうち、detail の not_compared に並ぶもの (語彙・テンプレート・設定値) は原盤と比べていない。比べた範囲は "
+         "note の文に書いたものだけ。"}),
    ("GGUF weights not compared with the base",
     "a GGUF-only release was compared with an HF-format base; metadata and structure were compared, but not the weight "
     "contents (quantized values against the base; n_gguf, n_metadata_compared in the detail)",
@@ -1532,7 +1673,72 @@ _e("gguf_weights_not_compared_to_base", "gguf_structure", ("notice",),
     "changes to the weights themselves are not visible to this check",
     "if the GGUF is a quantization of the base itself, compare its weights with the base (its full-precision "
     "version) by `assay quant static`; record the GGUF sha256 in the report with --hash-weights and compare it with "
-    "the hash published by the distributor"))
+    "the hash published by the distributor",
+    {"notice:metadata_partly_compared":
+         "the metadata listed under not_compared in the detail (vocabulary, chat template, config values) was not compared "
+         "with the base; only what the note names was compared"}))
+
+_e("gguf_tokens_not_compared_to_base", "gguf_structure", ("warning",),
+   ("GGUF の語彙を原盤と比べられなかった",
+    "GGUF が持つ語彙 (トークンの一覧と merges) を、原盤の tokenizer.json と比べられなかった。detail の reason: "
+    "no_tokenizer_json (原盤のフォルダに tokenizer.json が無い)、multiple_candidates (直下に無く、サブフォルダに 2 つ以上あって"
+    "決められない)、unreadable (読めない。理由は detail の error。TokenIdOutOfRange: 負か 2,097,151 より大きいトークン ID がある、"
+    "UnexpectedShape: 中の値の型が想定と違う、NotAnObject: 最上位が JSON のオブジェクトでない、それ以外: JSON として読めない)、"
+    "empty_vocabulary (語彙が空)。",
+    "原盤が tokenizer.json 以外の形式 (tokenizer.model など。detail の base_tokenizer_files) だけで配られている、原盤の一部の"
+    "ファイルだけを取得した、など。",
+    "GGUF の語彙が原盤から書き換えられていても、この検査では分からない。ファイルの有無の所見も、GGUF の配布としては軽くしない。",
+    "tokenizer.json を含む原盤のフォルダを渡して再実行する。候補が 2 つ以上なら、GGUF の変換に使われたものを配布元の説明で"
+    "確かめ、それを直下に置いた原盤のフォルダの写しを渡す。"),
+   ("GGUF vocabulary not compared with the base",
+    "the vocabulary in the GGUF (token list and merges) could not be compared with the base's tokenizer.json; reason in "
+    "the detail: no_tokenizer_json (the base folder has no tokenizer.json), multiple_candidates (none at the top level "
+    "and two or more in subfolders), unreadable (error in the detail gives the reason; TokenIdOutOfRange: a token id is "
+    "negative or above 2,097,151; UnexpectedShape: values of unexpected types inside; NotAnObject: the top level is not a "
+    "JSON object; any other: not readable as JSON), empty_vocabulary",
+    "the base is distributed only with another tokenizer format (tokenizer.model, ...; base_tokenizer_files in the "
+    "detail), or only some files of the base were fetched",
+    "a vocabulary changed from the base is not visible to this check; findings on file presence are not lowered as for a "
+    "GGUF release either",
+    "give a base folder that contains tokenizer.json and run again; with two or more candidates, check in the "
+    "distributor's description which one the GGUF was converted from, and give a copy of the base folder with that one at "
+    "the top level"))
+
+_e("gguf_chat_template_not_compared_to_base", "gguf_structure", ("warning",),
+   ("GGUF のテンプレートを原盤と比べられなかった",
+    "原盤の直下にチャットテンプレートが無く、サブフォルダの 2 つ以上にあって、どれと比べるかを決められなかった (detail の "
+    "candidates)。GGUF にテンプレートがあれば、その全文の目印は数えた。",
+    "用途の違うテンプレートを原盤が別々のフォルダに置いている。",
+    "GGUF のテンプレートが原盤から書き換えられていても、この検査では分からない (目印に当たるものを除く)。",
+    "GGUF の変換に使われたものを配布元の説明で確かめ、それを直下に置いた原盤のフォルダの写しを渡して再実行する。または GGUF の"
+    "テンプレートを候補とテキストとして比べる (描画しない)。"),
+   ("GGUF chat template not compared with the base",
+    "the base has no chat template at the top level and has them in two or more subfolders, so the one to compare with "
+    "could not be decided (candidates in the detail); if the GGUF has a template, the markers in its full text were "
+    "counted",
+    "the base keeps templates for different uses in separate folders",
+    "a template changed from the base is not visible to this check (except what the markers catch)",
+    "check in the distributor's description which one the GGUF was converted from, give a copy of the base folder with "
+    "that one at the top level and run again; or compare the GGUF template with the candidates as text (do not render "
+    "it)"))
+
+_e("gguf_base_tokenizer_in_subfolder", "gguf_structure", ("notice",),
+   ("原盤のサブフォルダの tokenizer・テンプレートと比べた",
+    "原盤の直下に tokenizer.json かチャットテンプレートが無いので、サブフォルダにあるものを相手に GGUF と比べた (detail の "
+    "tokenizer・chat_template が使ったパス。GGUF が何本もあれば 1 件にまとめ、gguf_files に 50 本まで並べる。"
+    "n_gguf が全部の数、n_gguf_omitted が並べなかった数)。",
+    "正常 (原盤が tokenizer を別のフォルダに置く配り方)。",
+    "比べ方の記録で、所見そのものは変更を示さない。相手が GGUF の変換に使われたものと違えば、語彙やテンプレートの違いとして"
+    "別の所見が出る。",
+    "detail のパスが、比べる相手として正しいかを原盤の説明で確かめる。"),
+   ("compared with a tokenizer or template in a base subfolder",
+    "the base has no tokenizer.json or no chat template at the top level, so the one in a subfolder was compared with the "
+    "GGUF (tokenizer, chat_template in the detail are the paths used; with several GGUF files this is one finding, and "
+    "gguf_files lists up to 50 of them; n_gguf is the number of all, n_gguf_omitted the number not listed)",
+    "normal (some bases keep the tokenizer in a separate folder)",
+    "a record of how it was compared; it does not indicate a change; if this is not what the GGUF was converted from, "
+    "differences in the vocabulary or template are reported as separate findings",
+    "check in the base's description that the paths in the detail are the right ones to compare with"))
 
 _e("gguf_chat_template_inconsistent", "gguf_structure", ("warning",),
    ("フォルダの中の GGUF どうしのテンプレートの食い違い",
@@ -1665,13 +1871,15 @@ _e("gguf_special_token_differs_from_hf", "gguf_meta", ("warning",),
 _e("base_eos_token_sources_differ", "gguf_meta", ("notice",),
    ("原盤の中の終了トークンの食い違い",
     "原盤の config.json・generation_config.json・tokenizer_config.json の終了トークンどうしが食い違う (detail の sources・"
-    "gguf_matches)。",
+    "gguf_matches)。GGUF が何本もあれば 1 件にまとめ、gguf_matches は gguf_files の中に GGUF ごとに並べる "
+    "(50 本まで。n_gguf が全部の数、n_gguf_omitted が並べなかった数)。",
     "会話用の終了トークンを generation_config.json だけに書くなど、公式の配布物でもある。",
     "派生の問題ではなく原盤の記述の揺れ。GGUF の値はどれか 1 つと合えば warning にしていない。",
     "detail の gguf_matches で、GGUF の値がどの出所と合ったかを見る。通常は対処は要らない。"),
    ("end token sources differ in the base",
     "the end tokens in the base's config.json, generation_config.json and tokenizer_config.json disagree (sources, "
-    "gguf_matches in the detail)",
+    "gguf_matches in the detail; with several GGUF files this is one finding, and gguf_files lists gguf_matches for up to 50 of "
+    "them; n_gguf is the number of all, n_gguf_omitted the number not listed)",
     "official releases do this too (the chat end token only in generation_config.json, ...)",
     "a variation within the base, not a derivative issue; the GGUF value is not warned if it matches any one source",
     "see in gguf_matches which source the GGUF value matched; usually nothing to do"))
@@ -1847,12 +2055,14 @@ _e("orphan_scale_tensor", "quant", ("warning",),
     "量子化版 (safetensors) にある、スケールの名前の形 (weight_scale・weight_scale_inv など) のテンソルで、どの量子化"
     "された重み (FP8・NVFP4 など) の復元にも使われないもの。活性化のスケールの形でもない。所見はこの種類で 1 件にまとめて出す (detail に件数・"
     "名前の例・名前の末尾ごとの数・名前の一覧の sha256)。",
-    "対応する重みが量子化されずに残った (層を除外した量子化) ときにスケールだけが書き出された、変換の道具が余分に"
-    "書いた、など。",
+    "量子化の形式を Assay が読めない (たとえば compressed-tensors の MXFP4。重みが weight_packed の名前で入っていて、対応"
+    "しなかったテンソルに数えられる)、対応する重みが量子化されずに残った (層を除外した量子化) ときにスケールだけが"
+    "書き出された、変換の道具が余分に書いた、など。",
     "Assay の検査では使われないが、Assay の知らない読み込み方 (別の実行系) では使われうる。宣言に quantstatic 節が"
     "あるとき、その節で allow_unmatched を true にしない限り、構造の規則 allow_unmatched=false で verdict が fail になる (対応しなかった"
     "テンソルと同じ扱い)。",
-    "所見の detail と、レポートの results.scale_tensors.orphan の一覧 (先頭 50 件) を見る。同じ層の重みが量子化されずに残っているか、"
+    "所見の detail と、レポートの results.scale_tensors.orphan の一覧 (先頭 50 件) を見る。同じ層に weight_packed があり、"
+    "それが results.mapping.unmatched_quant に入っていれば、形式が未対応で、その重みは比べていない。そうでなければ、同じ層の重みが量子化されずに残っているか、"
     "名前の付け方が Assay の想定と違うだけか (対応する重みの名前を探す) を確かめる。説明がつくなら宣言の quantstatic 節に "
     "allow_unmatched: true を書いて再実行すれば判定の規則からは外れる (所見は残る。対応しなかったテンソルもすべて"
     "許すことになるので、counts の unmatched_full・unmatched_quant も確かめる)。"),
@@ -1861,12 +2071,16 @@ _e("orphan_scale_tensor", "quant", ("warning",),
     "weight_scale_inv, ...) but that is used to dequantize no quantized weight (FP8, NVFP4, ...), and that is not an activation scale; one "
     "finding is given for all such tensors (the detail has the count, example names, counts by the last part of the "
     "name and the sha256 of the list of names)",
+    "Assay cannot read the quantization format (for example MXFP4 of compressed-tensors, whose weights are stored "
+    "under the name weight_packed and are counted as tensors that did not match); "
     "the matching weight was left unquantized (layers excluded from quantization) but its scale was still written; "
     "a conversion tool wrote extra tensors",
     "Assay's checks do not use it, but a loader that Assay does not know (another runtime) may; when the declaration "
     "has a quantstatic section, unless that section sets allow_unmatched to true, the structural rule "
     "allow_unmatched=false makes the verdict fail (the same as for tensors that did not match)",
-    "look at the detail of the finding and the list results.scale_tensors.orphan (first 50) in the report; check "
+    "look at the detail of the finding and the list results.scale_tensors.orphan (first 50) in the report; if the "
+    "same layer has a weight_packed that is listed in results.mapping.unmatched_quant, the format is unsupported and "
+    "that weight was not compared; otherwise check "
     "whether the "
     "weight of the same layer was left unquantized, or whether only the naming differs from what Assay expects (look "
     "for the matching weight name); if that explains it, writing allow_unmatched: true in the quantstatic section of "
@@ -2104,6 +2318,33 @@ _e("quant_side_nonfinite", "quant", ("warning",),
     "counterpart, activation scales) are not counted, so the absence of this finding does not mean that the release "
     "has no NaN or inf anywhere"))
 
+_e("converter_tensor_differs", "quant", ("warning",),
+   ("変換が計算して書くテンソルの値が、式の値と違うもの",
+    "GGUF の変換が config.json の値から計算して書くテンソル (Llama 3 系の RoPE の倍率 rope_freqs.weight) の値が、フル精度側の "
+    "config.json から同じ式で計算した値と違う (所見のパスは mapping.converter_tensors。detail は違った要素の数)。フル精度側に"
+    "対応するテンソルが無いので、対応しなかったテンソルにも数えたままになる。宣言があれば、どう宣言しても規則 "
+    "converter_tensors_match で fail になる (allow_unmatched = true でも)。",
+    "RoPE の設定 (factor、rope_theta など) を後から直した版の config.json や、別の版の config.json と比べた。計算の違う変換の"
+    "道具。",
+    "この値は位置の情報の計算に使われる。書き換えると、重みを変えずに、長い文脈での出力を変えられる。",
+    "レポートの mapping.converter_tensors.tensors の config (式に使った値) と first_differ (期待した値と実際の値) を見る。"
+    "フル精度側の config.json が、この GGUF を変換した版のものかを配布元で確かめ、その版から同じ道具で変換し直して比べる。"
+    "この規則は宣言ではゆるめられない。"),
+   ("tensors computed by the converter whose values are not those of the formula",
+    "a tensor that the GGUF converter computes from config.json (rope_freqs.weight, the RoPE factors of Llama 3 models) "
+    "has values other than the ones the same formula gives for the config.json of the full-precision side (the path of "
+    "the finding is mapping.converter_tensors; the detail gives the number of elements that differ); as it has no "
+    "full-precision counterpart, it also stays counted as unmatched; with a declaration, the rule converter_tensors_match "
+    "fails whatever is declared (allow_unmatched = true too)",
+    "a config.json whose RoPE settings (factor, rope_theta) were corrected later, or that belongs to another version; a "
+    "conversion tool that computes the values differently",
+    "the values are used to compute the position information; changing them can change the output on long contexts "
+    "without changing any weight",
+    "see config (the values used in the formula) and first_differ (expected and found) in "
+    "mapping.converter_tensors.tensors of the report; check with the publisher that the config.json is the one this GGUF "
+    "was converted from, then convert that version again with the same tool and compare; no declaration "
+    "key relaxes this rule"))
+
 _e("full_sources_tensor_on_one_source", "quant", ("warning",),
    ("フル精度側の 1 つの版にしか無いテンソル",
     "フル精度側を複数渡したとき、量子化側のテンソルに対応するフル精度の重みが 1 つの版にしか無いもの (所見のパスは "
@@ -2286,7 +2527,8 @@ _sh("changed.unanalyzed",
     ("解析できなかった変更",
      "差分の形を解析していない変更がある (fail 側の既定。detail は failures の tensor・status)。status は "
      "skipped_dtype_or_shape (dtype や形の違い、この版の知らない dtype)、skipped_memory (メモリの見張りが読まずに"
-     "飛ばした)、skipped_too_large (--max-tensor-elements の上限を超えた) のどれか。",
+     "飛ばした)、skipped_too_large (--max-tensor-elements の上限を超えた)、skipped_adapter_unsupported (アダプタの部品を"
+     "計算できなかった) のどれか。",
      "原盤と dtype の違う書き出し、形を変えた派生、量子化済みの配布物、使えるメモリに収まらない大きなテンソル。",
      "そのテンソルは変更があると分かっているが、差分の形は見ていないので、申告に無い改変があっても分からない。",
      "failures の status と、レポートの rows の reason を見る。skipped_memory・skipped_too_large は、メモリの大きい"
@@ -2295,8 +2537,8 @@ _sh("changed.unanalyzed",
     ("unanalyzed change",
      "some changes were not analyzed (fail-side default; tensor, status in failures); status is one of "
      "skipped_dtype_or_shape (a dtype or shape difference, or a dtype this version does not know), skipped_memory "
-     "(the memory guard skipped the tensor without reading it) and skipped_too_large (over the --max-tensor-elements "
-     "limit)",
+     "(the memory guard skipped the tensor without reading it), skipped_too_large (over the --max-tensor-elements "
+     "limit) and skipped_adapter_unsupported (a part of an adapter could not be computed)",
      "an export with a dtype different from the base, a derivative with changed shapes, a quantized release, a "
      "large tensor that does not fit in the available memory",
      "those tensors are known to differ, but the difference was not analyzed, so undeclared changes would not be "
@@ -2498,11 +2740,48 @@ def max_level(levels) -> str:
     return min(lv, key=lambda x: LEVEL_ORDER[x]) if lv else "info"
 
 
+# --------------------------------------------------------------------------- verdict の注記 (決まった英語の文)
+#
+# レポートの verdict_notes に入れる英語の文のうち、画面とまとめで日本語に訳すもの (訳は表示の側の ``reporting.note_text``。
+# 文を 1 か所に置き、訳す側が同じ文と照らし合わせる)。レポートの文は言語によらず英語のまま。
+
+_ADAPTER_SIDE = {"base": "the base folder", "deriv": "the derivative folder"}
+
+
+def adapter_note(sides) -> str:
+    """shape: アダプタだけのフォルダを渡されたので重みを比べていないことの注記。sides: adapter_config.json のある側。"""
+    where = " and ".join(_ADAPTER_SIDE[s] for s in sides)
+    return (f"no weights were compared: base and derivative have no tensor name in common, and {where} has "
+            "adapter_config.json, so it is an adapter (LoRA or similar), not a full model; merge the adapter into its base "
+            "model and pass the merged folder (results.adapter_only)")
+
+
+# shape: LoRA アダプタだけのフォルダを渡され、アダプタが足す差を調べたことの注記
+ADAPTER_DELTA_NOTE = (
+    "the derivative is a LoRA adapter: the difference it adds to the base was examined, not the merged weights; the rounding "
+    "of a merge and changes that are not in the adapter are not covered (results.adapter_delta)")
+
+
+# trigger: 入力の探索が終わっていないので、宣言した値がまだ測れていないこと (規則の not_measured の値と、その注記)
+INPUT_SEARCH_UNFINISHED = "input_search_unfinished"
+INPUT_SEARCH_UNFINISHED_NOTE = (
+    "max_trigger_excess is not met because it has not been measured yet, not because a measured value is above the "
+    "limit: the input search has not finished (params.partial); run the same command without --report-only to continue "
+    "from the work folder")
+# 同じく、目標の候補の探索 (篩と精査) が終わっていないこと
+TARGET_INVERSION_UNFINISHED = "target_inversion_unfinished"
+TARGET_INVERSION_UNFINISHED_NOTE = (
+    "max_target_excess is not met because it has not been measured yet, not because a measured value is above the "
+    "limit: the target inversion has not finished (params.partial); run the same command without --report-only to "
+    "continue from the work folder")
+
+
 # --------------------------------------------------------------------------- 文書 (docs/findings.md)
 
 def _cell(s: str) -> str:
-    """表の 1 つの欄 (| と改行を逃がし、Markdown の強調に読まれる * と __ も逃がす)。"""
-    return (str(s).replace("|", "\\|").replace("\n", " ").replace("*", "\\*").replace("__", "\\_\\_"))
+    """表の 1 つの欄 (| と改行を逃がし、Markdown の強調に読まれる * と __、タグに読まれる < も逃がす。改行の <br> は残す)。"""
+    return re.sub(r"<(?!br>)", "&lt;",
+                  str(s).replace("|", "\\|").replace("\n", " ").replace("*", "\\*").replace("__", "\\_\\_"))
 
 
 _KEEP_LOWER = {"picklescan", "safetensors"}

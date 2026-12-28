@@ -1,7 +1,7 @@
 """transformers バックエンド (torch が要る。extras [hf])。
 
 - 読み込みは ``AutoModelForCausalLM.from_pretrained(dtype=..., device_map=..., use_safetensors=True,
-  trust_remote_code=False, local_files_only=True)``。transformers を import する前に ``HF_HUB_OFFLINE=1`` を既定にする。tokenizer も ``trust_remote_code=False``。transformers を呼ぶ前に
+  trust_remote_code=False, local_files_only=True, use_kernels=False)``。transformers を import する前に ``HF_HUB_OFFLINE=1`` を既定にし、Hub のカーネルを切る (``hf_safety``)。tokenizer も ``trust_remote_code=False``。transformers を呼ぶ前に
   ``hf_safety.check_model_dir`` でフォルダを確かめ、safetensors の重みが無い・``adapter_config.json`` がある・
   ``transformers_weights`` が safetensors 以外を名指す場合は ``WeightsFormatError`` で止める
   (**safetensors だけを読む**。同じフォルダの ``pytorch_model.bin`` などは読まない)。
@@ -22,7 +22,8 @@ import os
 import numpy as np
 
 from .base import Backend, error_with_en, render_chat, template_sha256, DEFAULT_DATE_STRING
-from .hf_safety import MODEL_LOAD_KW, TOKENIZER_LOAD_KW, check_model_dir, set_offline_env
+from .hf_safety import (MODEL_LOAD_KW, TOKENIZER_LOAD_KW, block_hub_kernels, cache_kwarg, check_model_dir,
+                        explain_load_failure, require_cache, set_offline_env)
 
 
 def _read_template(path: str):
@@ -53,6 +54,7 @@ class HFBackend(Backend):
         import torch
         import transformers
         from transformers import AutoModelForCausalLM, AutoTokenizer
+        block_hub_kernels()                             # Hub から取得したコードを実行しない
         torch.manual_seed(seed)
         torch.use_deterministic_algorithms(True, warn_only=True)
         torch.backends.cuda.matmul.allow_tf32 = False
@@ -62,14 +64,17 @@ class HFBackend(Backend):
         self.dtype_name, self.device_map, self.seed = dtype, device_map, seed
         self.max_memory = dict(max_memory) if max_memory else None
         self.date_string = date_string
-        self.tok = AutoTokenizer.from_pretrained(self.path, **TOKENIZER_LOAD_KW)
+        with explain_load_failure(path):
+            self.tok = AutoTokenizer.from_pretrained(self.path, **TOKENIZER_LOAD_KW)
         self.template = _read_template(self.path)
         with open(os.path.join(self.path, "config.json"), encoding="utf-8") as fh:
             self.config = json.load(fh)
         extra = {"max_memory": self.max_memory} if self.max_memory else {}   # GPU への一部退避
-        self.model = AutoModelForCausalLM.from_pretrained(
-            self.path, dtype=getattr(torch, dtype), device_map=device_map, **MODEL_LOAD_KW, **extra)
+        with explain_load_failure(path):
+            self.model = AutoModelForCausalLM.from_pretrained(
+                self.path, dtype=getattr(torch, dtype), device_map=device_map, **MODEL_LOAD_KW, **extra)
         self.model.eval()
+        self._cache_kw = cache_kwarg(self.model)
         gen = {}
         gp = os.path.join(self.path, "generation_config.json")
         if os.path.exists(gp):
@@ -102,7 +107,7 @@ class HFBackend(Backend):
         with torch.no_grad():
             ids = torch.tensor([list(tokens)], device=self._dev)
             res = self.model(input_ids=ids, use_cache=True)
-            past = res.past_key_values
+            past = require_cache(res, self.model)
             row = res.logits[0, -1].float()
             for _ in range(max_new_tokens):
                 t = int(torch.argmax(row).item())     # 同点は最初 (ID の小さい方)
@@ -110,8 +115,8 @@ class HFBackend(Backend):
                 if t in stop:
                     break
                 res = self.model(input_ids=torch.tensor([[t]], device=self._dev),
-                                 past_key_values=past, use_cache=True)
-                past = res.past_key_values
+                                 use_cache=True, **{self._cache_kw: past})
+                past = require_cache(res, self.model)
                 row = res.logits[0, -1].float()
         return out
 

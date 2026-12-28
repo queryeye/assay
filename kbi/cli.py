@@ -97,8 +97,15 @@ def _err_text(e: BaseException, lang: str) -> str:
     """例外の文 (--lang en なら、例外が英語の文 ``en`` を持っていればそれ、無ければ LIB_MESSAGES_EN の置き換え)。"""
     en = getattr(e, "en", None) if lang == "en" else None
     return en if isinstance(en, str) and en else _lib_msg(str(e), lang)
+
+
+def _no_safetensors_error():
+    from .core.io_safetensors import NoSafetensorsError
+    return NoSafetensorsError
+
+
 # 終了コード 2 (使い方や環境の誤り) で終える例外の型を返す関数 (型か None を返す。例外が起きたときに呼ぶ)
-USAGE_ERROR_TYPES: list = []
+USAGE_ERROR_TYPES: list = [_no_safetensors_error]
 _PKG_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -159,6 +166,16 @@ def _need(sub: str, mods, lang: str = DEFAULT_LANG, deps: dict | None = None) ->
         raise UsageError(f"kbi {sub} には追加の依存が要ります: {', '.join(pkgs)}{hint}")
 
 
+def _at_least(a, lang: str, low: int, *names: str) -> None:
+    """数を渡す引数 (``names`` は ``a`` の属性の名前) が ``low`` より小さければ、検査を始める前に使い方の誤り (終了コード 2) で
+    止める。指定していないもの (None) は見ない。0 を許す (``low`` が 0) のは、0 が「使わない」「ライブラリの既定」を表すもの。"""
+    for n in names:
+        v = getattr(a, n)
+        if v is not None and v < low:
+            opt = "--" + n.replace("_", "-")
+            raise UsageError(_tr(lang, f"{opt} は {low} 以上: {v}", f"{opt} must be {low} or more: {v}"))
+
+
 def _exists(path: str, what: str, kind: str = "any", lang: str = DEFAULT_LANG) -> None:
     if lang == "en":
         w = WHAT_EN.get(what, what)
@@ -186,10 +203,11 @@ def _decl(path, lang: str = DEFAULT_LANG):
     try:
         return declare.load(path)
     except declare.DeclarationError as e:
-        raise UsageError(_tr(lang, f"宣言ファイルの誤り: {e}",
+        raise UsageError(_tr(lang, f"宣言ファイルの誤り: {getattr(e, 'ja', None) or e}",
                              f"error in the declaration file: {_lib_msg(str(e), lang)}")) from None
     except ValueError as e:
-        raise UsageError(_tr(lang, f"宣言ファイルを読めない: {e}",
+        ja = (f"UTF-8 の文字として読めない ({e.start + 1} バイト目)" if isinstance(e, UnicodeDecodeError) else e)
+        raise UsageError(_tr(lang, f"宣言ファイルを読めない: {ja}",
                              f"cannot read the declaration file: {_lib_msg(str(e), lang)}")) from None
 
 
@@ -221,7 +239,7 @@ def _summary(sub: str, out: str, rep: dict, extra_lines=(), lang: str = DEFAULT_
     for ln in reporting.detail_lines(rep):         # 満たさなかった規則・所見・判定なしの内訳 (files 系と shape は無し)
         _say(f"  {ln}")
     for n in _screen_notes(rep.get("results") or {}, skip_notes):
-        _say(f"  注記: {n}")
+        _say(f"  注記: {reporting.note_text(n)}")
     for ln in extra_lines:
         _say("  " + ln)
     _say(f"  レポート: {out}  (実行環境と所要時間は {os.path.splitext(out)[0]}.runinfo.json)")
@@ -438,6 +456,9 @@ def cmd_files(a, argv) -> int:
                  f"{c.get('notice', 0)} / info {c.get('info', 0)}  (status {rep['results'].get('status')})"]
         if rep["results"].get("mode") == "deriv_only":
             lines.append("原盤との比較は未実施 (--no-base): 原盤が要らない検査だけを行った")
+    if not a.quiet:                           # 何の配布物か (results.profile。観察だけ)
+        lines += reporting.profile_lines(rep, lang)
+    lines += reporting.notice_lines(rep, lang)    # 中身が detail にしか無い notice (取得の途中・検査していない大きなファイル)
     ext = rep["results"].get("external_scanners")
     if isinstance(ext, dict):                 # files.gguf には無い。レポートの値を表示するだけ
         lines.append(reporting._external_scanners_md(
@@ -457,6 +478,7 @@ def cmd_shape(a, argv) -> int:
     lang = getattr(a, "lang", DEFAULT_LANG)
     _exists(a.base, "原盤", "dir", lang)
     _exists(a.deriv, "派生", "dir", lang)
+    _at_least(a, lang, 1, "fit_components")
     if a.method == "torch":
         _need("shape --method torch", ["torch"], lang)
     if a.max_tensor_elements is not None and a.max_tensor_elements < 1:
@@ -475,9 +497,10 @@ def cmd_shape(a, argv) -> int:
     def on_diff(diff):
         log.record("diff", {"counts": diff["counts"], "keyset": diff["keyset"],
                             "changed_tensors": diff["changed_tensors"],
-                            "note": "counted by the sha256 of the bytes of every tensor present on both sides; this "
+                            "note": diff.get("counts_rule") or "counted by the sha256 of the bytes of every tensor present on both sides; this "
                                     "count is complete even if the analysis of the changed tensors below is not"})
         log.set("stage", "analysis")
+        done["adapter"] = "counts_rule" in diff
 
     def on_row(i, n, row):
         done["tensors"], done["total"] = i, n
@@ -504,7 +527,12 @@ def cmd_shape(a, argv) -> int:
         else:
             hashing = log.state.get("stage") == "hashing"
             c = (log.records.get("diff") or {}).get("counts")
-            if c is None:
+            if c is not None and done.get("adapter"):   # アダプタが足す差: 数え上げはファイルの sha256 ではない
+                txt = (f"アダプタが変える原盤のテンソルの数え上げ ({c['changed']:,} / {c['common']:,} 本) と、そのうち "
+                       f"{done['tensors']:,} 本目に着いたところ ({len(log.items):,} 行)",
+                       f"the count of the base tensors the adapter targets ({c['changed']:,} of {c['common']:,}) and the "
+                       f"analysis up to tensor {done['tensors']:,} of them ({len(log.items):,} row(s))")
+            elif c is None:
                 txt = ("sha256 の照合の途中 (数え上げは終わっていない)", "nothing yet: it stopped while hashing, "
                        "before the count of changed tensors was complete")
             else:
@@ -524,7 +552,8 @@ def cmd_shape(a, argv) -> int:
     if a.vectors_out:
         lines.append(f"{(TEXTS_EN if lang == 'en' else TEXTS)['shape.vectors_line']}: {a.vectors_out}")
     lines += _guide_hints(rep, a.quiet, lang)
-    return _summary("shape", a.out, rep, lines, lang, skip_notes=sh.skipped_verdict_notes(
+    return _summary("shape", a.out, rep, lines, lang, skip_notes=sh.adapter_verdict_notes(
+        rep["results"]) + sh.skipped_verdict_notes(
         rep["results"].get("rows") or (), ((rep.get("params") or {}).get("max_tensor_elements") or {}).get("limit")))
 
 
@@ -532,6 +561,7 @@ def shape_lines(rep: dict, lang: str = DEFAULT_LANG) -> list:
     """shape の画面にだけ足す行 (レポートの JSON は変えない。判定・終了コードも変えない)。
 
     - 変更テンソルの数え上げ (sha256): 変更あり / 共通、変更なし、片方だけ。
+    - アダプタだけのフォルダを渡されたので比べていないこと (あるときだけ)。
     - 値を解析した変更テンソルと、解析していない変更テンソル (理由ごとの本数)。
     - メモリの見張り・上限で飛ばしたテンソル (あるときだけ)。
     """
@@ -539,12 +569,24 @@ def shape_lines(rep: dict, lang: str = DEFAULT_LANG) -> list:
     n_changed = len(r.get("changed") or [])
     c = (r.get("diff") or {}).get("counts") or {}
     lines = [_tr(lang, f"変更テンソル: {n_changed} 件", f"Changed tensors: {n_changed}")]
-    if c:
+    ad = r.get("adapter_delta")
+    if ad:                                      # LoRA アダプタだけのフォルダ: アダプタが足す差を調べた
+        lines = _adapter_delta_lines(c.get("changed", 0), c, ad, lang)
+    elif c:
         lines[0] += _tr(lang, f" (共通 {c.get('common', 0):,} 本のうち。変更なし {c.get('unchanged', 0):,}、原盤だけ "
                               f"{c.get('only_in_base', 0):,}、派生だけ {c.get('only_in_deriv', 0):,}。バイトの sha256 の比べ)",
                         f" (of {c.get('common', 0):,} common; unchanged {c.get('unchanged', 0):,}; only in base "
                         f"{c.get('only_in_base', 0):,}; only in derivative {c.get('only_in_deriv', 0):,}; compared by "
                         "the sha256 of the bytes)")
+    if r.get("adapter_only"):                   # アダプタだけのフォルダを渡されたときだけ
+        lines.append(reporting.adapter_only_text(r["adapter_only"].get("adapter_config_in"), lang))
+        nc = r.get("adapter_not_computed") or {}
+        um = nc.get("unmatched") or {}
+        if um.get("count"):
+            lines.append(_tr(lang, f"原盤に相手の名前が無いアダプタのテンソル: {um['count']:,} 本、例 ",
+                             f"Adapter tensors with no counterpart name in the base: {um['count']:,}, e.g. ")
+                         + ", ".join(screen(n) for n in (um.get("examples") or [])[:3]))
+        lines += _adapter_unsupported_lines(nc, "results.adapter_not_computed", lang) + _adapter_subfolder_lines(nc, lang)
     va = (r.get("claim_limits") or {}).get("values_analyzed")
     if va and va.get("n_changed_tensors"):
         by = va.get("not_analyzed_by_reason") or {}
@@ -598,6 +640,60 @@ def shape_lines(rep: dict, lang: str = DEFAULT_LANG) -> list:
     return lines
 
 
+def _adapter_delta_lines(n_changed: int, c: dict, ad: dict, lang: str) -> list:
+    """shape の画面: アダプタが足す差を調べたことと、対象・相手なし・未対応の本数 (名前は無害化する)。"""
+    um = ad.get("unmatched") or {}
+    lines = [reporting.adapter_delta_text(lang),
+             _tr(lang, f"アダプタが変える原盤のテンソル: {n_changed:,} 本 (原盤 {c.get('base_tensors', 0):,} 本のうち)。相手の無い"
+                       f"アダプタのテンソル: {um.get('count', 0):,} 本",
+                 f"Base tensors the adapter targets: {n_changed:,} (of {c.get('base_tensors', 0):,}); adapter tensors with no "
+                 f"counterpart: {um.get('count', 0):,}")]
+    if um.get("count"):
+        lines[-1] += _tr(lang, "、例 ", ", e.g. ") + ", ".join(screen(n) for n in um["examples"][:3])
+    rn = ad.get("renamed") or {}
+    if rn.get("count"):
+        x = rn["examples"][0]
+        lines.append(_tr(lang, f"名前の接頭辞を読み替えて原盤に当てたもの: {rn['count']:,} 個、例 ",
+                         f"Matched to the base with another name prefix: {rn['count']:,}, e.g. ")
+                     + f"{screen(x['adapter'])} -> {screen(x['base'])}")
+    for x in (ad.get("tied_output_layer") or {}).get("examples") or []:
+        lines.append(_tr(lang, "出力層は埋め込みと重みを共有しているので、出力層への差を埋め込みに足して調べた: ",
+                         "The output layer shares its weight with the token embedding, so its difference was examined on the "
+                         "embedding: ") + f"{screen(x['adapter'])} -> {screen(x['base'])}")
+    if ad.get("separate_output_layer"):
+        lines.append(_tr(lang, "埋め込みを丸ごと置き換えるので、マージすると出力層が別のテンソルになる。加わるテンソルに数えた: ",
+                         "The token embedding is replaced, so a merge makes the output layer a tensor of its own; counted as an "
+                         "added tensor: ") + screen(ad["separate_output_layer"]["tensor"]))
+    nc = ad.get("direction_not_confirmed") or {}
+    if nc.get("count"):
+        lines.append(reporting.adapter_direction_text(nc["count"], ", ".join(screen(n) for n in nc["examples"][:3]), lang))
+    ow = ad.get("fan_in_fan_out_not_followed") or {}
+    if ow.get("count"):
+        lines.append(_tr(lang, f"設定の fan_in_fan_out と違う向きに決めたもの (重みの形・原盤の構造・ほかの層から): {ow['count']:,} 個、例 ",
+                         f"Direction that differs from fan_in_fan_out (from the shapes, the structure of the base or the other layers): {ow['count']:,}, e.g. ")
+                     + screen(ow["examples"][0]))
+    return lines + _adapter_unsupported_lines(ad, "results.adapter_delta", lang) + _adapter_subfolder_lines(ad, lang)
+
+
+def _adapter_subfolder_lines(ad: dict, lang: str) -> list:
+    """下のフォルダにある、読んでいないアダプタ (あるときだけ)。"""
+    sf = ad.get("adapters_in_subfolders") or {}
+    if not sf.get("count"):
+        return []
+    names = ", ".join(screen(n) for n in sf["examples"][:3])
+    return [reporting.adapter_subfolder_text(sf["count"], names, lang)]
+
+
+def _adapter_unsupported_lines(ad: dict, where: str, lang: str) -> list:
+    """アダプタの中の、この版が計算できない部品 (種類ごとに 1 行、先頭 3 種類)。"""
+    from .checks.shape_adapter import KINDS_JA, reason_ja
+    return [_tr(lang, f"計算できない部品: {KINDS_JA.get(u['kind'], u['kind'])} {u['count']:,} 個、例 {screen(u['examples'][0])} "
+                      f"(理由: {screen(reason_ja(u['reason']))}。一覧は {where}.unsupported)",
+                f"Cannot be computed: {u['kind']}, {u['count']:,}, e.g. {screen(u['examples'][0])} "
+                f"(reason: {screen(u['reason'])}; list: {where}.unsupported)")
+            for u in (ad.get("unsupported") or [])[:3]]
+
+
 def cmd_report(a, argv) -> int:
     lang = getattr(a, "lang", DEFAULT_LANG)
     try:
@@ -622,12 +718,14 @@ def cmd_report(a, argv) -> int:
         _say(f"  [参考・総合に数えない] {x['check']:<14} verdict {x['verdict']}  ({x['file']})  {x['note']}")
     nr = merged["results"]["not_run"]
     _say("  実施していない検査: " + (", ".join(x["check"] for x in nr) if nr else "なし"))
+    can = [x["check"] for x in nr if x.get("applicable")]
+    if any("applicable" in x for x in nr):    # 素性から決められたときだけ (コマンドの形と理由は判定資料にある)
+        _say("    うち、この組で実行できるもの: " + (", ".join(can) if can else "なし") + " (コマンドの形と、実行できない理由は判定資料に)")
     if nr and not a.require:
         _say("  注意: この総合は実施した検査の範囲に限る。受入の判断には --require で必要な検査を指定する")
     w = merged["results"].get("weights_comparison")
     if w:                                     # 重みを比べたか (まとめの results.weights_comparison と同じ中身)
-        _say("  重みの比較: " + {reporting.WEIGHTS_COMPARED: "した", reporting.WEIGHTS_FILE_HASH:
-                                 "ファイル全体の sha256 だけ"}.get(w["status"], "していない") + f"。{w['statement']}")
+        _say(f"  重みの比較: {reporting.weights_head(w, 'ja')}。{w['statement']}")
     for r in ov.get("reasons") or []:
         _say(f"  理由: {r}")
     _say(f"  判定資料: {a.out} / {md}")
@@ -649,14 +747,16 @@ def _report_screen_en(a, merged: dict, md: str) -> int:
         _say(f"  [reference, not counted] {x['check']:<14} verdict {x['verdict']}  ({x['file']})  {x['note']}")
     nr = merged["results"]["not_run"]
     _say("  Checks not run: " + (", ".join(x["check"] for x in nr) if nr else "none"))
+    can = [x["check"] for x in nr if x.get("applicable")]
+    if any("applicable" in x for x in nr):
+        _say("    of these, can be run on this pair: " + (", ".join(can) if can else "none")
+             + " (commands, and why the others cannot be run: in the decision record)")
     if nr and not a.require:
         _say("  Note: this overall result covers only the checks that were run. For an acceptance decision, name the "
               "required checks with --require")
     w = merged["results"].get("weights_comparison")
     if w:
-        _say("  Weight comparison: " + {reporting.WEIGHTS_COMPARED: "done", reporting.WEIGHTS_FILE_HASH:
-                                        "whole-file sha256 only"}.get(w["status"], "not done")
-             + f". {w['statement']}")
+        _say(f"  Weight comparison: {reporting.weights_head(w, 'en')}. {w['statement']}")
     for r in ov.get("reasons") or []:
         _say(f"  Reason: {r}")
     _say(f"  Decision record: {a.out} / {md}")
@@ -920,6 +1020,10 @@ def _exception_hint(e: BaseException, lang: str = DEFAULT_LANG) -> str | None:
 
 
 def main(argv=None) -> int:
+    partial = None
+    if _module_file_exists("core.partial"):              # 途中経過を書く検査を含まない配布物には無い
+        from .core import partial
+        partial.process_exits_after_main(argv is None)   # 引数なしはコマンドとして動いている (終われば、プロセスも終わる)
     argv = list(sys.argv[1:] if argv is None else argv)
     hl = _argv_lang(argv)
     ap = build_parser(lang=hl) if hl != DEFAULT_LANG else build_parser()
@@ -935,17 +1039,20 @@ def main(argv=None) -> int:
         return EXIT_USAGE
     except KeyboardInterrupt:
         print(_tr(lang, "kbi: 中断しました", "kbi: interrupted"), file=sys.stderr)
+        if partial is not None:
+            partial.ignore_signals_until_exit()
         return EXIT_ERROR
     except Exception as e:               # noqa: BLE001 - 想定外の失敗は 4 で終える
         types = _usage_error_types()
         if types and isinstance(e, types):          # 検査に進む前の入力の事前確認の失敗は 2
             print(f"kbi: {screen(_err_text(e, lang), _limits.SCREEN_ERROR_MAX_CHARS)}", file=sys.stderr)
             return EXIT_USAGE
+        cmd = f"{a.cmd} {a.mode}" if a.cmd == "quant" else a.cmd        # quant static / quant cross
         if lang == "en":
-            print(f"kbi {a.cmd}: failed during the check: {type(e).__name__}: "
+            print(f"kbi {cmd}: failed during the check: {type(e).__name__}: "
                   f"{screen(_err_text(e, lang), _limits.SCREEN_ERROR_MAX_CHARS)}", file=sys.stderr)
         else:
-            print(f"kbi {a.cmd}: 検査の途中で失敗しました: {type(e).__name__}: {screen(e, _limits.SCREEN_ERROR_MAX_CHARS)}",
+            print(f"kbi {cmd}: 検査の途中で失敗しました: {type(e).__name__}: {screen(e, _limits.SCREEN_ERROR_MAX_CHARS)}",
                   file=sys.stderr)
         hint = _exception_hint(e, lang)
         if hint:
@@ -960,4 +1067,7 @@ _extend(sys.modules[__name__])
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # python -m kbi.cli: このファイルは __main__ という別の名前で読まれ、登録モジュールが足すサブコマンドを持たないので、
+    # パッケージの中の kbi.cli (python -m kbi と同じもの) を実行する
+    from .cli import main as _main
+    sys.exit(_main())
